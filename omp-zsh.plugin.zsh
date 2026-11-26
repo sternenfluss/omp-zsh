@@ -142,6 +142,29 @@ _omp_zsh_dispatch() {
   return $rc
 }
 
+typeset -g _OMP_ZSH_PENDING_RAW=""
+typeset -g _OMP_ZSH_SAVED_PROMPT=""
+typeset -g _OMP_ZSH_SAVED_RPROMPT=""
+typeset -g _OMP_ZSH_HIDE_PROMPT=0
+
+_omp_zsh_precmd() {
+  if (( _OMP_ZSH_HIDE_PROMPT )); then
+    PROMPT="$_OMP_ZSH_SAVED_PROMPT"
+    RPROMPT="$_OMP_ZSH_SAVED_RPROMPT"
+    _OMP_ZSH_HIDE_PROMPT=0
+  fi
+  if [[ -n "$_OMP_ZSH_PENDING_RAW" ]]; then
+    local raw="$_OMP_ZSH_PENDING_RAW"
+    _OMP_ZSH_PENDING_RAW=""
+    (( $+functions[prompt_starship_preexec] )) && prompt_starship_preexec "$raw" "$raw" "$raw"
+    _omp_zsh_dispatch "$raw"
+    return $?
+  fi
+}
+
+# Run before prompt_starship_precmd so Starship sees updated session model and duration
+precmd_functions=(_omp_zsh_precmd "${(@)precmd_functions:#_omp_zsh_precmd}")
+
 _omp_zsh_accept_line() {
   if [[ "$CONTEXT" == start && "$BUFFER" == :* ]]; then
     local raw="$BUFFER"
@@ -150,22 +173,19 @@ _omp_zsh_accept_line() {
     if [[ -n "$trimmed" ]]; then
       # Save the original `: ...` line to history instead of a rewritten command
       print -s -- "$raw" 2>/dev/null
-      # Clear autosuggest ghost text, keep `: ...` visible on screen, move below it
+      # Commit `: ...` visually, exit ZLE with empty hidden prompt, and run outside ZLE in precmd
+      _OMP_ZSH_PENDING_RAW="$raw"
+      _OMP_ZSH_SAVED_PROMPT="$PROMPT"
+      _OMP_ZSH_SAVED_RPROMPT="$RPROMPT"
+      _OMP_ZSH_HIDE_PROMPT=1
       POSTDISPLAY=""
       zle -R
       zle -I
-      (( $+functions[prompt_starship_preexec] )) && prompt_starship_preexec "$raw" "$raw" "$raw"
-      if (: </dev/tty) 2>/dev/null; then
-        _omp_zsh_dispatch "$raw" </dev/tty
-      else
-        _omp_zsh_dispatch "$raw"
-      fi
-      local rc=$?
+      PROMPT=""
+      RPROMPT=""
       BUFFER=""
       CURSOR=0
-      (exit $rc)
-      (( $+functions[prompt_starship_precmd] )) && prompt_starship_precmd
-      zle reset-prompt
+      zle .accept-line
       return 0
     fi
   fi
