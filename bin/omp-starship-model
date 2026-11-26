@@ -1,0 +1,87 @@
+#!/bin/sh
+# Fast (~2ms) Starship helper: prints the active omp session model if a shell
+# session is active, otherwise the configured default model.
+
+# 1. Active session file: read latest model_change + thinking_level_change
+#    (falls back to latest assistant provider/model). Always reflects live TUI switches.
+if [ -n "$OMP_ZSH_SESSION_FILE" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
+  model=$(awk '
+    function extract_str(line, key,    pat, s) {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]+\""
+      if (match(line, pat)) {
+        s = substr(line, RSTART, RLENGTH)
+        sub("^\"" key "\"[[:space:]]*:[[:space:]]*\"", "", s)
+        sub(/"$/, "", s)
+        return s
+      }
+      return ""
+    }
+    /"type"[[:space:]]*:[[:space:]]*"model_change"/ {
+      v = extract_str($0, "model")
+      if (v != "") m = v
+    }
+    /"type"[[:space:]]*:[[:space:]]*"thinking_level_change"/ {
+      v = extract_str($0, "thinkingLevel")
+      if (v != "") {
+        tl = v
+      } else if ($0 ~ /"thinkingLevel"[[:space:]]*:[[:space:]]*null/) {
+        tl = ""
+      }
+    }
+    /"role"[[:space:]]*:[[:space:]]*"assistant"/ {
+      ap = extract_str($0, "provider")
+      am = extract_str($0, "model")
+      if (am != "") {
+        fallback = (ap != "" ? ap "/" am : am)
+      }
+    }
+    END {
+      out = (m != "" ? m : fallback)
+      if (out != "") {
+        if (tl != "" && index(out, ":") == 0) {
+          out = out ":" tl
+        }
+        print out
+      }
+    }
+  ' "$OMP_ZSH_SESSION_FILE" 2>/dev/null)
+
+  if [ -n "$model" ]; then
+    printf '● %s\n' "$model"
+    exit 0
+  fi
+fi
+
+# 2. Cached session model fallback
+if [ -n "$OMP_ZSH_SESSION_ID" ] && [ -n "$OMP_ZSH_MODEL" ]; then
+  printf '● %s\n' "$OMP_ZSH_MODEL"
+  exit 0
+fi
+
+# 3. Shell-level model override set via :/model before first prompt
+if [ -n "$OMP_ZSH_MODEL_OVERRIDE" ]; then
+  printf '%s\n' "$OMP_ZSH_MODEL_OVERRIDE"
+  exit 0
+fi
+
+# 4. Configured default model (project .omp/config.yml -> global config.yml)
+global_cfg="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/config.yml"
+set --
+[ -f .omp/config.yml ] && set -- .omp/config.yml
+[ -f "$global_cfg" ] && set -- "$@" "$global_cfg"
+[ $# -gt 0 ] || exit 0
+
+awk '
+  FNR == 1 { f = 0 }
+  /^modelRoles:/ { f = 1; next }
+  f && /^[^ ]/ { f = 0 }
+  f && /^[[:space:]]+default:/ {
+    sub(/^[[:space:]]+default:[[:space:]]*/, "")
+    sub(/[[:space:]]+#.*$/, "")
+    gsub(/^["\047]|["\047]$/, "")
+    if (length) {
+      print
+      exit
+    }
+  }
+' "$@" 2>/dev/null
