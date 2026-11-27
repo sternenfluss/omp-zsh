@@ -28,7 +28,7 @@ export function isThinkingLevel(val: string): val is ThinkingLevel {
 }
 
 /**
- * Splits a model spec like "aigo-gemini/gemini-4-neon:high" into model + thinking level.
+ * Splits a model spec like "anthropic/claude-sonnet-4-5:high" into model + thinking level.
  * Only splits when the trailing ":<token>" is a valid omp thinking level, so model IDs
  * containing colons (e.g. ":free", ":8b") remain intact.
  */

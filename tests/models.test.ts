@@ -14,8 +14,8 @@ import {
 
 describe("model helpers", () => {
   test("splits trailing thinking effort without mangling non-effort colons", () => {
-    expect(splitModelSpec("aigo-gemini/gemini-4-neon:high")).toEqual({
-      model: "aigo-gemini/gemini-4-neon",
+    expect(splitModelSpec("anthropic/claude-sonnet-4-5:high")).toEqual({
+      model: "anthropic/claude-sonnet-4-5",
       thinking: "high",
     });
     expect(splitModelSpec("openrouter/google/gemini:free")).toEqual({
@@ -30,29 +30,29 @@ describe("model helpers", () => {
   test("parses models.yml and omp __complete models output", () => {
     const yaml = `
 providers:
-  aigo-gemini:
+  google:
     models:
-      - id: gemini-4-neon
-        name: Gemini 4 Neon
+      - id: gemini-2.5-pro
+        name: Gemini 2.5 Pro
         reasoning: true
         contextWindow: 1000000
   openrouter:
     models:
-      - id: google/gemini-3-pro
+      - id: google/gemini-2.5-flash
         contextWindow: 200000
 `;
     const parsed = parseModelsYaml(yaml);
     expect(parsed).toHaveLength(2);
-    expect(parsed[0].key).toBe("aigo-gemini/gemini-4-neon");
+    expect(parsed[0].key).toBe("google/gemini-2.5-pro");
     expect(parsed[0].reasoning).toBe(true);
-    expect(parsed[1].key).toBe("openrouter/google/gemini-3-pro");
+    expect(parsed[1].key).toBe("openrouter/google/gemini-2.5-flash");
 
     const completed = parseCompleteModelsOutput(
-      "opencode-go/glm-5\topencode-go\nglm-5\topencode-go\nclaude-opus-5\tanthropic\n",
+      "openrouter/glm-4.5\topenrouter\nglm-4.5\topenrouter\nclaude-opus-4-5\tanthropic\n",
     );
     expect(completed.map((m) => m.key)).toEqual([
-      "opencode-go/glm-5",
-      "anthropic/claude-opus-5",
+      "openrouter/glm-4.5",
+      "anthropic/claude-opus-4-5",
     ]);
   });
 
@@ -65,15 +65,15 @@ providers:
       );
       const db = new Database(join(dir, "agent.db"));
       db.run(
-        "CREATE TABLE auth_credentials (provider TEXT, disabled_cause TEXT); INSERT INTO auth_credentials VALUES ('opencode-go', NULL);",
+        "CREATE TABLE auth_credentials (provider TEXT, disabled_cause TEXT); INSERT INTO auth_credentials VALUES ('openrouter', NULL);",
       );
       db.run(
-        "CREATE TABLE model_usage (model_key TEXT, last_used_at INTEGER); INSERT INTO model_usage VALUES ('beta/m3', 2000), ('opencode-go/glm-5', 1500);",
+        "CREATE TABLE model_usage (model_key TEXT, last_used_at INTEGER); INSERT INTO model_usage VALUES ('beta/m3', 2000), ('openrouter/glm-4.5', 1500);",
       );
       db.close();
 
       const fakeCatalog = () => [
-        { key: "opencode-go/glm-5", provider: "opencode-go", id: "glm-5", source: "catalog" as const },
+        { key: "openrouter/glm-4.5", provider: "openrouter", id: "glm-4.5", source: "catalog" as const },
         { key: "unauthed/x", provider: "unauthed", id: "x", source: "catalog" as const },
       ];
 
@@ -84,11 +84,11 @@ providers:
         catalogLoader: fakeCatalog,
         env: {},
       });
-      // Active first, then recent (beta/m3, opencode-go/glm-5), then remaining configured (alpha/m1); unauthed excluded
+      // Active first, then recent (beta/m3, openrouter/glm-4.5), then remaining configured (alpha/m1); unauthed excluded
       expect(configured.map((m) => m.key)).toEqual([
         "alpha/m2",
         "beta/m3",
-        "opencode-go/glm-5",
+        "openrouter/glm-4.5",
         "alpha/m1",
       ]);
 
@@ -108,22 +108,22 @@ providers:
   test("multi-token filterModels and context window formatting", () => {
     const list = parseModelsYaml(`
 providers:
-  packyapi-cc:
+  anthropic:
     models:
-      - id: claude-opus-5
-        name: Claude Opus 5
-      - id: claude-sonnet-5
-        name: Claude Sonnet 5
-  aigo-gemini:
+      - id: claude-opus-4-5
+        name: Claude Opus 4.5
+      - id: claude-sonnet-4-5
+        name: Claude Sonnet 4.5
+  google:
     models:
-      - id: gemini-4-neon
-        name: Gemini 4 Neon
+      - id: gemini-2.5-pro
+        name: Gemini 2.5 Pro
 `);
-    expect(filterModels(list, "packy opus").map((m) => m.key)).toEqual([
-      "packyapi-cc/claude-opus-5",
+    expect(filterModels(list, "anth opus").map((m) => m.key)).toEqual([
+      "anthropic/claude-opus-4-5",
     ]);
-    expect(filterModels(list, "gemini neon").map((m) => m.key)).toEqual([
-      "aigo-gemini/gemini-4-neon",
+    expect(filterModels(list, "gemini pro").map((m) => m.key)).toEqual([
+      "google/gemini-2.5-pro",
     ]);
     expect(formatContextWindow(1_000_000)).toBe("1M");
     expect(formatContextWindow(200_000)).toBe("200k");
