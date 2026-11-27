@@ -29,14 +29,88 @@ _omp_zsh_reset_session() {
 
 _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
-  print -r -- "  : <prompt>        Send prompt inline (fresh session on first use, continues within this shell)"
-  print -r -- "  :/new             Start a fresh session on the next ':' prompt"
-  print -r -- "  :/tui             Open current shell session in full omp TUI"
-  print -r -- "  :/resume <id>     Attach this shell to an existing session by ID prefix"
-  print -r -- "  :/model [spec]    Show or override model for this shell (':/model reset' to clear)"
-  print -r -- "  :/status          Show current shell session ID, file, and active model"
-  print -r -- "  :/help            Show this help"
+  print -r -- "  : <prompt>            Send prompt inline (fresh session on first use, continues in this shell)"
+  print -r -- "  :/model               Interactive model picker (fzf: Enter select, Ctrl-T +effort, Ctrl-A all)"
+  print -r -- "  :/model <spec|query>  Switch model (provider/model[:effort], :effort shorthand, or search)"
+  print -r -- "  :/model list [query]  List configured models (add --all for full catalog; alias: :/models)"
+  print -r -- "  :/model reset         Clear shell model override"
+  print -r -- "  :/sessions [query]    Interactive session picker with preview (aliases: :/session, :/s)"
+  print -r -- "  :/sessions list [q]   List recent sessions (add --cwd for current directory)"
+  print -r -- "  :/resume [id|query]   Attach to session by ID prefix, search, or interactive picker"
+  print -r -- "  :/continue [--any]    Attach to most recent session in cwd (fallback: global; alias: :/c)"
+  print -r -- "  :/new                 Clear current shell session so the next ':' starts fresh"
+  print -r -- "  :/tui                 Open current shell session in full interactive omp TUI"
+  print -r -- "  :/status              Show current shell session ID, file, and active model"
+  print -r -- "  :/help                Show this help"
   print -r -- $'\e[2;38;5;245m  Tip: prefix with a leading space (" : ...") to run Zsh builtin ":" directly.\e[0m'
+}
+
+_omp_zsh_open_tui() {
+  local -a omp_args=()
+  if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
+    omp_args+=(--resume "$OMP_ZSH_SESSION_ID")
+  fi
+  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+    local spec="$OMP_ZSH_MODEL_OVERRIDE"
+    local suffix="${spec##*:}"
+    if [[ "$spec" == *:* ]] && [[ "$suffix" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+      omp_args+=(--model "${spec%:*}" --thinking "$suffix")
+    else
+      omp_args+=(--model "$spec")
+    fi
+  fi
+  omp "${omp_args[@]}"
+  local rc=$?
+  # If attached to a session file, clear override after TUI exits so live TUI model switches take effect
+  if [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
+    export OMP_ZSH_MODEL_OVERRIDE=""
+  fi
+  return $rc
+}
+
+_omp_zsh_apply_model_state() {
+  local state_file="$1"
+  [[ -s "$state_file" ]] || return 0
+  local OMP_ZSH_ACTION=""
+  source "$state_file"
+  case "$OMP_ZSH_ACTION" in
+    reset)
+      export OMP_ZSH_MODEL_OVERRIDE=""
+      _omp_zsh_dim "Cleared model override."
+      ;;
+    set)
+      export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_MODEL_OVERRIDE"
+      _omp_zsh_dim "Model set to: ${OMP_ZSH_MODEL_OVERRIDE}"
+      ;;
+  esac
+}
+
+_omp_zsh_apply_session_state() {
+  local state_file="$1"
+  [[ -s "$state_file" ]] || return 0
+  local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
+  source "$state_file"
+  case "$OMP_ZSH_ACTION" in
+    new)
+      _omp_zsh_reset_session
+      ;;
+    attach)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
+      local note=""
+      [[ "$OMP_ZSH_SESSION_FALLBACK" == "1" ]] && note=" [latest global]"
+      if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
+        _omp_zsh_dim "Attached to ${short_id} (${OMP_ZSH_MODEL:-default})${note}: ${OMP_ZSH_SESSION_TITLE}"
+      else
+        _omp_zsh_dim "Attached to ${short_id} (${OMP_ZSH_MODEL:-default})${note}"
+      fi
+      ;;
+    tui)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      _omp_zsh_open_tui
+      return $?
+      ;;
+  esac
 }
 
 _omp_zsh_dispatch() {
@@ -50,58 +124,143 @@ _omp_zsh_dispatch() {
     arg="${arg#"${arg%%[![:space:]]*}"}"
     arg="${arg%"${arg##*[![:space:]]}"}"
 
+    local cli="${_OMP_ZSH_DIR}/src/cli.ts"
+    local state_file rc current
+
     case "$cmd" in
       /new|/reset)
         _omp_zsh_reset_session
         return 0
         ;;
       /tui)
-        if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
-          omp --resume "$OMP_ZSH_SESSION_ID"
-        else
-          omp
-        fi
+        _omp_zsh_open_tui
         return $?
         ;;
       /resume)
-        if [[ -z "$arg" ]]; then
-          _omp_zsh_err "Usage: :/resume <session-id-prefix>"
-          return 1
-        fi
-        local state_file
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        bun "${_OMP_ZSH_DIR}/src/runner.ts" --resolve-session "$arg" --state-file "$state_file"
-        local rc=$?
-        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
-          source "$state_file"
-          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-          _omp_zsh_dim "Attached to session ${OMP_ZSH_SESSION_ID} (${OMP_ZSH_MODEL:-default})"
+        if [[ -z "$arg" ]]; then
+          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+        else
+          bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$arg"
+        fi
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
         fi
         rm -f "$state_file"
         return $rc
         ;;
+      /sessions|/session|/s)
+        local sub="${arg%%[[:space:]]*}"
+        local rest="${arg#"$sub"}"
+        rest="${rest#"${rest%%[![:space:]]*}"}"
+
+        if [[ "$sub" == "list" || "$sub" == "ls" ]]; then
+          local -a list_args=(--active "$OMP_ZSH_SESSION_ID")
+          if [[ "$rest" == "--cwd"* ]]; then
+            list_args+=(--cwd "$PWD")
+            rest="${rest#--cwd}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+          fi
+          [[ -n "$rest" ]] && list_args+=(--query "$rest")
+          bun "$cli" sessions-list "${list_args[@]}"
+          return $?
+        fi
+
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a pick_args=(--active "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        if [[ "$sub" == "--cwd" || "$sub" == "." ]]; then
+          pick_args+=(--cwd "$PWD")
+          [[ -n "$rest" ]] && pick_args+=(--query "$rest")
+        elif [[ -n "$arg" ]]; then
+          pick_args+=(--query "$arg")
+        fi
+        bun "$cli" sessions-pick "${pick_args[@]}"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      /continue|/c)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a cont_args=(--cwd "$PWD" --state-file "$state_file")
+        [[ "$arg" == "--any" || "$arg" == "--all" || "$arg" == "-a" ]] && cont_args+=(--any)
+        bun "$cli" session-continue "${cont_args[@]}"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      /models)
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
+        local -a mlist_args=(--active "$current")
+        local q="$arg"
+        if [[ "$q" == "--all"* || "$q" == "-a"* ]]; then
+          mlist_args+=(--all)
+          q="${q#--all}"
+          q="${q#-a}"
+          q="${q#"${q%%[![:space:]]*}"}"
+        fi
+        [[ -n "$q" ]] && mlist_args+=(--query "$q")
+        bun "$cli" models-list "${mlist_args[@]}"
+        return $?
+        ;;
       /model)
-        if [[ -z "$arg" ]]; then
-          local current
-          current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
-          _omp_zsh_dim "Active model: ${current:-unknown}"
-          return 0
-        elif [[ "$arg" == "reset" || "$arg" == "default" ]]; then
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
+        local msub="${arg%%[[:space:]]*}"
+        local mrest="${arg#"$msub"}"
+        mrest="${mrest#"${mrest%%[![:space:]]*}"}"
+
+        if [[ "$arg" == "reset" || "$arg" == "default" ]]; then
           export OMP_ZSH_MODEL_OVERRIDE=""
           _omp_zsh_dim "Cleared model override."
           return 0
-        else
-          export OMP_ZSH_MODEL_OVERRIDE="$arg"
-          _omp_zsh_dim "Model override set to: ${arg}"
-          return 0
+        elif [[ "$msub" == "list" || "$msub" == "ls" ]]; then
+          local -a mlist_args=(--active "$current")
+          if [[ "$mrest" == "--all"* || "$mrest" == "-a"* ]]; then
+            mlist_args+=(--all)
+            mrest="${mrest#--all}"
+            mrest="${mrest#-a}"
+            mrest="${mrest#"${mrest%%[![:space:]]*}"}"
+          fi
+          [[ -n "$mrest" ]] && mlist_args+=(--query "$mrest")
+          bun "$cli" models-list "${mlist_args[@]}"
+          return $?
         fi
+
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        if [[ -z "$arg" ]]; then
+          bun "$cli" models-pick --active "$current" --state-file "$state_file"
+        elif [[ "$msub" == "--all" || "$msub" == "-a" ]]; then
+          local -a mp_args=(--all --active "$current" --state-file "$state_file")
+          [[ -n "$mrest" ]] && mp_args+=(--query "$mrest")
+          bun "$cli" models-pick "${mp_args[@]}"
+        elif [[ "$msub" == "find" || "$msub" == "search" ]]; then
+          local -a mp_args=(--active "$current" --state-file "$state_file")
+          [[ -n "$mrest" ]] && mp_args+=(--query "$mrest")
+          bun "$cli" models-pick "${mp_args[@]}"
+        else
+          bun "$cli" models-resolve --active "$current" --state-file "$state_file" -- "$arg"
+        fi
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_model_state "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
         ;;
       /status)
-        local current
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
-        print -r -- "session: ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
-        print -r -- "file:    ${OMP_ZSH_SESSION_FILE:-<none>}"
-        print -r -- "model:   ${current:-<default>}"
+        print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
+        print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
+        print -r -- "model:    ${current:-<default>}"
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
         return 0
         ;;
@@ -148,6 +307,7 @@ typeset -g _OMP_ZSH_SAVED_RPROMPT=""
 typeset -g _OMP_ZSH_HIDE_PROMPT=0
 
 _omp_zsh_precmd() {
+  (( $+functions[_omp_zsh_orig_main_paint] )) || _omp_zsh_install_highlighter
   if (( _OMP_ZSH_HIDE_PROMPT )); then
     PROMPT="$_OMP_ZSH_SAVED_PROMPT"
     RPROMPT="$_OMP_ZSH_SAVED_RPROMPT"
@@ -193,3 +353,182 @@ _omp_zsh_accept_line() {
 }
 
 zle -N accept-line _omp_zsh_accept_line
+
+# ---------------------------------------------------------------------------
+# Custom zsh-syntax-highlighting rules for `:` prompts and `:/` commands
+# ---------------------------------------------------------------------------
+typeset -gA ZSH_HIGHLIGHT_STYLES
+: ${ZSH_HIGHLIGHT_STYLES[omp-prefix]:=fg=cyan,bold}
+: ${ZSH_HIGHLIGHT_STYLES[omp-command]:=fg=green,bold}
+: ${ZSH_HIGHLIGHT_STYLES[omp-command-unknown]:=fg=red,bold}
+: ${ZSH_HIGHLIGHT_STYLES[omp-subcommand]:=fg=yellow}
+: ${ZSH_HIGHLIGHT_STYLES[omp-flag]:=fg=cyan}
+: ${ZSH_HIGHLIGHT_STYLES[omp-model]:=fg=cyan}
+: ${ZSH_HIGHLIGHT_STYLES[omp-effort]:=fg=magenta,bold}
+: ${ZSH_HIGHLIGHT_STYLES[omp-arg]:=none}
+: ${ZSH_HIGHLIGHT_STYLES[omp-prompt]:=none}
+: ${ZSH_HIGHLIGHT_STYLES[omp-file-ref]:=fg=cyan,underline}
+: ${ZSH_HIGHLIGHT_STYLES[omp-inline-code]:=fg=yellow}
+
+_omp_zsh_hl_add() {
+  local -i start=$1 end=$2
+  local style_key=$3
+  (( start < end )) || return
+  if (( $+functions[_zsh_highlight_add_highlight] )); then
+    _zsh_highlight_add_highlight $start $end "$style_key"
+  else
+    local style="${ZSH_HIGHLIGHT_STYLES[$style_key]:-none}"
+    region_highlight+=("$start $end $style, memo=zsh-syntax-highlighting")
+  fi
+}
+
+_omp_zsh_highlight_paint() {
+  emulate -L zsh
+  setopt localoptions extendedglob
+
+  local buf="$BUFFER"
+  local -i len=${#buf}
+  (( len >= 1 )) || return
+
+  # Leading `:` prefix
+  _omp_zsh_hl_add 0 1 omp-prefix
+  (( len > 1 )) || return
+
+  local -i i j tok_start tok_end arg_idx colon_pos
+  local cmd token base effort ch
+
+  # 1. Slash meta-commands (`:/...`)
+  if [[ "${buf[2]}" == "/" ]]; then
+    i=2
+    while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
+      (( i++ ))
+    done
+    # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
+    cmd="${buf[2,i-1]}"
+    case "$cmd" in
+      /new|/reset|/tui|/resume|/sessions|/session|/s|/continue|/c|/model|/models|/status|/help)
+        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
+        ;;
+      *)
+        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
+        ;;
+    esac
+
+    # Tokenize remaining arguments with exact character positions
+    arg_idx=0
+    while (( i <= len )); do
+      while (( i <= len )) && [[ "${buf[i]}" == [[:space:]] ]]; do
+        (( i++ ))
+      done
+      (( i <= len )) || break
+      tok_start=$(( i - 1 ))
+      j=$i
+      while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
+        (( j++ ))
+      done
+      tok_end=$(( j - 1 ))
+      token="${buf[i,j-1]}"
+      (( arg_idx++ ))
+
+      if [[ "$cmd" == (/model|/models) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|find|search|reset|default) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == (--all|-a) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        elif [[ "$token" == :* ]]; then
+          effort="${token#:}"
+          if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+            _omp_zsh_hl_add $tok_start $tok_end omp-effort
+          else
+            _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
+          fi
+        elif [[ "$token" == */* ]]; then
+          effort="${token##*:}"
+          if [[ "$token" == *:* ]] && [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+            base="${token%:*}"
+            colon_pos=$(( tok_start + ${#base} ))
+            _omp_zsh_hl_add $tok_start $colon_pos omp-model
+            _omp_zsh_hl_add $colon_pos $tok_end omp-effort
+          else
+            _omp_zsh_hl_add $tok_start $tok_end omp-model
+          fi
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$cmd" == (/sessions|/session|/s) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == (--cwd|--all|-a|.) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$cmd" == (/continue|/c) ]]; then
+        if [[ "$token" == (--any|--all|-a) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      else
+        if [[ "$token" == --* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      fi
+
+      i=$j
+    done
+    return
+  fi
+
+  # 2. Natural-language prompt (`: <prompt>`): neutralize Zsh shell syntax highlighting,
+  #    and lightly highlight `@file` references and matched inline `` `code` `` spans.
+  _omp_zsh_hl_add 1 $len omp-prompt
+
+  i=2
+  while (( i <= len )); do
+    ch="${buf[i]}"
+    # Matched inline backtick span
+    if [[ "$ch" == '`' ]]; then
+      j=$(( i + 1 ))
+      while (( j <= len )) && [[ "${buf[j]}" != '`' ]]; do
+        (( j++ ))
+      done
+      if (( j <= len )); then
+        _omp_zsh_hl_add $(( i - 1 )) $j omp-inline-code
+        i=$(( j + 1 ))
+        continue
+      fi
+    fi
+    # `@file` reference (at start of prompt or after whitespace)
+    if [[ "$ch" == "@" ]] && { (( i == 2 )) || [[ "${buf[i-1]}" == [[:space:]] ]]; }; then
+      j=$(( i + 1 ))
+      while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
+        (( j++ ))
+      done
+      if (( j > i + 1 )); then
+        _omp_zsh_hl_add $(( i - 1 )) $(( j - 1 )) omp-file-ref
+        i=$j
+        continue
+      fi
+    fi
+    (( i++ ))
+  done
+}
+
+_omp_zsh_install_highlighter() {
+  (( $+functions[_zsh_highlight_highlighter_main_paint] )) || return 1
+  (( $+functions[_omp_zsh_orig_main_paint] )) && return 0
+  functions[_omp_zsh_orig_main_paint]="${functions[_zsh_highlight_highlighter_main_paint]}"
+  _zsh_highlight_highlighter_main_paint() {
+    if [[ "$BUFFER" == :* ]]; then
+      _omp_zsh_highlight_paint
+      return
+    fi
+    _omp_zsh_orig_main_paint "$@"
+  }
+  return 0
+}
+
+_omp_zsh_install_highlighter

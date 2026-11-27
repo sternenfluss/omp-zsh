@@ -1,0 +1,532 @@
+#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  THINKING_LEVELS,
+  filterModels,
+  formatModelDisplay,
+  isThinkingLevel,
+  loadModels,
+  splitModelSpec,
+} from "./models.ts";
+import {
+  extractSessionIdFromFile,
+  findSessionFile,
+  formatSessionDisplay,
+  listSessions,
+  readConfigDefaultModel,
+  readSessionModel,
+  readSessionSummary,
+  renderSessionPreview,
+} from "./session.ts";
+
+const RESET = "\x1b[0m";
+const DIM = "\x1b[2;38;5;245m";
+const RED = "\x1b[31m";
+
+const SELF_PATH = fileURLToPath(import.meta.url);
+
+function shQuote(val: string): string {
+  return `'${val.replace(/'/g, "'\\''")}'`;
+}
+
+function writeVars(stateFile: string | undefined, vars: Record<string, string | undefined>): void {
+  if (!stateFile) return;
+  const lines: string[] = [];
+  for (const [k, v] of Object.entries(vars)) {
+    if (v !== undefined) {
+      lines.push(`${k}=${shQuote(v)}`);
+    }
+  }
+  writeFileSync(stateFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
+}
+
+function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; positional: string[] } {
+  const flags: Record<string, string | boolean> = {};
+  const positional: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (
+      a === "--all" ||
+      a === "-a" ||
+      a === "--fzf-lines" ||
+      a === "--any" ||
+      a === "--no-color"
+    ) {
+      flags[a === "-a" ? "--all" : a] = true;
+    } else if (
+      (a === "--active" ||
+        a === "--query" ||
+        a === "--state-file" ||
+        a === "--cwd" ||
+        a === "--limit") &&
+      i + 1 < argv.length
+    ) {
+      flags[a] = argv[++i];
+    } else if (a === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    } else {
+      positional.push(a);
+    }
+  }
+  return { flags, positional };
+}
+
+function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
+  const v = flags[name];
+  return typeof v === "string" ? v : undefined;
+}
+
+function runFzf(lines: string[], extraArgs: string[]): { code: number; stdout: string } {
+  const fzfPath = Bun.which("fzf");
+  if (!fzfPath) {
+    return { code: 127, stdout: "" };
+  }
+  const proc = Bun.spawnSync([fzfPath, ...extraArgs], {
+    stdin: new TextEncoder().encode(lines.join("\n") + (lines.length ? "\n" : "")),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  return {
+    code: proc.exitCode,
+    stdout: new TextDecoder().decode(proc.stdout),
+  };
+}
+
+function pickThinkingLevel(modelKey: string): string | null {
+  const options = ["(default)", ...THINKING_LEVELS];
+  const res = runFzf(options, [
+    "--height=14",
+    "--layout=reverse",
+    "--border=rounded",
+    `--prompt=effort (${modelKey})> `,
+    "--header=Select thinking effort level (Esc to cancel)",
+  ]);
+  if (res.code !== 0) return null;
+  const choice = res.stdout.trim();
+  if (!choice) return null;
+  return choice === "(default)" ? "" : choice;
+}
+
+function cmdModelsList(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const includeAll = Boolean(flags["--all"]);
+  const fzfLines = Boolean(flags["--fzf-lines"]);
+  const active = strFlag(flags, "--active") || "";
+  const query = strFlag(flags, "--query") ?? positional.join(" ");
+  const useColor = fzfLines || (!flags["--no-color"] && Boolean(process.stdout.isTTY));
+
+  let models = loadModels({ includeAll, activeModel: active });
+  if (query.trim()) {
+    models = filterModels(models, query);
+  }
+
+  if (models.length === 0) {
+    if (!fzfLines) {
+      process.stderr.write(`${DIM}No models matched${query ? ` "${query}"` : ""}.${RESET}\n`);
+    }
+    return 0;
+  }
+
+  for (const m of models) {
+    const display = formatModelDisplay(m, active, useColor);
+    if (fzfLines) {
+      process.stdout.write(`${m.key}\t${display}\n`);
+    } else {
+      process.stdout.write(`${display}\n`);
+    }
+  }
+  return 0;
+}
+
+function cmdModelsPick(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const includeAll = Boolean(flags["--all"]);
+  const active = strFlag(flags, "--active") || readConfigDefaultModel() || "";
+  const query = strFlag(flags, "--query") ?? positional.join(" ");
+  const stateFile = strFlag(flags, "--state-file");
+
+  if (!Bun.which("fzf") || !process.stderr.isTTY) {
+    return cmdModelsList(argv);
+  }
+
+  const models = loadModels({ includeAll, activeModel: active });
+  const lines = models.map((m) => `${m.key}\t${formatModelDisplay(m, active, true)}`);
+
+  const reloadAll = `bun ${shQuote(SELF_PATH)} models-list --all --fzf-lines --active ${shQuote(active)}`;
+  const reloadCfg = `bun ${shQuote(SELF_PATH)} models-list --fzf-lines --active ${shQuote(active)}`;
+
+  const fzfArgs = [
+    "--ansi",
+    "--delimiter=\t",
+    "--with-nth=2..",
+    "--layout=reverse",
+    "--height=65%",
+    "--border=rounded",
+    `--prompt=${includeAll ? "all models> " : "model> "}`,
+    `--header=Active: ${active || "default"}  |  Enter: select  Ctrl-T: +effort  Ctrl-A: all  Ctrl-R: configured  Ctrl-X: reset`,
+    "--expect=ctrl-t,ctrl-x",
+    `--bind=ctrl-a:reload(${reloadAll})+change-prompt(all models> )`,
+    `--bind=ctrl-r:reload(${reloadCfg})+change-prompt(model> )`,
+  ];
+  if (query.trim()) {
+    fzfArgs.push("--query", query.trim());
+  }
+
+  const res = runFzf(lines, fzfArgs);
+  if (res.code !== 0) {
+    // User pressed Esc / Ctrl-C
+    return 0;
+  }
+
+  const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+  const key = (outLines[0] ?? "").trim();
+  const selectedLine = outLines[1] ?? "";
+
+  if (key === "ctrl-x") {
+    writeVars(stateFile, { OMP_ZSH_ACTION: "reset" });
+    return 0;
+  }
+
+  const tab = selectedLine.indexOf("\t");
+  const selectedKey = (tab === -1 ? selectedLine : selectedLine.slice(0, tab)).trim();
+  if (!selectedKey) return 0;
+
+  let finalSpec = selectedKey;
+  if (key === "ctrl-t") {
+    const effort = pickThinkingLevel(selectedKey);
+    if (effort === null) return 0; // cancelled effort selection
+    if (effort) {
+      finalSpec = `${selectedKey}:${effort}`;
+    }
+  }
+
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: "set",
+    OMP_ZSH_MODEL_OVERRIDE: finalSpec,
+  });
+  return 0;
+}
+
+function cmdModelsResolve(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const spec = positional.join(" ").trim();
+  const active = strFlag(flags, "--active") || readConfigDefaultModel() || "";
+  const stateFile = strFlag(flags, "--state-file");
+
+  if (!spec) {
+    return cmdModelsPick(argv);
+  }
+
+  // Shorthand effort switch: `:/model :high`, `:/model :off`, etc.
+  if (spec.startsWith(":")) {
+    const effort = spec.slice(1).trim();
+    if (!isThinkingLevel(effort)) {
+      process.stderr.write(
+        `${RED}Invalid thinking level "${effort}". Valid: ${THINKING_LEVELS.join(", ")}${RESET}\n`,
+      );
+      return 1;
+    }
+    const base = splitModelSpec(active.replace(/^●\s*/, "")).model;
+    if (!base) {
+      process.stderr.write(`${RED}Cannot set effort "${effort}": no active or default model found.${RESET}\n`);
+      return 1;
+    }
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "set",
+      OMP_ZSH_MODEL_OVERRIDE: `${base}:${effort}`,
+    });
+    return 0;
+  }
+
+  // Direct provider/model[:effort] specification
+  if (spec.includes("/")) {
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "set",
+      OMP_ZSH_MODEL_OVERRIDE: spec,
+    });
+    return 0;
+  }
+
+  // Search configured models for unambiguous match or interactive disambiguation
+  const configured = loadModels({ includeAll: false, activeModel: active });
+  const exact = configured.find((m) => m.id.toLowerCase() === spec.toLowerCase());
+  if (exact) {
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "set",
+      OMP_ZSH_MODEL_OVERRIDE: exact.key,
+    });
+    return 0;
+  }
+
+  const matches = filterModels(configured, spec);
+  if (matches.length === 1) {
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "set",
+      OMP_ZSH_MODEL_OVERRIDE: matches[0].key,
+    });
+    return 0;
+  }
+
+  if (matches.length > 1) {
+    if (Bun.which("fzf") && process.stderr.isTTY) {
+      return cmdModelsPick([
+        "--active",
+        active,
+        "--query",
+        spec,
+        ...(stateFile ? ["--state-file", stateFile] : []),
+      ]);
+    }
+    process.stderr.write(`${DIM}Multiple models match "${spec}":${RESET}\n`);
+    for (const m of matches.slice(0, 15)) {
+      process.stderr.write(`  ${formatModelDisplay(m, active, Boolean(process.stderr.isTTY))}\n`);
+    }
+    return 1;
+  }
+
+  // 0 matches in configured models: still allow passing omp's native fuzzy spec
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: "set",
+    OMP_ZSH_MODEL_OVERRIDE: spec,
+  });
+  return 0;
+}
+
+function cmdSessionsList(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const fzfLines = Boolean(flags["--fzf-lines"]);
+  const cwd = strFlag(flags, "--cwd");
+  const active = strFlag(flags, "--active") || "";
+  const query = strFlag(flags, "--query") ?? positional.join(" ");
+  const limitRaw = strFlag(flags, "--limit");
+  const limit = limitRaw ? Number.parseInt(limitRaw, 10) : fzfLines ? 200 : 25;
+  const useColor = fzfLines || (!flags["--no-color"] && Boolean(process.stdout.isTTY));
+
+  const sessions = listSessions({
+    cwd,
+    query,
+    limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+  });
+
+  if (sessions.length === 0) {
+    if (!fzfLines) {
+      process.stderr.write(
+        `${DIM}No sessions found${cwd ? ` in ${cwd}` : ""}${query ? ` matching "${query}"` : ""}.${RESET}\n`,
+      );
+    }
+    return 0;
+  }
+
+  for (const s of sessions) {
+    const display = formatSessionDisplay(s, active, useColor);
+    if (fzfLines) {
+      process.stdout.write(`${s.file}\t${display}\n`);
+    } else {
+      process.stdout.write(`${display}\n`);
+    }
+  }
+  return 0;
+}
+
+function cmdSessionsPick(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const cwd = strFlag(flags, "--cwd");
+  const active = strFlag(flags, "--active") || "";
+  const query = strFlag(flags, "--query") ?? positional.join(" ");
+  const stateFile = strFlag(flags, "--state-file");
+
+  if (!Bun.which("fzf") || !process.stderr.isTTY) {
+    return cmdSessionsList(argv);
+  }
+
+  const sessions = listSessions({ cwd, limit: 200 });
+  if (sessions.length === 0 && !cwd) {
+    process.stderr.write(`${DIM}No omp sessions found.${RESET}\n`);
+    return 0;
+  }
+
+  const lines = sessions.map((s) => `${s.file}\t${formatSessionDisplay(s, active, true)}`);
+  const currentDir = cwd || process.cwd();
+  const reloadLocal = `bun ${shQuote(SELF_PATH)} sessions-list --cwd ${shQuote(currentDir)} --fzf-lines --active ${shQuote(active)}`;
+  const reloadAll = `bun ${shQuote(SELF_PATH)} sessions-list --fzf-lines --active ${shQuote(active)}`;
+  const previewCmd = `bun ${shQuote(SELF_PATH)} session-preview {1}`;
+
+  const fzfArgs = [
+    "--ansi",
+    "--delimiter=\t",
+    "--with-nth=2..",
+    "--layout=reverse",
+    "--height=75%",
+    "--border=rounded",
+    `--prompt=${cwd ? "session (cwd)> " : "session> "}`,
+    "--header=Enter: attach  Ctrl-O: open TUI  Ctrl-L: this dir  Ctrl-A: all dirs  Ctrl-N: new session",
+    "--expect=ctrl-o,ctrl-n",
+    `--preview=${previewCmd}`,
+    "--preview-window=down:45%:wrap:border-top",
+    `--bind=ctrl-l:reload(${reloadLocal})+change-prompt(session (cwd)> )`,
+    `--bind=ctrl-a:reload(${reloadAll})+change-prompt(session> )`,
+  ];
+  if (query.trim()) {
+    fzfArgs.push("--query", query.trim());
+  }
+
+  const res = runFzf(lines, fzfArgs);
+  if (res.code !== 0) {
+    return 0;
+  }
+
+  const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+  const key = (outLines[0] ?? "").trim();
+  const selectedLine = outLines[1] ?? "";
+
+  if (key === "ctrl-n") {
+    writeVars(stateFile, { OMP_ZSH_ACTION: "new" });
+    return 0;
+  }
+
+  const tab = selectedLine.indexOf("\t");
+  const file = (tab === -1 ? selectedLine : selectedLine.slice(0, tab)).trim();
+  if (!file) return 0;
+
+  const summary = readSessionSummary(file);
+  const id = summary?.id || extractSessionIdFromFile(file);
+  if (!id) {
+    process.stderr.write(`${RED}Could not read session ID from ${file}${RESET}\n`);
+    return 1;
+  }
+
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: key === "ctrl-o" ? "tui" : "attach",
+    OMP_ZSH_SESSION_ID: id,
+    OMP_ZSH_SESSION_FILE: file,
+    OMP_ZSH_MODEL: summary?.model || readSessionModel(file) || "",
+    OMP_ZSH_SESSION_TITLE: summary?.title || "",
+  });
+  return 0;
+}
+
+function cmdSessionsResolve(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const query = positional.join(" ").trim();
+  const active = strFlag(flags, "--active") || "";
+  const stateFile = strFlag(flags, "--state-file");
+
+  if (!query) {
+    return cmdSessionsPick(argv);
+  }
+
+  // 1. Direct session ID prefix or path match
+  const direct = findSessionFile(query);
+  if (direct) {
+    const summary = readSessionSummary(direct);
+    const id = summary?.id || extractSessionIdFromFile(direct);
+    if (id) {
+      writeVars(stateFile, {
+        OMP_ZSH_ACTION: "attach",
+        OMP_ZSH_SESSION_ID: id,
+        OMP_ZSH_SESSION_FILE: direct,
+        OMP_ZSH_MODEL: summary?.model || readSessionModel(direct) || "",
+        OMP_ZSH_SESSION_TITLE: summary?.title || "",
+      });
+      return 0;
+    }
+  }
+
+  // 2. Search across session titles/cwds/models/ids
+  const matches = listSessions({ query, limit: 50 });
+  if (matches.length === 1) {
+    const m = matches[0];
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "attach",
+      OMP_ZSH_SESSION_ID: m.id,
+      OMP_ZSH_SESSION_FILE: m.file,
+      OMP_ZSH_MODEL: m.model || "",
+      OMP_ZSH_SESSION_TITLE: m.title,
+    });
+    return 0;
+  }
+
+  if (matches.length > 1) {
+    if (Bun.which("fzf") && process.stderr.isTTY) {
+      return cmdSessionsPick([
+        "--active",
+        active,
+        "--query",
+        query,
+        ...(stateFile ? ["--state-file", stateFile] : []),
+      ]);
+    }
+    process.stderr.write(`${DIM}Multiple sessions match "${query}":${RESET}\n`);
+    for (const s of matches.slice(0, 15)) {
+      process.stderr.write(`  ${formatSessionDisplay(s, active, Boolean(process.stderr.isTTY))}\n`);
+    }
+    return 1;
+  }
+
+  process.stderr.write(`${RED}Session not found: ${query}${RESET}\n`);
+  return 1;
+}
+
+function cmdSessionContinue(argv: string[]): number {
+  const { flags } = parseFlags(argv);
+  const cwd = flags["--any"] ? undefined : strFlag(flags, "--cwd") || process.cwd();
+  const stateFile = strFlag(flags, "--state-file");
+
+  let sessions = cwd ? listSessions({ cwd, limit: 1 }) : [];
+  let fellBack = false;
+  if (sessions.length === 0) {
+    sessions = listSessions({ limit: 1 });
+    fellBack = Boolean(cwd);
+  }
+  if (sessions.length === 0) {
+    process.stderr.write(`${RED}No existing omp sessions found.${RESET}\n`);
+    return 1;
+  }
+
+  const s = sessions[0];
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: "attach",
+    OMP_ZSH_SESSION_ID: s.id,
+    OMP_ZSH_SESSION_FILE: s.file,
+    OMP_ZSH_MODEL: s.model || "",
+    OMP_ZSH_SESSION_TITLE: s.title,
+    OMP_ZSH_SESSION_FALLBACK: fellBack ? "1" : "0",
+  });
+  return 0;
+}
+
+function cmdSessionPreview(argv: string[]): number {
+  const file = argv[0];
+  if (!file) return 1;
+  process.stdout.write(renderSessionPreview(file));
+  return 0;
+}
+
+function main(): number {
+  const [sub, ...rest] = process.argv.slice(2);
+  switch (sub) {
+    case "models-list":
+      return cmdModelsList(rest);
+    case "models-pick":
+      return cmdModelsPick(rest);
+    case "models-resolve":
+      return cmdModelsResolve(rest);
+    case "sessions-list":
+      return cmdSessionsList(rest);
+    case "sessions-pick":
+      return cmdSessionsPick(rest);
+    case "sessions-resolve":
+      return cmdSessionsResolve(rest);
+    case "session-continue":
+      return cmdSessionContinue(rest);
+    case "session-preview":
+      return cmdSessionPreview(rest);
+    default:
+      process.stderr.write(`${RED}Unknown cli command: ${sub ?? "(none)"}${RESET}\n`);
+      return 1;
+  }
+}
+
+process.exit(main());

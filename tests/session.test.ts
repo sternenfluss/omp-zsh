@@ -5,8 +5,11 @@ import { join } from "node:path";
 import {
   extractSessionIdFromFile,
   findSessionFile,
+  formatRelativeTime,
+  listSessions,
   readConfigDefaultModel,
   readSessionModel,
+  renderSessionPreview,
 } from "../src/session.ts";
 
 describe("session helpers", () => {
@@ -71,6 +74,73 @@ describe("session helpers", () => {
 
       writeFileSync(join(proj, ".omp", "config.yml"), 'modelRoles:\n  default: "proj/model:low" # note\n');
       expect(readConfigDefaultModel(proj, agent)).toBe("proj/model:low");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("lists, filters, and previews sessions while skipping subdirectory jsonl files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-list-"));
+    try {
+      const sessDir = join(dir, "sessions", "-workspace");
+      const subChangeDir = join(sessDir, "2026-11-26T17-00-00-000Z_aaa11111");
+      mkdirSync(subChangeDir, { recursive: true });
+
+      // Should be ignored (inside nested directory, not a session file)
+      writeFileSync(join(subChangeDir, "changes.jsonl"), '{"type":"change"}\n');
+
+      const file1 = join(sessDir, "2026-11-26T17-00-00-000Z_aaa11111-0000.jsonl");
+      writeFileSync(
+        file1,
+        [
+          JSON.stringify({ type: "title", title: "Fix auth bug" }),
+          JSON.stringify({ type: "session", version: 3, id: "aaa11111-0000", cwd: "/proj/a" }),
+          JSON.stringify({ type: "model_change", model: "aigo-gemini/gemini-4-neon" }),
+          JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
+          JSON.stringify({
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text: "Check login.ts" }] },
+          }),
+          JSON.stringify({
+            type: "message",
+            message: { role: "assistant", content: [{ type: "text", text: "Found the race." }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const file2 = join(sessDir, "2026-11-26T18-00-00-000Z_bbb22222-0000.jsonl");
+      writeFileSync(
+        file2,
+        [
+          JSON.stringify({ type: "session", version: 3, id: "bbb22222-0000", cwd: "/proj/b" }),
+          JSON.stringify({
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text: "Refactor parser" }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const all = listSessions({ agentDir: dir });
+      expect(all).toHaveLength(2);
+
+      const onlyA = listSessions({ agentDir: dir, cwd: "/proj/a" });
+      expect(onlyA).toHaveLength(1);
+      expect(onlyA[0].title).toBe("Fix auth bug");
+      expect(onlyA[0].model).toBe("aigo-gemini/gemini-4-neon:high");
+      expect(onlyA[0].turnCount).toBe(1);
+
+      const searched = listSessions({ agentDir: dir, query: "refactor parser" });
+      expect(searched).toHaveLength(1);
+      expect(searched[0].id).toBe("bbb22222-0000");
+
+      const preview = renderSessionPreview(file1);
+      expect(preview).toContain("Fix auth bug");
+      expect(preview).toContain("Check login.ts");
+      expect(preview).toContain("Found the race.");
+
+      expect(formatRelativeTime(100_000, 130_000)).toBe("now");
+      expect(formatRelativeTime(100_000, 400_000)).toBe("5m");
+      expect(formatRelativeTime(100_000, 100_000 + 7_200_000)).toBe("2h");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

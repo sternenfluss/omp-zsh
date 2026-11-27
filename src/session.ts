@@ -189,3 +189,297 @@ export function writeStateFile(stateFile: string, state: SessionState): void {
   }
   writeFileSync(stateFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
 }
+
+export interface SessionSummary {
+  id: string;
+  shortId: string;
+  file: string;
+  cwd: string;
+  title: string;
+  model: string | null;
+  mtimeMs: number;
+  turnCount: number;
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item);
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        parts.push(rec.text);
+      }
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+
+export function readSessionSummary(sessionFile: string, mtimeMs?: number): SessionSummary | null {
+  if (!existsSync(sessionFile)) return null;
+  let content: string;
+  let resolvedMtime = mtimeMs ?? 0;
+  try {
+    if (mtimeMs === undefined) {
+      resolvedMtime = statSync(sessionFile).mtimeMs;
+    }
+    content = readFileSync(sessionFile, "utf8");
+  } catch {
+    return null;
+  }
+
+  let id: string | null = null;
+  let cwd = "";
+  let title = "";
+  let firstUserPrompt = "";
+  let model: string | null = null;
+  let thinkingLevel: string | null = null;
+  let assistantModel: string | null = null;
+  let turnCount = 0;
+
+  for (const line of content.split("\n")) {
+    if (!line.trim()) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const type = obj.type;
+    if (type === "title" && typeof obj.title === "string" && obj.title.trim()) {
+      title = obj.title.trim();
+    } else if (type === "session") {
+      if (typeof obj.id === "string" && obj.id) id = obj.id;
+      if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
+    } else if (type === "model_change" && typeof obj.model === "string" && obj.model) {
+      model = obj.model;
+    } else if (type === "thinking_level_change") {
+      thinkingLevel =
+        typeof obj.thinkingLevel === "string" && obj.thinkingLevel.length > 0
+          ? obj.thinkingLevel
+          : null;
+    } else if (type === "message" && obj.message && typeof obj.message === "object") {
+      const msg = obj.message as Record<string, unknown>;
+      if (msg.role === "user") {
+        turnCount++;
+        if (!firstUserPrompt) {
+          const txt = extractMessageText(msg.content);
+          if (txt) firstUserPrompt = txt;
+        }
+      } else if (msg.role === "assistant" && typeof msg.model === "string" && msg.model) {
+        assistantModel =
+          typeof msg.provider === "string" && msg.provider
+            ? `${msg.provider}/${msg.model}`
+            : msg.model;
+      }
+    }
+  }
+
+  if (!id) {
+    id = extractSessionIdFromFile(sessionFile);
+  }
+  if (!id) return null;
+
+  const baseModel = model || assistantModel;
+  const resolvedModel =
+    baseModel && thinkingLevel && !baseModel.includes(":")
+      ? `${baseModel}:${thinkingLevel}`
+      : baseModel;
+
+  const cleanTitle = (title || firstUserPrompt || "(empty session)").replace(/\s+/g, " ").trim();
+  return {
+    id,
+    shortId: id.slice(0, 8),
+    file: sessionFile,
+    cwd,
+    title: cleanTitle,
+    model: resolvedModel,
+    mtimeMs: resolvedMtime,
+    turnCount,
+  };
+}
+
+export interface ListSessionsOptions {
+  agentDir?: string;
+  cwd?: string;
+  query?: string;
+  limit?: number;
+}
+
+export function listSessions(opts: ListSessionsOptions = {}): SessionSummary[] {
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const sessionsRoot = join(agentDir, "sessions");
+  if (!existsSync(sessionsRoot)) return [];
+
+  const candidates: Array<{ file: string; mtimeMs: number }> = [];
+
+  for (const dirEntry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+    if (!dirEntry.isDirectory()) continue;
+    const subDir = join(sessionsRoot, dirEntry.name);
+    let entries: ReturnType<typeof readdirSync>;
+    try {
+      entries = readdirSync(subDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const name = entry.name;
+      if (!name.endsWith(".jsonl") || name.startsWith(".")) continue;
+      if (name.lastIndexOf("_") === -1) continue;
+      const fullPath = join(subDir, name);
+      try {
+        const st = statSync(fullPath);
+        candidates.push({ file: fullPath, mtimeMs: st.mtimeMs });
+      } catch {
+        // skip unreadable file
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const tokens = (opts.query ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const targetCwd = opts.cwd ? opts.cwd.replace(/\/+$/, "") : "";
+  const results: SessionSummary[] = [];
+
+  for (const cand of candidates) {
+    const summary = readSessionSummary(cand.file, cand.mtimeMs);
+    if (!summary) continue;
+
+    if (targetCwd) {
+      const sessCwd = summary.cwd.replace(/\/+$/, "");
+      if (sessCwd !== targetCwd) continue;
+    }
+
+    if (tokens.length > 0) {
+      const hay =
+        `${summary.id} ${summary.title} ${summary.cwd} ${summary.model ?? ""}`.toLowerCase();
+      if (!tokens.every((t) => hay.includes(t))) continue;
+    }
+
+    results.push(summary);
+    if (opts.limit && results.length >= opts.limit) break;
+  }
+
+  return results;
+}
+
+export function formatRelativeTime(mtimeMs: number, nowMs: number = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - mtimeMs) / 1000));
+  if (diffSec < 60) return "now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d`;
+  const diffMo = Math.floor(diffDay / 30);
+  if (diffMo < 12) return `${diffMo}mo`;
+  return `${Math.floor(diffDay / 365)}y`;
+}
+
+export function shortenPath(p: string, home: string = homedir()): string {
+  if (!p) return "-";
+  if (p === home) return "~";
+  if (p.startsWith(`${home}/`)) return `~${p.slice(home.length)}`;
+  return p;
+}
+
+function truncateText(s: string, max: number): string {
+  if (s.length <= max) return s;
+  return `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+export function formatSessionDisplay(
+  s: SessionSummary,
+  activeSessionId?: string,
+  useColor = true,
+): string {
+  const RESET = "\x1b[0m";
+  const BOLD = "\x1b[1m";
+  const DIM = "\x1b[2;38;5;245m";
+  const CYAN = "\x1b[36m";
+  const GREEN = "\x1b[32m";
+  const MAGENTA = "\x1b[35m";
+
+  const isActive = Boolean(activeSessionId && s.id === activeSessionId);
+  const badge = isActive ? (useColor ? `${GREEN}●${RESET}` : "*") : " ";
+  const age = formatRelativeTime(s.mtimeMs).padStart(4);
+  const cwdShort = truncateText(shortenPath(s.cwd), 24).padEnd(24);
+  const title = truncateText(s.title, 44).padEnd(44);
+  const modelShort = s.model ? truncateText(s.model, 32) : "default";
+
+  if (!useColor) {
+    return `${badge} ${age}  ${s.shortId}  ${cwdShort}  ${title}  ${modelShort}`;
+  }
+  return `${badge} ${DIM}${age}${RESET}  ${isActive ? BOLD + GREEN : CYAN}${s.shortId}${RESET}  ${DIM}${cwdShort}${RESET}  ${isActive ? BOLD : ""}${title}${RESET}  ${MAGENTA}${modelShort}${RESET}`;
+}
+
+export function renderSessionPreview(sessionFile: string, maxMessages = 8): string {
+  const summary = readSessionSummary(sessionFile);
+  if (!summary) return "Unable to read session.";
+
+  const RESET = "\x1b[0m";
+  const BOLD = "\x1b[1m";
+  const DIM = "\x1b[2;38;5;245m";
+  const CYAN = "\x1b[36m";
+  const GREEN = "\x1b[32m";
+  const MAGENTA = "\x1b[35m";
+
+  const lines: string[] = [];
+  lines.push(`${BOLD}${summary.title}${RESET}`);
+  lines.push(
+    `${DIM}id:${RESET} ${CYAN}${summary.id}${RESET}   ${DIM}updated:${RESET} ${new Date(summary.mtimeMs).toLocaleString()}`,
+  );
+  lines.push(
+    `${DIM}cwd:${RESET} ${shortenPath(summary.cwd)}   ${DIM}model:${RESET} ${MAGENTA}${summary.model ?? "default"}${RESET}   ${DIM}turns:${RESET} ${summary.turnCount}`,
+  );
+  lines.push(`${DIM}${"─".repeat(72)}${RESET}`);
+
+  const messages: Array<{ role: "user" | "assistant"; text: string }> = [];
+  try {
+    const raw = readFileSync(sessionFile, "utf8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "message" && obj.message && typeof obj.message === "object") {
+          const role = obj.message.role;
+          if (role === "user" || role === "assistant") {
+            const text = extractMessageText(obj.message.content);
+            if (text) messages.push({ role, text });
+          }
+        }
+      } catch {
+        // skip malformed
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const recent = messages.slice(-maxMessages);
+  if (recent.length === 0) {
+    lines.push(`${DIM}(no messages yet)${RESET}`);
+  } else {
+    if (messages.length > recent.length) {
+      lines.push(`${DIM}… ${messages.length - recent.length} earlier messages …${RESET}`);
+    }
+    for (const m of recent) {
+      const tag =
+        m.role === "user" ? `${BOLD}${GREEN}You:${RESET}` : `${BOLD}${CYAN}omp:${RESET}`;
+      lines.push(`${tag} ${truncateText(m.text, 220)}`);
+    }
+  }
+
+  return lines.join("\n") + "\n";
+}

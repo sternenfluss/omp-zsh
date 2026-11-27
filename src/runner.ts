@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { StreamingMarkdownRenderer } from "./markdown.ts";
+import { splitModelSpec } from "./models.ts";
 import {
   extractSessionIdFromFile,
   findSessionFile,
@@ -159,7 +160,9 @@ async function run(): Promise<number> {
     ompCmd.push("--resume", args.sessionId);
   }
   if (args.model) {
-    ompCmd.push("--model", args.model);
+    const { model, thinking } = splitModelSpec(args.model);
+    if (model) ompCmd.push("--model", model);
+    if (thinking) ompCmd.push("--thinking", thinking);
   }
   if (args.allowHome || process.env.OMP_ZSH_ALLOW_HOME === "1") {
     ompCmd.push("--allow-home");
