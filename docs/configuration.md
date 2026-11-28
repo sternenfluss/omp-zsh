@@ -79,11 +79,19 @@ right_format = '${custom.omp}'
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
 format = '$output'
+
+# Optional top-line todo progress badge (renders automatically inside `$all` when active session has todos)
+[custom.omp_todo]
+command = 'omp-starship-model --todo'
+when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
+format = '($output )'
 ```
 
 ### Indicator Format
-- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
+- **Active session (`[custom.omp]`):** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
+- **Todo badge (`[custom.omp_todo]`):** hidden when idle or at 0 todos; colored amber (`☐ 1/3`) while tasks remain open and muted (`✓ 3/3`) when all tasks are completed. Shares the same ~1–2 ms `mtime:size` cache as `[custom.omp]`. In a clean Starship config (using `$all`), `[custom.omp_todo]` sits on the top prompt line automatically while `${custom.omp}` stays in `right_format`. If your `format` omits `$all`, either place `${custom.omp_todo}` explicitly or set `OMP_ZSH_PROMPT_TODO=1` to embed the badge inside `[custom.omp]`.
 - **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
+
 ### Thinking Effort Glyph Scale
 | Level | Glyph |
 |---|---|
@@ -128,6 +136,8 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
 | `OMP_ZSH_PROMPT_BADGE` | `π` | Override leading Starship badge icon/text |
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
+| `OMP_ZSH_PROMPT_TODO` | `0` | Set to `1` to embed the todo progress badge (`☐ 1/3` / `✓ 3/3`) directly inside `[custom.omp]` (useful when `format` omits `$all`) |
+| `OMP_ZSH_PROMPT_TODO_ICON` | unset | Override the todo badge icon in `omp-starship-model --todo` (defaults: `☐` open, `✓` all completed) |
 | `OMP_ZSH_OSC133` | `auto` | Emit OSC 133 `C`/`D` prompt/output boundary markers around `:` commands (`auto`, `on`, or `off`) |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
 ### Execution & Approvals

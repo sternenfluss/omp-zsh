@@ -371,6 +371,11 @@ if [ "$should_edit_starship" -eq 1 ]; then
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
 format = '$output'
+
+[custom.omp_todo]
+command = 'omp-starship-model --todo'
+when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
+format = '($output )'
 EOF
 )
     upsert_marked_block "$STARSHIP_CFG" "$starship_block"

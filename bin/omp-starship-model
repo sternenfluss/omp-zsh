@@ -4,17 +4,22 @@
 # Usage:
 #   omp-starship-model          Styled Forgecode-like indicator for Starship `format = '$output'`
 #   omp-starship-model --plain  Plain `provider/model[:effort]` (prefixed with `● ` in active sessions)
+#   omp-starship-model --todo   Active session todo progress only (hidden with no active todos)
 #
 # Env:
 #   OMP_ZSH_PROMPT_EFFORT_LABEL=1  Append uppercase effort name next to the height block (e.g. `▆ HIGH`)
 #   OMP_ZSH_SERVICE_TIER           Display a service tier glyph (priority, ultrafast, or flex)
+#   OMP_ZSH_PROMPT_TODO=1         Append todo progress to the default model indicator
+#   OMP_ZSH_PROMPT_TODO_ICON      Override the incomplete (☐) or completed (✓) todo icon
 #   NO_COLOR                       Disable ANSI color escapes
 
 set -u
 
 PLAIN=0
+TODO=0
 case "${1:-}" in
   --plain|-p) PLAIN=1 ;;
+  --todo) TODO=1 ;;
 esac
 
 in_session=0
@@ -28,13 +33,15 @@ sess_model=""
 sess_tl=""
 sess_tokens=0
 sess_cost="0"
+sess_todo_done=0
+sess_todo_total=0
 
-# Read active session metadata (model, thinking level, latest context tokens, total cost)
+# Read active session metadata (model, thinking level, context tokens, cost, todo progress)
 # with a lightweight mtime:size cache to stay ~1-2ms on repeat prompts.
 if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   raw_sig=$(stat -c '%Y:%s' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || stat -f '%m:%z' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || true)
   file_sig=""
-  [ -n "$raw_sig" ] && file_sig="v2:${raw_sig}"
+  [ -n "$raw_sig" ] && file_sig="v3:${raw_sig}"
   cache_hit=0
   cache_file=""
 
@@ -51,18 +58,24 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
       c_tl=""
       c_tok=""
       c_cost=""
+      c_todo_done=""
+      c_todo_total=""
       {
         IFS= read -r c_sig || c_sig=""
         IFS= read -r c_model || c_model=""
         IFS= read -r c_tl || c_tl=""
         IFS= read -r c_tok || c_tok=""
         IFS= read -r c_cost || c_cost=""
+        IFS= read -r c_todo_done || c_todo_done=""
+        IFS= read -r c_todo_total || c_todo_total=""
       } < "$cache_file"
       if [ "$c_sig" = "$file_sig" ]; then
         sess_model="$c_model"
         sess_tl="$c_tl"
         sess_tokens="${c_tok:-0}"
         sess_cost="${c_cost:-0}"
+        sess_todo_done="${c_todo_done:-0}"
+        sess_todo_total="${c_todo_total:-0}"
         cache_hit=1
       fi
     fi
@@ -79,6 +92,76 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
           return s
         }
         return ""
+      }
+      # Skip complete JSON strings, including escaped quotes and backslashes.
+      function string_end(s, start,    i, c) {
+        for (i = start + 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (c == "\\") i++
+          else if (c == "\"") return i
+        }
+        return length(s) + 1
+      }
+      function value_start(s, start,    i) {
+        i = start
+        while (substr(s, i, 1) ~ /[[:space:]]/) i++
+        if (substr(s, i, 1) != ":") return 0
+        i++
+        while (substr(s, i, 1) ~ /[[:space:]]/) i++
+        return i
+      }
+      function phases_span(s,    i, end, start, depth, c) {
+        for (i = 1; i <= length(s); i++) {
+          if (substr(s, i, 1) != "\"") continue
+          end = string_end(s, i)
+          if (substr(s, i + 1, end - i - 1) == "phases") {
+            start = value_start(s, end + 1)
+            if (start && substr(s, start, 1) == "[") {
+              depth = 0
+              for (i = start; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\"") i = string_end(s, i)
+                else if (c == "[") depth++
+                else if (c == "]" && --depth == 0) return substr(s, start, i - start + 1)
+              }
+              return ""
+            }
+          }
+          i = end
+        }
+        return ""
+      }
+      function count_todos(s,    i, end, start, status) {
+        todo_done = 0
+        todo_total = 0
+        for (i = 1; i <= length(s); i++) {
+          if (substr(s, i, 1) != "\"") continue
+          end = string_end(s, i)
+          if (substr(s, i + 1, end - i - 1) == "status") {
+            start = value_start(s, end + 1)
+            if (start && substr(s, start, 1) == "\"") {
+              end = string_end(s, start)
+              status = substr(s, start + 1, end - start - 1)
+              if (status == "completed") {
+                todo_done++
+                todo_total++
+              } else if (status == "pending" || status == "in_progress" || status == "blocked") {
+                todo_total++
+              }
+            }
+          }
+          i = end
+        }
+      }
+      {
+        type = extract_str($0, "type")
+        if ((type == "custom" && extract_str($0, "customType") == "user_todo_edit") ||
+            (type == "message" && extract_str($0, "role") == "toolResult" &&
+             extract_str($0, "toolName") == "todo" && extract_str($0, "op") != "view" &&
+             $0 !~ /"isError"[[:space:]]*:[[:space:]]*true/)) {
+          phases = phases_span($0)
+          if (phases != "") count_todos(phases)
+        }
       }
       /"type"[[:space:]]*:[[:space:]]*"model_change"/ {
         v = extract_str($0, "model")
@@ -129,7 +212,7 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
       }
       END {
         out = (m != "" ? m : fallback)
-        printf "%s\n%s\n%d\n%.6f\n", out, tl, last_tok + 0, cost + 0
+        printf "%s\n%s\n%d\n%.6f\n%d\n%d\n", out, tl, last_tok + 0, cost + 0, todo_done + 0, todo_total + 0
       }
     ' "$OMP_ZSH_SESSION_FILE" 2>/dev/null)
 
@@ -139,17 +222,43 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
         IFS= read -r sess_tl || sess_tl=""
         IFS= read -r sess_tokens || sess_tokens=0
         IFS= read -r sess_cost || sess_cost="0"
+        IFS= read -r sess_todo_done || sess_todo_done=0
+        IFS= read -r sess_todo_total || sess_todo_total=0
       } <<EOF
 $parsed
 EOF
       if [ -n "$cache_file" ] && [ -n "$file_sig" ]; then
         tmp_cache="${cache_file}.$$"
-        printf '%s\n%s\n%s\n%s\n%s\n' "$file_sig" "$sess_model" "$sess_tl" "${sess_tokens:-0}" "${sess_cost:-0}" > "$tmp_cache" 2>/dev/null \
+        printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$file_sig" "$sess_model" "$sess_tl" "${sess_tokens:-0}" "${sess_cost:-0}" "${sess_todo_done:-0}" "${sess_todo_total:-0}" > "$tmp_cache" 2>/dev/null \
           && mv -f "$tmp_cache" "$cache_file" 2>/dev/null \
           || rm -f "$tmp_cache" 2>/dev/null
       fi
     fi
   fi
+fi
+
+use_color=1
+[ -n "${NO_COLOR:-}" ] && use_color=0
+
+# Share formatting between the standalone module and the optional embedded badge.
+todo_indicator=""
+if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ "$sess_todo_total" -gt 0 ]; then
+  if [ "$sess_todo_done" -ge "$sess_todo_total" ]; then
+    todo_icon="${OMP_ZSH_PROMPT_TODO_ICON:-✓}"
+    todo_color='\033[2;38;5;244m'
+  else
+    todo_icon="${OMP_ZSH_PROMPT_TODO_ICON:-☐}"
+    todo_color='\033[1;38;5;214m'
+  fi
+  if [ "$use_color" -eq 1 ]; then
+    todo_indicator=$(printf "${todo_color}%s %s/%s\033[0m" "$todo_icon" "$sess_todo_done" "$sess_todo_total")
+  else
+    todo_indicator="$todo_icon $sess_todo_done/$sess_todo_total"
+  fi
+fi
+if [ "$TODO" -eq 1 ]; then
+  [ -n "$todo_indicator" ] && printf '%s\n' "$todo_indicator"
+  exit 0
 fi
 
 # Resolve effective model spec (override -> session file -> cached env -> config.yml)
@@ -273,9 +382,6 @@ badge="${OMP_ZSH_PROMPT_BADGE:-π}"
 show_label=0
 [ "${OMP_ZSH_PROMPT_EFFORT_LABEL:-0}" = "1" ] && show_label=1
 
-use_color=1
-[ -n "${NO_COLOR:-}" ] && use_color=0
-
 # Deterministic provider-keyed 256-color palette (curated readable hues for dark terminals)
 provider_color=""
 if [ "$use_color" -eq 1 ] && [ "$in_session" -eq 1 ] && [ -n "$base_model" ]; then
@@ -309,6 +415,7 @@ if [ "$use_color" -eq 0 ]; then
     [ "$show_label" -eq 1 ] && printf ' %s' "$effort_upper"
   fi
   [ -n "$tier_glyph" ] && printf ' %s' "$tier_glyph"
+  [ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
   printf '\n'
   exit 0
 fi
@@ -349,4 +456,5 @@ else
   fi
 fi
 [ -n "$tier_glyph" ] && printf " ${tier_color}%s\033[0m" "$tier_glyph"
+[ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
 printf '\n'
