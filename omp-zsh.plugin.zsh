@@ -204,7 +204,7 @@ _omp_zsh_dispatch() {
         return $rc
         ;;
       models)
-        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
         local -a mlist_args=(--active "$current")
         local q="$arg"
         if [[ "$q" == "--all"* || "$q" == "-a"* ]]; then
@@ -218,7 +218,7 @@ _omp_zsh_dispatch() {
         return $?
         ;;
       model)
-        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
         local msub="${arg%%[[:space:]]*}"
         local mrest="${arg#"$msub"}"
         mrest="${mrest#"${mrest%%[![:space:]]*}"}"
@@ -262,7 +262,7 @@ _omp_zsh_dispatch() {
         return $rc
         ;;
       status)
-        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
         print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
         print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
         print -r -- "model:    ${current:-<default>}"

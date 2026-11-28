@@ -53,8 +53,7 @@ print_starship_snippet() {
 [custom.omp]
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
-format = '[\[omp: $output\]]($style)'
-style = '242'
+format = '$output'
 EOF
 }
 
