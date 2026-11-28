@@ -10,6 +10,70 @@ Zsh inline `:` command integration and session-aware Starship prompt indicator f
 - **Dedicated Zsh syntax highlighting:** Overrides `zsh-syntax-highlighting` on lines starting with `:` so natural-language prompts are not marked as shell syntax errors, `@file` mentions and `` `inline code` `` are highlighted, and valid `:/` commands highlight cleanly (unknown `:/foo` commands show in red).
 - **Clean prompt line & styled streaming output:** Keeps `: <prompt>` intact on screen and in Zsh history; streams dim-grey `Working...` / `Thinking...` spinner, dim tool traces, Markdown formatting, and `bat`-backed code highlighting.
 
+## Prerequisites
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi)
+- **Optional:** `fzf` (interactive `:/model` and `:/sessions` pickers), `bat` (code block syntax highlighting), `starship` (live model prompt indicator), `zsh-syntax-highlighting` (custom `:`/`:/` highlighting)
+
+## Installation
+
+### Quick install (recommended)
+```sh
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
+exec zsh
+```
+This installs to `~/.local/share/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
+
+### Bun global package
+```sh
+bun add -g github:sternenfluss/omp-zsh
+```
+Then add to `~/.zshrc`:
+```zsh
+eval "$(omp-zsh init)"
+```
+
+### Zsh plugin managers
+The repository root contains `omp-zsh.plugin.zsh` and automatically adds `bin/` to `$PATH`:
+
+- **Oh My Zsh:**
+  ```sh
+  git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
+  ```
+  Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
+- **Zinit:** `zinit light sternenfluss/omp-zsh`
+- **Zap:** `plug "sternenfluss/omp-zsh"`
+- **Sheldon:**
+  ```toml
+  [plugins.omp-zsh]
+  github = "sternenfluss/omp-zsh"
+  ```
+- **Manual / local development checkout:**
+  ```sh
+  git clone https://github.com/sternenfluss/omp-zsh.git
+  cd omp-zsh && ./install.sh --link
+  ```
+
+Run `omp-zsh doctor` at any time to verify required and optional dependencies.
+
+### Starship prompt setup
+If you use [Starship](https://starship.rs), add `${custom.omp}` to `right_format` (or `format`) and include the module block (run `omp-zsh starship` to print it):
+```toml
+right_format = '${custom.omp}'
+
+[custom.omp]
+command = 'omp-starship-model'
+when = 'command -v omp-starship-model >/dev/null 2>&1'
+format = '[\[omp: $output\]]($style)'
+style = '242'
+```
+
+### Uninstall
+```sh
+omp-zsh uninstall
+# or from a local checkout:
+./uninstall.sh
+```
+
 ## Inline Commands
 | Command | Action |
 |---|---|
@@ -42,3 +106,8 @@ All `omp-zsh` highlight rules can be customized via `ZSH_HIGHLIGHT_STYLES`:
 ## Environment Variables
 - `OMP_ZSH_SHOW_THINKING=1` — stream full dimmed italic thinking blocks instead of a compact single-line `Thinking...` preview.
 - `OMP_ZSH_ALLOW_HOME=1` — pass `--allow-home` to `omp`.
+
+## Development
+```sh
+bun test
+```

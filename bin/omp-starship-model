@@ -62,7 +62,7 @@ if [ -n "$OMP_ZSH_SESSION_FILE" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   fi
 fi
 
-# 2. Cached session model fallback
+# 3. Cached session model fallback
 if [ -n "$OMP_ZSH_SESSION_ID" ] && [ -n "$OMP_ZSH_MODEL" ]; then
   printf '● %s\n' "$OMP_ZSH_MODEL"
   exit 0

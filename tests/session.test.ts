@@ -23,15 +23,15 @@ describe("session helpers", () => {
         file,
         [
           JSON.stringify({ type: "session", version: 3, id: "abc12345-dead-beef", cwd: "/tmp" }),
-          JSON.stringify({ type: "model_change", model: "lux-codex/gpt-6.1-sol" }),
+          JSON.stringify({ type: "model_change", model: "openai/gpt-5" }),
           JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
-          JSON.stringify({ type: "model_change", model: "aigo-gemini/gemini-4-neon" }),
+          JSON.stringify({ type: "model_change", model: "anthropic/claude-sonnet-4-5" }),
         ].join("\n") + "\n",
       );
 
       expect(findSessionFile("abc12345", dir)).toBe(file);
       expect(extractSessionIdFromFile(file)).toBe("abc12345-dead-beef");
-      expect(readSessionModel(file)).toBe("aigo-gemini/gemini-4-neon:high");
+      expect(readSessionModel(file)).toBe("anthropic/claude-sonnet-4-5:high");
 
       // Clearing thinkingLevel to null drops the :high suffix
       writeFileSync(
@@ -39,7 +39,7 @@ describe("session helpers", () => {
         JSON.stringify({ type: "thinking_level_change", thinkingLevel: null }) + "\n",
         { flag: "a" },
       );
-      expect(readSessionModel(file)).toBe("aigo-gemini/gemini-4-neon");
+      expect(readSessionModel(file)).toBe("anthropic/claude-sonnet-4-5");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -95,7 +95,7 @@ describe("session helpers", () => {
         [
           JSON.stringify({ type: "title", title: "Fix auth bug" }),
           JSON.stringify({ type: "session", version: 3, id: "aaa11111-0000", cwd: "/proj/a" }),
-          JSON.stringify({ type: "model_change", model: "aigo-gemini/gemini-4-neon" }),
+          JSON.stringify({ type: "model_change", model: "anthropic/claude-sonnet-4-5" }),
           JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
           JSON.stringify({
             type: "message",
@@ -126,7 +126,7 @@ describe("session helpers", () => {
       const onlyA = listSessions({ agentDir: dir, cwd: "/proj/a" });
       expect(onlyA).toHaveLength(1);
       expect(onlyA[0].title).toBe("Fix auth bug");
-      expect(onlyA[0].model).toBe("aigo-gemini/gemini-4-neon:high");
+      expect(onlyA[0].model).toBe("anthropic/claude-sonnet-4-5:high");
       expect(onlyA[0].turnCount).toBe(1);
 
       const searched = listSessions({ agentDir: dir, query: "refactor parser" });

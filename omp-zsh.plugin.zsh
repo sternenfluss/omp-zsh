@@ -1,6 +1,9 @@
 # omp-zsh: Inline `:` commands and session-aware prompt integration for Oh My Pi (omp)
 
 typeset -g _OMP_ZSH_DIR="${0:A:h}"
+if [[ -d "${_OMP_ZSH_DIR}/bin" ]] && (( ${path[(Ie)${_OMP_ZSH_DIR}/bin]} == 0 )); then
+  path+=("${_OMP_ZSH_DIR}/bin")
+fi
 
 # Shell-scoped session state (starts clean in every new shell so the first `:`
 # prompt creates a fresh session instead of hijacking an old one).
@@ -352,7 +355,9 @@ _omp_zsh_accept_line() {
   zle .accept-line
 }
 
-zle -N accept-line _omp_zsh_accept_line
+if [[ -o interactive && -o zle ]]; then
+  zle -N accept-line _omp_zsh_accept_line
+fi
 
 # ---------------------------------------------------------------------------
 # Custom zsh-syntax-highlighting rules for `:` prompts and `:/` commands
@@ -531,4 +536,4 @@ _omp_zsh_install_highlighter() {
   return 0
 }
 
-_omp_zsh_install_highlighter
+_omp_zsh_install_highlighter || true
