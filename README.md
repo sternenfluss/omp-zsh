@@ -26,21 +26,21 @@ exec zsh
 This installs to `~/.local/share/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
 
 ### Install a specific version
-Pass `--version <ver>` (accepts `0.4.0` or `v0.4.0`) or `--ref <branch|tag|sha>`:
+Pass `--version <ver>` (accepts `0.5.0` or `v0.5.0`) or `--ref <branch|tag|sha>`:
 ```sh
 # Fresh install of a pinned release
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.4.0
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.0
 
 # Or switch an existing installation to any release tag (upgrade or downgrade)
-omp-zsh update --version 0.4.0
+omp-zsh update --version 0.5.0
 ```
-You can also set `OMP_ZSH_VERSION=0.4.0` (or `OMP_ZSH_REF=<ref>`).
+You can also set `OMP_ZSH_VERSION=0.5.0` (or `OMP_ZSH_REF=<ref>`).
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a specific release tag:
-bun add -g github:sternenfluss/omp-zsh#v0.4.0
+bun add -g github:sternenfluss/omp-zsh#v0.5.0
 ```
 Then add to `~/.zshrc`:
 ```zsh
@@ -55,13 +55,13 @@ The repository root contains `omp-zsh.plugin.zsh` and automatically adds `bin/` 
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.4.0"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.4.0"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.5.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.5.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.4.0"
+  # tag = "v0.5.0"
   ```
 - **Manual / local development checkout:**
   ```sh
@@ -90,7 +90,7 @@ omp-zsh update
 # Check for updates without modifying files:
 omp-zsh update --check
 # Upgrade or downgrade to a specific release tag:
-omp-zsh update --version 0.4.0
+omp-zsh update --version 0.5.0
 ```
 Works in place for git checkouts (default `install.sh`, Oh My Zsh, Zinit/Zap/Sheldon, or `--link`), Bun global installs, and non-git copy installs. Refuses to overwrite dirty working trees.
 

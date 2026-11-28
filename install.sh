@@ -25,10 +25,10 @@ Install omp-zsh into your Zsh environment.
 Usage:
   ./install.sh [options]
   curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.4.0
+  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.0
 
 Options:
-  -v, --version <ver>     Install a specific version tag (e.g. 0.4.0 or v0.4.0)
+  -v, --version <ver>     Install a specific version tag (e.g. 0.5.0 or v0.5.0)
   --dir <path>            Installation directory
                           (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh)
   --link                  Use the local checkout in-place instead of copying/cloning
