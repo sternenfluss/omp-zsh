@@ -780,13 +780,19 @@ export function formatSkillRow(entry: SkillEntry, nameWidth: number, useColor = 
   return row(entry.name, nameWidth, [entry.version, entry.scope, entry.description].filter(Boolean).join(" · "), useColor);
 }
 
-export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
+function formatSkillDetails(entry: SkillEntry, useColor: boolean, bodyLines: number): string {
+  const document = entry.path && basename(entry.path) === "SKILL.md" ? readDocument(entry.path) : undefined;
   const details = detailPreview(entry.name, [
     ["Spec", entry.spec], ["Version", entry.version], ["Scope", entry.scope],
-    ["Source", entry.source], ["Path", entry.path], ["Description", entry.description],
+    ["Source", entry.source], ["Path", entry.path], ["Description", entry.description ?? text(document?.metadata.description)],
   ], useColor);
-  const snippet = entry.path && basename(entry.path) === "SKILL.md" ? fileSnippet(entry.path, 20) : "";
+  const snippet = document?.body.trim().split(/\r?\n/).slice(0, bodyLines)
+    .map((line) => display(line).slice(0, 240)).join("\n");
   return details + (snippet ? `\n\n${snippet}` : "");
+}
+
+export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
+  return formatSkillDetails(entry, useColor, 20);
 }
 
 const shellQuote = shQuote;
@@ -835,9 +841,9 @@ function hasPicker(): boolean {
   return canUseInteractiveFzf();
 }
 
-function ompJson(args: string[]): string | number {
+function ompJson(args: string[], cwd?: string): string | number {
   const result = spawnSync("omp", [...args, "--json"], {
-    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
   });
   if (result.error) return fail(`omp: ${result.error.message}`);
   return result.status === 0 ? result.stdout : (result.status ?? 1);
@@ -1190,7 +1196,7 @@ function plugins(args: string[]): number {
 function searchSkills(query?: string, cwd?: string): number {
   const term = query || ask("Search the skill registry (empty to cancel): ");
   if (!term) return 0;
-  const raw = cwd ? optionalOmpJson(["skill", "search", term], cwd) : ompJson(["skill", "search", term]);
+  const raw = ompJson(["skill", "search", term], cwd);
   if (typeof raw === "number") return raw;
   const entries = parseSkillListJson(raw);
   if (!entries.length) {
@@ -1241,10 +1247,7 @@ function skills({ args, cwd, stateFile }: LocalOptions): number {
   const packageId = entry.spec.match(/^@[^/]+\/[^/@]+/)?.[0];
   if (entry.path && (entry.source?.startsWith("local:") || (entry.source && !packageId))) {
     if (action !== "ctrl-i" && action !== "tab") return fail(`${display(entry.name)} is a local skill; manage it at ${display(entry.path)}.`);
-    const info = formatSkillPreview(entry, USE_COLOR && Boolean(process.stdout.isTTY));
-    const snippet = fileSnippet(entry.path, 40);
-    const shortSnippet = fileSnippet(entry.path, 20);
-    console.log(shortSnippet ? info.slice(0, -shortSnippet.length) + snippet : info);
+    console.log(formatSkillDetails(entry, USE_COLOR && Boolean(process.stdout.isTTY), 40));
     return 0;
   }
   const id = packageId ?? entry.id;
