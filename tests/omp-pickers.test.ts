@@ -4,8 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  applyAddDir,
   applyModelPresetToConfig,
+  applyRemoveDir,
   deleteModelPresetFromConfig,
+  findCandidateDirs,
   formatDirShellArray,
   formatPluginPreview,
   formatPluginRow,
@@ -20,6 +23,7 @@ import {
   parsePluginListJson,
   parseSkillListJson,
   parseSshListJson,
+  resolveUserPath,
   saveModelPresetToConfig,
 } from "../src/omp-pickers.ts";
 
@@ -235,7 +239,7 @@ describe("extra directories", () => {
       expect(readFileSync(stateFile, "utf8")).toStartWith("OMP_ZSH_EXTRA_DIRS=( )\nOMP_ZSH_DIRS_ACTION='remove'\n");
       const invalid = run("--", "add", "missing");
       expect(invalid.status).toBe(1);
-      expect(invalid.stderr).toContain("Not a directory:");
+      expect(invalid.stderr).toContain("No such directory:");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -305,6 +309,100 @@ describe("extra directories", () => {
       const listed = spawnSync(process.execPath, [picker, "dir-list-live", liveFile], { encoding: "utf8" });
       expect(listed.status).toBe(0);
       expect(listed.stdout).toBe(`0\t${cwd}  [primary]\n1\t${d2}\n`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveUserPath expands ~ and ~/...; applyAddDir/applyRemoveDir guard non-existent, file, primary, and sibling dirs", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-dir-guards-"));
+    try {
+      const fakeHome = join(root, "home");
+      const ws = join(fakeHome, "workspace");
+      const proj = join(ws, "omp-zsh");
+      const sibling = join(ws, "browser");
+      const sub = join(proj, "src");
+      const filePath = join(proj, "README.md");
+      mkdirSync(sibling, { recursive: true });
+      mkdirSync(sub, { recursive: true });
+      writeFileSync(filePath, "hi");
+
+      expect(resolveUserPath("~", proj, fakeHome)).toBe(fakeHome);
+      expect(resolveUserPath("~/workspace/browser", proj, fakeHome)).toBe(sibling);
+      expect(resolveUserPath("../browser", proj, fakeHome)).toBe(sibling);
+
+      // findCandidateDirs includes sibling directories (not just subdirs of cwd!)
+      const cands = findCandidateDirs(proj, fakeHome);
+      expect(cands).toContain(sibling);
+      expect(cands).toContain(sub);
+      expect(cands).not.toContain(proj);
+
+      const paths: string[] = [];
+      // Add sibling via ~/...
+      const added = applyAddDir("~/workspace/browser", proj, paths, fakeHome);
+      expect(added).toEqual({ ok: true, changed: true, path: sibling, message: `Added directory: ${sibling}` });
+      expect(paths).toEqual([sibling]);
+
+      // Duplicate add is non-fatal with explicit message
+      expect(applyAddDir("~/workspace/browser", proj, paths, fakeHome)).toMatchObject({
+        ok: true,
+        changed: false,
+      });
+
+      // Missing path vs regular file vs primary cwd
+      expect(applyAddDir("~/workspace/nope", proj, paths, fakeHome)).toMatchObject({
+        ok: false,
+        message: `No such directory: ${join(ws, "nope")}`,
+      });
+      expect(applyAddDir("README.md", proj, paths, fakeHome)).toMatchObject({
+        ok: false,
+        message: `Not a directory: ${filePath}`,
+      });
+      expect(applyAddDir(".", proj, paths, fakeHome)).toMatchObject({
+        ok: false,
+        message: `Already the primary working directory: ${proj}`,
+      });
+
+      // Remove guards: primary cwd, non-added path, and valid ~/... path
+      expect(applyRemoveDir(".", proj, paths, fakeHome)).toMatchObject({
+        ok: false,
+        message: `Cannot remove primary working directory (${proj}); use :move to change it.`,
+      });
+      expect(applyRemoveDir("~/workspace/nope", proj, paths, fakeHome)).toMatchObject({
+        ok: false,
+        message: `Not an extra directory: ${join(ws, "nope")}`,
+      });
+      expect(applyRemoveDir("~/workspace/browser", proj, paths, fakeHome)).toEqual({
+        ok: true,
+        changed: true,
+        path: sibling,
+        message: `Removed directory: ${sibling}`,
+      });
+      expect(paths).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("dirs anchors [primary] to active session cwd even when shell cd'd elsewhere", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-dirs-session-cwd-"));
+    try {
+      const dirA = join(root, "dirA");
+      const dirB = join(root, "dirB");
+      const stateFile = join(root, "state");
+      const sessionFile = join(root, "2026-11-29T01-00-00-000Z_aaaa1111.jsonl");
+      mkdirSync(dirA);
+      mkdirSync(dirB);
+      writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "aaaa1111", cwd: dirA })}\n`);
+
+      const listed = spawnSync(
+        process.execPath,
+        [picker, "dirs", "--cwd", dirB, "--session-file", sessionFile, "--state-file", stateFile],
+        { encoding: "utf8" },
+      );
+      expect(listed.status).toBe(0);
+      expect(listed.stdout).toContain(`${dirA}  [primary]`);
+      expect(listed.stdout).toContain(`shell cwd: ${dirB}`);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

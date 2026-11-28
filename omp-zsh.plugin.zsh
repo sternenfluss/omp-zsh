@@ -1673,6 +1673,7 @@ _omp_zsh_dispatch() {
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-dirs.XXXXXX") || return 1
         local -a d_args=(dirs --state-file "$state_file" --cwd "$PWD")
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && d_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]] && d_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
         local _omp_d
         for _omp_d in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
           [[ -n "$_omp_d" ]] && d_args+=(--extra-dir "$_omp_d")

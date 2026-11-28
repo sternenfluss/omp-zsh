@@ -2569,8 +2569,17 @@ async function main(): Promise<number> {
         return await runSlashPrompt(rpc, `/${sub}`);
 
       case "add-dir":
-      case "remove-dir":
-        return await runSlashPrompt(rpc, `/${sub} ${rest.join(" ")}`);
+      case "remove-dir": {
+        const rawDir = rest.join(" ").trim();
+        const expandedDir =
+          rawDir === "~"
+            ? homedir()
+            : rawDir.startsWith("~/")
+              ? join(homedir(), rawDir.slice(2))
+              : rawDir;
+        const absDir = expandedDir ? resolve(process.cwd(), expandedDir) : "";
+        return await runSlashPrompt(rpc, `/${sub} ${absDir}`);
+      }
 
       case "changelog": {
         const msg = rest.length ? `/changelog ${rest.join(" ")}` : "/changelog";

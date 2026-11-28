@@ -13,11 +13,11 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { FZF_BASE_ARGS, canUseInteractiveFzf, runFzf, shQuote } from "./fzf.ts";
 import { splitModelSpec } from "./models.ts";
-import { getAgentDir, resolveConfigPath } from "./session.ts";
+import { getAgentDir, readSessionSummary, resolveConfigPath } from "./session.ts";
 type Dict = Record<string, unknown>;
 
 function record(value: unknown): Dict | undefined {
@@ -43,6 +43,7 @@ function parseJson(raw: string): unknown {
 const BOLD = "\x1b[1m";
 const CYAN = "\x1b[36m";
 const DIM = "\x1b[2;38;5;245m";
+const RED = "\x1b[31m";
 const GREEN = "\x1b[32m";
 const RESET = "\x1b[0m";
 
@@ -518,10 +519,20 @@ export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
 }
 
 const shellQuote = shQuote;
-export function normalizeDirList(dirs: string[], cwd = process.cwd()): string[] {
+export function resolveUserPath(input: string, cwd = process.cwd(), home = homedir()): string {
+  const expanded =
+    input === "~"
+      ? home
+      : input.startsWith("~/")
+        ? join(home, input.slice(2))
+        : input;
+  return resolve(cwd, expanded);
+}
+
+export function normalizeDirList(dirs: string[], cwd = process.cwd(), home = homedir()): string[] {
   const unique = new Set<string>();
   for (const dir of dirs) {
-    if (dir.trim()) unique.add(resolve(cwd, dir));
+    if (dir.trim()) unique.add(resolveUserPath(dir, cwd, home));
   }
   return [...unique];
 }
@@ -934,24 +945,49 @@ function pickDir(entries: DirEntry[], cwd: string, options: Omit<PickerOptions, 
   });
 }
 
-function findDirs(cwd: string): string[] {
+function scanSubdirs(root: string, maxDepth: number): string[] {
   const fd = Bun.which("fd");
   const result = fd
-    ? spawnSync(fd, ["--type", "d", "--max-depth", "4", "--hidden", "--exclude", ".git", "--print0"], {
-      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
-    })
-    : spawnSync("find", [".", "-maxdepth", "4", "-type", "d", "-name", ".git", "-prune", "-o", "-type", "d", "-print0"], {
-      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
-    });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error("Unable to list workspace directories.");
-  return normalizeDirList(result.stdout.split("\0"), cwd).filter((dir) => dir !== cwd);
+    ? spawnSync(
+      fd,
+      ["--type", "d", "--max-depth", String(maxDepth), "--hidden", "--exclude", ".git", "--exclude", "node_modules", "--print0"],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    )
+    : spawnSync(
+      "find",
+      [".", "-maxdepth", String(maxDepth), "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "d", "-print0"],
+      { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+  if (result.error || result.status !== 0) return [];
+  return normalizeDirList(result.stdout.split("\0"), root).filter((dir) => dir !== root);
+}
+
+/**
+ * Discovers nearby candidate directories for `:add-dir` / `:dirs` Ctrl-A:
+ * subdirectories of `cwd` plus sibling directories under `dirname(cwd)` (matching
+ * multi-repo workspaces like `~/workspace/omp-zsh` + `~/workspace/browser`).
+ */
+export function findCandidateDirs(cwd: string, home = homedir()): string[] {
+  const resolvedCwd = resolve(cwd);
+  const unique = new Set<string>();
+  const parent = dirname(resolvedCwd);
+  if (parent && parent !== resolvedCwd && parent !== "/") {
+    const siblingDepth = parent === home ? 1 : 2;
+    for (const dir of scanSubdirs(parent, siblingDepth)) {
+      if (dir !== resolvedCwd) unique.add(dir);
+    }
+  }
+  for (const dir of scanSubdirs(resolvedCwd, 3)) {
+    if (dir !== resolvedCwd) unique.add(dir);
+  }
+  return [...unique];
 }
 
 interface LocalOptions {
   args: string[];
   cwd: string;
   session?: string;
+  sessionFile?: string;
   stateFile?: string;
   overrideModel?: string;
   extraDirs: string[];
@@ -970,6 +1006,7 @@ function parseLocalArgs(argv: string[]): LocalOptions {
     switch (flag) {
       case "--cwd": options.cwd = resolve(value); break;
       case "--session": options.session = value; break;
+      case "--session-file": options.sessionFile = resolve(value); break;
       case "--state-file": options.stateFile = resolve(value); break;
       case "--override": options.overrideModel = value; break;
       case "--extra-dir": options.extraDirs.push(value); break;
@@ -981,20 +1018,48 @@ function parseLocalArgs(argv: string[]): LocalOptions {
 
 interface LiveDirsState {
   cwd: string;
+  primaryDir: string;
   session?: string;
   paths: string[];
   removedCount: number;
   addedCount: number;
+  notice?: string;
+  noticeError?: boolean;
+}
+
+const DIRS_BASE_HEADER =
+  "Enter: cd into dir  ·  Ctrl-A: add dir  ·  Ctrl-D: remove extra dir (stays open)  ·  Esc: done";
+
+function formatLiveDirsHeader(state: LiveDirsState, useColor = USE_COLOR): string {
+  const lines: string[] = [];
+  if (state.primaryDir && state.primaryDir !== state.cwd) {
+    lines.push(
+      paint(
+        `Shell cwd: ${display(state.cwd)} (session stays in ${display(state.primaryDir)}; use :move to relocate)`,
+        DIM,
+        useColor,
+      ),
+    );
+  }
+  if (state.notice) {
+    lines.push(
+      state.noticeError
+        ? paint(display(state.notice), RED, useColor)
+        : paint(display(state.notice), GREEN, useColor),
+    );
+  }
+  lines.push(DIRS_BASE_HEADER);
+  return lines.join("\n");
 }
 
 function formatLiveDirLines(state: LiveDirsState): string[] {
-  const extras = state.paths.filter((dir) => dir !== state.cwd);
+  const primary = state.primaryDir || state.cwd;
+  const extras = state.paths.filter((dir) => dir !== primary);
   return [
-    `0\t${display(state.cwd)}  [primary]`,
+    `0\t${display(primary)}  [primary]`,
     ...extras.map((dir, i) => `${i + 1}\t${display(dir)}`),
   ];
 }
-
 function dirListLive(liveFile: string): number {
   const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
   if (!state) return 1;
@@ -1002,16 +1067,32 @@ function dirListLive(liveFile: string): number {
   return 0;
 }
 
+function dirHeaderLive(liveFile: string): number {
+  const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
+  if (!state) return 1;
+  console.log(formatLiveDirsHeader(state, USE_COLOR));
+  return 0;
+}
+
 function dirRemoveLive(liveFile: string, rawIdx: string): number {
   const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
   if (!state) return 1;
   const idx = Number(rawIdx);
-  if (!Number.isInteger(idx) || idx < 1) return 0; // index 0 is [primary] — never remove
-  const extras = state.paths.filter((dir) => dir !== state.cwd);
+  if (!Number.isInteger(idx) || idx < 0) return 0;
+  if (idx === 0) {
+    state.notice = "Cannot remove primary working directory (use :move to change it).";
+    state.noticeError = true;
+    writeFileSync(liveFile, JSON.stringify(state));
+    return 0;
+  }
+  const primary = state.primaryDir || state.cwd;
+  const extras = state.paths.filter((dir) => dir !== primary);
   const target = extras[idx - 1];
   if (!target) return 0;
   state.paths = state.paths.filter((dir) => dir !== target);
   state.removedCount = (state.removedCount || 0) + 1;
+  state.notice = `Removed directory: ${target}`;
+  state.noticeError = false;
   writeFileSync(liveFile, JSON.stringify(state));
   if (state.session) {
     spawnSync("bun", [RPC, "remove-dir", "--session", state.session, "--", target], {
@@ -1027,14 +1108,156 @@ function dirPreviewLive(liveFile: string, rawIdx: string): number {
   if (!state) return 1;
   const idx = Number(rawIdx);
   if (!Number.isInteger(idx) || idx < 0) return 1;
-  const extras = state.paths.filter((dir) => dir !== state.cwd);
-  const target = idx === 0 ? state.cwd : extras[idx - 1];
+  const primary = state.primaryDir || state.cwd;
+  const extras = state.paths.filter((dir) => dir !== primary);
+  const target = idx === 0 ? primary : extras[idx - 1];
   if (!target) return 1;
   return run("ls", ["-la", "--", target]);
 }
 
-function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): number {
+function dirPreviewAdd(dataFile: string, rawIdx: string, rawQuery: string, cwd: string): number {
+  const data = parseJson(readFileSync(dataFile, "utf8"));
+  const entries = Array.isArray(data) ? (data as DirEntry[]) : [];
+  let target: string | undefined;
+  if (rawIdx && /^\d+$/.test(rawIdx)) {
+    target = entries[Number(rawIdx)]?.path;
+  }
+  if (!target && rawQuery?.trim()) {
+    target = resolveUserPath(rawQuery.trim(), cwd);
+  }
+  if (!target) {
+    console.log(paint("Type any directory path (e.g. ~/workspace/other, ../sibling, /opt/data).", DIM, USE_COLOR));
+    return 0;
+  }
+  if (!existsSync(target)) {
+    console.log(paint(`No such directory: ${display(target)}`, RED, USE_COLOR));
+    return 0;
+  }
+  let isDir = false;
+  try { isDir = statSync(target).isDirectory(); } catch { /* ignore */ }
+  if (!isDir) {
+    console.log(paint(`Not a directory: ${display(target)}`, RED, USE_COLOR));
+    return 0;
+  }
+  return run("ls", ["-la", "--", target]);
+}
+
+export interface DirMutationResult {
+  ok: boolean;
+  changed: boolean;
+  path: string;
+  message: string;
+}
+
+export function applyAddDir(
+  rawTarget: string,
+  cwd: string,
+  paths: string[],
+  home = homedir(),
+  primaryDir = cwd,
+): DirMutationResult {
+  const resolvedCwd = resolve(cwd);
+  const resolvedPrimary = resolve(primaryDir);
+  const absPath = resolveUserPath(rawTarget.trim(), resolvedCwd, home);
+  if (!existsSync(absPath)) {
+    return { ok: false, changed: false, path: absPath, message: `No such directory: ${absPath}` };
+  }
+  let isDirectory = false;
+  try { isDirectory = statSync(absPath).isDirectory(); } catch { /* ignore */ }
+  if (!isDirectory) {
+    return { ok: false, changed: false, path: absPath, message: `Not a directory: ${absPath}` };
+  }
+  if (absPath === resolvedPrimary) {
+    return {
+      ok: false,
+      changed: false,
+      path: absPath,
+      message: `Already the primary working directory: ${resolvedPrimary}`,
+    };
+  }
+  if (paths.includes(absPath)) {
+    return { ok: true, changed: false, path: absPath, message: `Directory already added: ${absPath}` };
+  }
+  paths.push(absPath);
+  return { ok: true, changed: true, path: absPath, message: `Added directory: ${absPath}` };
+}
+
+export function applyRemoveDir(
+  rawTarget: string,
+  cwd: string,
+  paths: string[],
+  home = homedir(),
+  primaryDir = cwd,
+): DirMutationResult {
+  const resolvedCwd = resolve(cwd);
+  const resolvedPrimary = resolve(primaryDir);
+  const absPath = resolveUserPath(rawTarget.trim(), resolvedCwd, home);
+  const idx = paths.indexOf(absPath);
+  if (idx < 0) {
+    if (absPath === resolvedPrimary) {
+      return {
+        ok: false,
+        changed: false,
+        path: absPath,
+        message: `Cannot remove primary working directory (${resolvedPrimary}); use :move to change it.`,
+      };
+    }
+    return { ok: false, changed: false, path: absPath, message: `Not an extra directory: ${absPath}` };
+  }
+  paths.splice(idx, 1);
+  return { ok: true, changed: true, path: absPath, message: `Removed directory: ${absPath}` };
+}
+
+function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefined {
+  const candidates = findCandidateDirs(cwd).filter((d) => !existingPaths.includes(d));
+  const entries: DirEntry[] = candidates.map((path) => ({ path }));
+  const dir = mkdtempSync(join(tmpdir(), "omp-zsh-add-dir-"));
+  const dataFile = join(dir, "dirs.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(entries));
+    const lines = entries.map((entry, idx) => `${idx}\t${display(entry.path)}`);
+    const previewCmd = `bun ${shellQuote(SELF)} dir-preview-add ${shellQuote(dataFile)} {1} {q} ${shellQuote(cwd)}`;
+    const res = runFzf(
+      lines,
+      [
+        ...FZF_BASE_ARGS,
+        "--height=75%",
+        "--no-multi",
+        "--print-query",
+        "--expect=ctrl-p",
+        "--delimiter=\t",
+        "--with-nth=2..",
+        "--prompt=add-dir> ",
+        "--header=Enter: add selected (or typed path, e.g. ~/other/repo)  ·  Ctrl-P: type custom path  ·  Esc: cancel",
+        `--preview=${previewCmd}`,
+        "--preview-window=right:52%:wrap",
+      ],
+      { cwd },
+    );
+    if (res.code !== 0 && res.code !== 1) return undefined;
+    const outLines = res.stdout.split("\n");
+    const query = (outLines[0] ?? "").trim();
+    const key = (outLines[1] ?? "").trim();
+    const pickedLine = (outLines[2] ?? "").trim();
+    if (key === "ctrl-p") {
+      const typed = ask("Directory path to add (empty to cancel): ");
+      return typed || undefined;
+    }
+    const rawIdx = pickedLine.split("\t", 1)[0];
+    if (rawIdx && /^\d+$/.test(rawIdx)) {
+      const entry = entries[Number(rawIdx)];
+      if (entry) return entry.path;
+    }
+    return query || undefined;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function dirs({ args, cwd, session, sessionFile, stateFile, extraDirs }: LocalOptions): number {
   if (!stateFile) return fail("dirs requires --state-file <path>.");
+  const sessionCwd = sessionFile ? readSessionSummary(sessionFile)?.cwd : undefined;
+  const primaryDir = sessionCwd ? resolve(sessionCwd) : cwd;
   let paths = normalizeDirList(extraDirs, cwd);
   let [action = "pick", target] = args;
   let message = "";
@@ -1042,15 +1265,30 @@ function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): numbe
   const interactive = hasPicker();
 
   if (action === "list" || (action === "pick" && !interactive)) {
-    console.log(`${display(cwd)}  [primary]${paths.filter((dir) => dir !== cwd).map((dir) => `\n${display(dir)}  [extra]`).join("")}`);
+    const lines = [
+      `${display(primaryDir)}  [primary]`,
+      ...paths.filter((dir) => dir !== primaryDir).map((dir) => `${display(dir)}  [extra]`),
+    ];
+    if (primaryDir !== cwd) {
+      lines.push(`(shell cwd: ${display(cwd)} — session stays in ${display(primaryDir)}; use :move to relocate)`);
+    }
+    console.log(lines.join("\n"));
   } else if (action === "pick") {
     const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-dirs-live-"));
     const liveFile = join(tmpDir, "dirs.json");
     try {
-      const liveState: LiveDirsState = { cwd, session, paths: [...paths], removedCount: 0, addedCount: 0 };
+      const liveState: LiveDirsState = {
+        cwd,
+        primaryDir,
+        session,
+        paths: [...paths],
+        removedCount: 0,
+        addedCount: 0,
+      };
       writeFileSync(liveFile, JSON.stringify(liveState));
       const removeCmd = `bun ${shellQuote(SELF)} dir-remove-live ${shellQuote(liveFile)} {1}`;
       const reloadCmd = `bun ${shellQuote(SELF)} dir-list-live ${shellQuote(liveFile)}`;
+      const headerCmd = `bun ${shellQuote(SELF)} dir-header-live ${shellQuote(liveFile)}`;
       const previewCmd = `bun ${shellQuote(SELF)} dir-preview-live ${shellQuote(liveFile)} {1}`;
 
       while (true) {
@@ -1065,9 +1303,9 @@ function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): numbe
             "--delimiter=\t",
             "--with-nth=2..",
             "--prompt=dirs> ",
-            "--header=Enter: cd into dir  ·  Ctrl-A: add dir  ·  Ctrl-D: remove extra dir (stays open)  ·  Esc: done",
+            `--header=${formatLiveDirsHeader(current, USE_COLOR)}`,
             "--expect=ctrl-a",
-            `--bind=ctrl-d:execute-silent(${removeCmd})+reload(${reloadCmd})`,
+            `--bind=ctrl-d:execute-silent(${removeCmd})+reload(${reloadCmd})+transform-header(${headerCmd})`,
             `--preview=${previewCmd}`,
             "--preview-window=right:52%:wrap",
           ],
@@ -1079,26 +1317,30 @@ function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): numbe
         const pickedLine = (outLines[1] ?? "").trim();
         if (key === "ctrl-a") {
           const latest = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
-          const available = findDirs(cwd).filter((d) => !latest.paths.includes(d));
-          if (available.length) {
-            const added = pickDir(available.map((p) => ({ path: p })), cwd, { prompt: "add-dir> " })?.entry?.path;
-            if (added && !latest.paths.includes(added)) {
-              latest.paths.push(added);
+          const chosen = pickAddDirPath(cwd, [primaryDir, ...latest.paths]);
+          if (chosen) {
+            const result = applyAddDir(chosen, cwd, latest.paths, homedir(), primaryDir);
+            if (result.ok && result.changed) {
               latest.addedCount = (latest.addedCount || 0) + 1;
-              writeFileSync(liveFile, JSON.stringify(latest));
               if (session) {
-                spawnSync("bun", [RPC, "add-dir", "--session", session, "--", added], { cwd, stdio: "ignore" });
+                spawnSync("bun", [RPC, "add-dir", "--session", session, "--", result.path], {
+                  cwd,
+                  stdio: "ignore",
+                });
               }
             }
+            latest.notice = result.ok ? `✓ ${result.message}` : `✗ ${result.message}`;
+            latest.noticeError = !result.ok;
+            writeFileSync(liveFile, JSON.stringify(latest));
           }
           continue;
         }
         const rawIdx = pickedLine.split("\t", 1)[0];
         if (rawIdx && /^\d+$/.test(rawIdx)) {
           const latest = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
-          const extras = latest.paths.filter((dir) => dir !== cwd);
+          const extras = latest.paths.filter((dir) => dir !== primaryDir);
           const idx = Number(rawIdx);
-          cdTarget = idx === 0 ? cwd : extras[idx - 1];
+          cdTarget = idx === 0 ? primaryDir : extras[idx - 1];
         }
         break;
       }
@@ -1108,37 +1350,37 @@ function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): numbe
       const notes: string[] = [];
       if (finalState.addedCount > 0) notes.push(`added ${finalState.addedCount}`);
       if (finalState.removedCount > 0) notes.push(`removed ${finalState.removedCount}`);
-      if (notes.length > 0) message = `Updated extra directories (${notes.join(", ")})`;
+      if (notes.length > 0) {
+        message = `Updated extra directories (${notes.join(", ")})`;
+      } else if (finalState.notice) {
+        message = finalState.notice;
+      }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   } else if (action === "add" || action === "remove") {
     if (!target && !interactive) return fail(`Usage: :${action}-dir <path>`);
     if (!target) {
-      const available = action === "add" ? findDirs(cwd) : paths;
-      if (available.length) {
-        target = pickDir(available.map((path) => ({ path })), cwd, { prompt: `${action}-dir> ` })?.entry?.path;
+      if (action === "add") {
+        target = pickAddDirPath(cwd, [primaryDir, ...paths]);
+      } else if (paths.length) {
+        target = pickDir(paths.map((path) => ({ path })), cwd, { prompt: "remove-dir> " })?.entry?.path;
       } else {
-        message = action === "add" ? "No subdirectories found." : "No extra directories to remove.";
+        message = "No extra directories to remove.";
       }
     }
     if (target) {
-      const path = resolve(cwd, target);
-      const index = paths.indexOf(path);
-      if (action === "add") {
-        let isDirectory = false;
-        try { isDirectory = statSync(path).isDirectory(); } catch { /* Invalid directory. */ }
-        if (!isDirectory) return fail(`Not a directory: ${display(path)}`);
-        if (index === -1) paths.push(path);
-        message = index < 0 ? `Added directory: ${path}` : `Directory already added: ${path}`;
-      } else {
-        if (index < 0) return fail(`Not an extra directory: ${display(path)}`);
-        paths.splice(index, 1);
-        message = `Removed directory: ${path}`;
-      }
-      if (session && (action === "remove" || index < 0)) {
+      const result = action === "add"
+        ? applyAddDir(target, cwd, paths, homedir(), primaryDir)
+        : applyRemoveDir(target, cwd, paths, homedir(), primaryDir);
+      if (!result.ok) return fail(result.message);
+      message = result.message;
+      if (session && result.changed) {
         // A just-created session may not have reached disk yet; shell state still applies on the next prompt.
-        spawnSync("bun", [RPC, `${action}-dir`, "--session", session, "--", path], { cwd, stdio: "ignore" });
+        spawnSync("bun", [RPC, `${action}-dir`, "--session", session, "--", result.path], {
+          cwd,
+          stdio: "ignore",
+        });
       }
     }
   } else {
@@ -1192,8 +1434,10 @@ function main([sub, ...args]: string[]): number {
       case "skill-preview": return printPreview(args, (entry: SkillEntry) => entry.id, formatSkillPreview);
       case "dir-preview": return preview(args, (entry: DirEntry) => entry.path, (entry) => run("ls", ["-la", "--", entry.path]));
       case "dir-list-live": return args[0] ? dirListLive(args[0]) : 1;
+      case "dir-header-live": return args[0] ? dirHeaderLive(args[0]) : 1;
       case "dir-remove-live": return args[0] && args[1] !== undefined ? dirRemoveLive(args[0], args[1]) : 1;
       case "dir-preview-live": return args[0] && args[1] !== undefined ? dirPreviewLive(args[0], args[1]) : 1;
+      case "dir-preview-add": return args[0] ? dirPreviewAdd(args[0], args[1] ?? "", args[2] ?? "", args[3] ?? process.cwd()) : 1;
       default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|dirs> [options]");
     }
   } catch (error) {
