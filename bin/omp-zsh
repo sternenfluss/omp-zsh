@@ -83,12 +83,11 @@ cmd_doctor() {
   check_cmd "zsh" "zsh" 1 "install Zsh" || missing=1
   check_cmd "bun" "bun" 1 "install Bun (https://bun.sh)" || missing=1
   check_cmd "omp" "omp" 1 "install Oh My Pi (omp)" || missing=1
+  check_cmd "fzf" "fzf" 1 "install fzf (https://github.com/junegunn/fzf)" || missing=1
 
   printf '\nOptional:\n'
-  check_cmd "fzf" "fzf" 0 "enables interactive :model and :sessions pickers"
   check_cmd "bat" "bat" 0 "enables syntax-highlighted code blocks in replies"
   check_cmd "starship" "starship" 0 "enables live [omp: model] prompt indicator"
-
   printf '\nFiles:\n'
   if [ -f "$ROOT_DIR/omp-zsh.plugin.zsh" ]; then
     printf '  [ok]   plugin     %s\n' "$ROOT_DIR/omp-zsh.plugin.zsh"

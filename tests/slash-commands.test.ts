@@ -332,4 +332,70 @@ describe("Wave 1 slash command helpers", () => {
     expect(thread).toContain("Q2: What if the lock is stale?");
     expect(thread).toContain("Lease check verifies PID liveness.");
   });
+
+  test("cli.ts models-change persists global/project defaults, handles :effort shorthand, and resets project override", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-cm-test-"));
+    const agentDir = join(dir, "agent");
+    const repoDir = join(dir, "repo");
+    const stateFile = join(dir, "state.sh");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+    try {
+      // 1. Global save outside session -> clears override, writes global config.yml
+      const gSave = spawnSync(
+        "bun",
+        ["src/cli.ts", "models-change", "--cwd", repoDir, "--state-file", stateFile, "--", "anthropic/claude-sonnet-4-5:high"],
+        { env, encoding: "utf8" },
+      );
+      expect(gSave.status).toBe(0);
+      const gState = readFileSync(stateFile, "utf8");
+      expect(gState).toContain("OMP_ZSH_ACTION='cm_saved'");
+      expect(gState).toContain("OMP_ZSH_CM_SCOPE='global'");
+      expect(gState).toContain("OMP_ZSH_NEXT_OVERRIDE=''");
+      expect(readFileSync(join(agentDir, "config.yml"), "utf8")).toContain("default: anthropic/claude-sonnet-4-5:high");
+
+      // 2. Project save inside active session -> writes .omp/config.yml AND sets shell override
+      const pSave = spawnSync(
+        "bun",
+        ["src/cli.ts", "models-change", "--project", "--in-session", "--cwd", repoDir, "--state-file", stateFile, "--", "openai/gpt-5.2:medium"],
+        { env, encoding: "utf8" },
+      );
+      expect(pSave.status).toBe(0);
+      const pState = readFileSync(stateFile, "utf8");
+      expect(pState).toContain("OMP_ZSH_CM_SCOPE='project'");
+      expect(pState).toContain("OMP_ZSH_NEXT_OVERRIDE='openai/gpt-5.2:medium'");
+      expect(readFileSync(join(repoDir, ".omp", "config.yml"), "utf8")).toContain("default: openai/gpt-5.2:medium");
+
+      // 3. Effort shorthand on project default
+      const pEff = spawnSync(
+        "bun",
+        ["src/cli.ts", "models-change", "--project", "--cwd", repoDir, "--active", "openai/gpt-5.2:medium", "--state-file", stateFile, "--", ":xhigh"],
+        { env, encoding: "utf8" },
+      );
+      expect(pEff.status).toBe(0);
+      expect(readFileSync(join(repoDir, ".omp", "config.yml"), "utf8")).toContain("default: openai/gpt-5.2:xhigh");
+
+      // 4. Global save while project overrides -> reports OMP_ZSH_CM_SHADOWED
+      const gShadow = spawnSync(
+        "bun",
+        ["src/cli.ts", "models-change", "--cwd", repoDir, "--state-file", stateFile, "--", "google/gemini-2.5-pro"],
+        { env, encoding: "utf8" },
+      );
+      expect(gShadow.status).toBe(0);
+      expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_CM_SHADOWED='openai/gpt-5.2:xhigh'");
+
+      // 5. Project reset removes .omp/config.yml default
+      const pReset = spawnSync(
+        "bun",
+        ["src/cli.ts", "models-change", "--project", "--cwd", repoDir, "--state-file", stateFile, "--", "reset"],
+        { env, encoding: "utf8" },
+      );
+      expect(pReset.status).toBe(0);
+      expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_ACTION='cm_reset_project'");
+      expect(readFileSync(join(repoDir, ".omp", "config.yml"), "utf8")).not.toContain("openai/gpt-5.2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

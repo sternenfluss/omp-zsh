@@ -31,19 +31,20 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:model find [query]` | `:model search` | Open `fzf` picker pre-filtered with `[query]` |
 | `:model list [query]` | `:model ls`, `:models` | Print configured models (add `--all` / `-a` for full catalog) |
 | `:model reset` | `:model default` | Clear the shell-scoped `OMP_ZSH_MODEL_OVERRIDE` |
+| `:changemodel [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
 | `:effort` | — | Show current active thinking effort and valid levels |
 | `:effort <level>` | — | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `:effort pick` | — | Open interactive `fzf` picker for thinking levels |
 | `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 
-### `:model` `fzf` Keybindings
-- `Enter` — select highlighted model
+### `:model` & `:changemodel` `fzf` Keybindings
+- `Enter` — select (or save default for `:cm`) highlighted model
 - `Ctrl-T` — select highlighted model, then pick a thinking-effort level
 - `Ctrl-A` — reload picker with full `omp` model catalog
 - `Ctrl-R` — reload picker with configured/recent models only
-- `Ctrl-X` — reset (clear `OMP_ZSH_MODEL_OVERRIDE`)
+- `Ctrl-X` — reset (`:model` clears shell override; `:cm --project` removes project default override)
 
-> **Scope note:** `:model` and `:effort` set `OMP_ZSH_MODEL_OVERRIDE` in the **current shell** only. When no session is active yet, the override stays in that shell and is applied as `--model` / `--thinking` on the next `: <prompt>` or `:tui` launch. To change the persistent default across new shells, update `modelRoles.default` in `config.yml` (see [Configuration](./configuration.md#persistent-default-model)).
+> **Scope note:** `:model` and `:effort` set `OMP_ZSH_MODEL_OVERRIDE` in the **current shell** only. Use `:changemodel` / `:cm` (or `:cm --project`) to persist `modelRoles.default` across new shells (see [Configuration](./configuration.md#persistent-default-model)).
 
 ---
 

@@ -21,11 +21,14 @@ import {
   formatSessionDisplay,
   listSessions,
   readConfigDefaultModel,
+  readConfigDefaultModelFromFile,
   readSessionModel,
   readSessionSummary,
   reconcileTuiExitState,
   renderSessionPreview,
+  resolveConfigPath,
   setSessionPinned,
+  updateConfigDefaultModel,
   type CopyKind,
   type SessionSummary,
 } from "./session.ts";
@@ -67,10 +70,22 @@ function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; 
       a === "-f" ||
       a === "--yes" ||
       a === "-y" ||
+      a === "--project" ||
+      a === "-p" ||
+      a === "--in-session" ||
       a === "--bc-fresh" ||
       a === "--was-tui"
     ) {
-      const norm = a === "-a" ? "--all" : a === "-f" ? "--force" : a === "-y" ? "--yes" : a;
+      const norm =
+        a === "-a"
+          ? "--all"
+          : a === "-f"
+            ? "--force"
+            : a === "-y"
+              ? "--yes"
+              : a === "-p"
+                ? "--project"
+                : a;
       flags[norm] = true;
     } else if (
       (a === "--active" ||
@@ -314,6 +329,232 @@ function cmdModelsResolve(argv: string[]): number {
     OMP_ZSH_MODEL_OVERRIDE: spec,
   });
   return 0;
+}
+
+function pickModelSpecInteractive(opts: {
+  includeAll: boolean;
+  active: string;
+  query: string;
+  promptPrefix: string;
+  header: string;
+  allowReset: boolean;
+}): { action: "select"; spec: string } | { action: "reset" } | { action: "cancel" } | { action: "no_fzf" } {
+  if (!Bun.which("fzf") || !process.stderr.isTTY) {
+    return { action: "no_fzf" };
+  }
+
+  const models = loadModels({ includeAll: opts.includeAll, activeModel: opts.active });
+  const lines = models.map((m) => `${m.key}\t${formatModelDisplay(m, opts.active, true)}`);
+
+  const reloadAll = `bun ${shQuote(SELF_PATH)} models-list --all --fzf-lines --active ${shQuote(opts.active)}`;
+  const reloadCfg = `bun ${shQuote(SELF_PATH)} models-list --fzf-lines --active ${shQuote(opts.active)}`;
+
+  const expectKeys = opts.allowReset ? "ctrl-t,ctrl-x" : "ctrl-t";
+  const fzfArgs = [
+    "--ansi",
+    "--delimiter=\t",
+    "--with-nth=2..",
+    "--layout=reverse",
+    "--height=65%",
+    "--border=rounded",
+    `--prompt=${opts.includeAll ? `${opts.promptPrefix} (all)> ` : `${opts.promptPrefix}> `}`,
+    `--header=${opts.header}`,
+    `--expect=${expectKeys}`,
+    `--bind=ctrl-a:reload(${reloadAll})+change-prompt(${opts.promptPrefix} (all)> )`,
+    `--bind=ctrl-r:reload(${reloadCfg})+change-prompt(${opts.promptPrefix}> )`,
+  ];
+  if (opts.query.trim()) {
+    fzfArgs.push("--query", opts.query.trim());
+  }
+
+  const res = runFzf(lines, fzfArgs);
+  if (res.code !== 0) {
+    return { action: "cancel" };
+  }
+
+  const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+  const key = (outLines[0] ?? "").trim();
+  const selectedLine = outLines[1] ?? "";
+
+  if (opts.allowReset && key === "ctrl-x") {
+    return { action: "reset" };
+  }
+
+  const tab = selectedLine.indexOf("\t");
+  const selectedKey = (tab === -1 ? selectedLine : selectedLine.slice(0, tab)).trim();
+  if (!selectedKey) return { action: "cancel" };
+
+  let finalSpec = selectedKey;
+  if (key === "ctrl-t") {
+    const effort = pickThinkingLevel(selectedKey);
+    if (effort === null) return { action: "cancel" };
+    if (effort) {
+      finalSpec = `${selectedKey}:${effort}`;
+    }
+  }
+
+  return { action: "select", spec: finalSpec };
+}
+
+function cmdModelsChange(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const isProject = Boolean(flags["--project"]);
+  const includeAll = Boolean(flags["--all"]);
+  const inSession = Boolean(flags["--in-session"]);
+  const cwd = strFlag(flags, "--cwd") || process.cwd();
+  const stateFile = strFlag(flags, "--state-file");
+  const queryFlag = strFlag(flags, "--query");
+
+  const globalPath = resolveConfigPath("global", cwd);
+  const projectPath = resolveConfigPath("project", cwd);
+  const targetPath = isProject ? projectPath : globalPath;
+  const scopeLabel = isProject ? "project" : "global";
+
+  const globalDefault = readConfigDefaultModelFromFile(globalPath);
+  const projectDefault = readConfigDefaultModelFromFile(projectPath);
+  const active =
+    strFlag(flags, "--active") ||
+    (isProject ? projectDefault || globalDefault : globalDefault) ||
+    readConfigDefaultModel(cwd) ||
+    "";
+
+  const first = (positional[0] ?? "").trim().toLowerCase();
+  const spec = (queryFlag ?? positional.join(" ")).trim();
+
+  // `:cm list` / `:cm ls` — inspect persisted global & project defaults
+  if (!queryFlag && positional.length === 1 && (first === "list" || first === "ls")) {
+    process.stdout.write(`global:  ${globalDefault || "<unset>"}  ${DIM}(${globalPath})${RESET}\n`);
+    process.stdout.write(`project: ${projectDefault || "<unset>"}  ${DIM}(${projectPath})${RESET}\n`);
+    if (active) {
+      process.stdout.write(`active:  ${active}\n`);
+    }
+    return 0;
+  }
+
+  // `:cm --project reset` — remove project default override so it falls back to global
+  if (!queryFlag && positional.length === 1 && (first === "reset" || first === "default")) {
+    if (!isProject) {
+      process.stderr.write(
+        `${RED}Use ':cm --project reset' to remove a project default, or ':model reset' to clear the shell override.${RESET}\n`,
+      );
+      return 1;
+    }
+    const res = updateConfigDefaultModel(projectPath, null);
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "cm_reset_project",
+      OMP_ZSH_CM_PATH: res.path,
+      OMP_ZSH_CM_CHANGED: res.changed ? "1" : "0",
+      OMP_ZSH_SET_OVERRIDE: inSession ? undefined : "1",
+      OMP_ZSH_NEXT_OVERRIDE: inSession ? undefined : "",
+    });
+    return 0;
+  }
+
+  const saveChoice = (chosenSpec: string): number => {
+    const res = updateConfigDefaultModel(targetPath, chosenSpec);
+    const shadowedByProject = !isProject && projectDefault ? projectDefault : undefined;
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "cm_saved",
+      OMP_ZSH_CM_SCOPE: scopeLabel,
+      OMP_ZSH_CM_MODEL: chosenSpec,
+      OMP_ZSH_CM_PATH: res.path,
+      OMP_ZSH_CM_SHADOWED: shadowedByProject,
+      OMP_ZSH_SET_OVERRIDE: "1",
+      OMP_ZSH_NEXT_OVERRIDE: inSession ? chosenSpec : "",
+    });
+    return 0;
+  };
+
+  const runInteractivePick = (initialQuery: string): number => {
+    const header = isProject
+      ? `Save PROJECT default (${projectPath})  |  Enter: save  Ctrl-T: +effort  Ctrl-A: all  Ctrl-R: configured  Ctrl-X: unset`
+      : `Save GLOBAL default (${globalPath})  |  Enter: save  Ctrl-T: +effort  Ctrl-A: all  Ctrl-R: configured`;
+    const picked = pickModelSpecInteractive({
+      includeAll,
+      active,
+      query: initialQuery,
+      promptPrefix: isProject ? "default (project)" : "default (global)",
+      header,
+      allowReset: isProject,
+    });
+    if (picked.action === "no_fzf") {
+      if (process.stderr.isTTY && !Bun.which("fzf")) {
+        process.stderr.write(
+          `${RED}fzf is required for interactive pickers. Install fzf (https://github.com/junegunn/fzf) or pass a model spec directly.${RESET}\n`,
+        );
+      } else {
+        process.stderr.write(
+          `${DIM}Usage: :changemodel [--project] <provider/model[:effort]|:effort>${RESET}\n`,
+        );
+      }
+      return 1;
+    }
+    if (picked.action === "cancel") return 0;
+    if (picked.action === "reset") {
+      const res = updateConfigDefaultModel(projectPath, null);
+      writeVars(stateFile, {
+        OMP_ZSH_ACTION: "cm_reset_project",
+        OMP_ZSH_CM_PATH: res.path,
+        OMP_ZSH_CM_CHANGED: res.changed ? "1" : "0",
+        OMP_ZSH_SET_OVERRIDE: inSession ? undefined : "1",
+        OMP_ZSH_NEXT_OVERRIDE: inSession ? undefined : "",
+      });
+      return 0;
+    }
+    return saveChoice(picked.spec);
+  };
+
+  if (!spec || queryFlag !== undefined) {
+    return runInteractivePick(spec);
+  }
+
+  // Effort shorthand: `:cm :high` or `:cm --project :medium`
+  if (spec.startsWith(":")) {
+    const effort = spec.slice(1).trim();
+    if (!isThinkingLevel(effort)) {
+      process.stderr.write(
+        `${RED}Invalid thinking level "${effort}". Valid: ${THINKING_LEVELS.join(", ")}${RESET}\n`,
+      );
+      return 1;
+    }
+    const base = splitModelSpec(active.replace(/^●\s*/, "")).model;
+    if (!base) {
+      process.stderr.write(`${RED}Cannot set effort "${effort}": no active or default model found.${RESET}\n`);
+      return 1;
+    }
+    return saveChoice(`${base}:${effort}`);
+  }
+
+  // Direct provider/model[:effort] specification
+  if (spec.includes("/")) {
+    return saveChoice(spec);
+  }
+
+  // Search configured models for exact/unique match or interactive disambiguation
+  const configured = loadModels({ includeAll, activeModel: active });
+  const exact = configured.find((m) => m.id.toLowerCase() === spec.toLowerCase());
+  if (exact) {
+    return saveChoice(exact.key);
+  }
+
+  const matches = filterModels(configured, spec);
+  if (matches.length === 1) {
+    return saveChoice(matches[0].key);
+  }
+
+  if (matches.length > 1) {
+    if (Bun.which("fzf") && process.stderr.isTTY) {
+      return runInteractivePick(spec);
+    }
+    process.stderr.write(`${DIM}Multiple models match "${spec}":${RESET}\n`);
+    for (const m of matches.slice(0, 15)) {
+      process.stderr.write(`  ${formatModelDisplay(m, active, Boolean(process.stderr.isTTY))}\n`);
+    }
+    return 1;
+  }
+
+  // 0 matches in configured models: allow saving omp's native model spec directly
+  return saveChoice(spec);
 }
 
 function cmdSessionsList(argv: string[]): number {
@@ -1019,6 +1260,8 @@ function main(): number {
       return cmdModelsPick(rest);
     case "models-resolve":
       return cmdModelsResolve(rest);
+    case "models-change":
+      return cmdModelsChange(rest);
     case "sessions-list":
       return cmdSessionsList(rest);
     case "sessions-pick":

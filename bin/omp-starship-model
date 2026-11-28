@@ -167,10 +167,12 @@ elif [ -n "$sess_model" ]; then
 elif [ "$in_session" -eq 1 ] && [ -n "${OMP_ZSH_SESSION_ID:-}" ] && [ -n "${OMP_ZSH_MODEL:-}" ]; then
   raw_spec="$OMP_ZSH_MODEL"
 else
-  global_cfg="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/config.yml"
+  agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}"
   set --
   [ -f .omp/config.yml ] && set -- .omp/config.yml
-  [ -f "$global_cfg" ] && set -- "$@" "$global_cfg"
+  [ -f .omp/config.yaml ] && set -- "$@" .omp/config.yaml
+  [ -f "$agent_dir/config.yml" ] && set -- "$@" "$agent_dir/config.yml"
+  [ -f "$agent_dir/config.yaml" ] && set -- "$@" "$agent_dir/config.yaml"
   if [ $# -gt 0 ]; then
     raw_spec=$(awk '
       FNR == 1 { f = 0 }

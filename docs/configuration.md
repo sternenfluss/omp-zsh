@@ -2,13 +2,11 @@
 
 ## Prerequisites
 
-- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi)
-- **Optional (strongly recommended):**
-  - `fzf` — powers interactive `:model`, `:sessions`, `:resume`, `:delete`, `:effort pick`, `:btw`, and `:copy` pickers
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf`
+- **Optional:**
   - `bat` — syntax-highlighted fenced code blocks in streamed replies
   - `starship` — live session/model/token/cost/effort prompt indicator
   - `zsh-syntax-highlighting` — custom highlighting for `: <prompt>` and `:<cmd>` lines
-
 Run `omp-zsh doctor` to inspect your environment.
 
 ---
@@ -105,22 +103,22 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 
 ## Persistent Default Model
 
-`:model` and `:effort` apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells:
+`:model` and `:effort` apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells, use `:changemodel` (alias `:cm`):
 
 - **Global default** (`~/.omp/agent/config.yml`):
-  ```sh
-  # Preserving existing modelRoles keys (e.g. smol/tiny):
-  omp config get modelRoles
-  omp config set modelRoles '{"default":"provider/model:high"}'
+  ```zsh
+  :cm                              # interactive fzf picker -> saves global default
+  :cm anthropic/claude-sonnet-4-5:high
+  :cm :xhigh                       # update thinking effort on current default & save
+  :cm list                         # show current global & project defaults
   ```
-  Or assign the `default` role interactively inside `omp` TUI (`/model`).
 - **Project-local default** (`<cwd>/.omp/config.yml`):
-  ```yaml
-  modelRoles:
-    default: provider/model:high
+  ```zsh
+  :cm --project                    # or :cm -p (fzf picker -> saves project default)
+  :cm -p openai/gpt-5.2:medium
+  :cm -p reset                     # remove project override (fall back to global)
   ```
-  Project `modelRoles.default` overrides the global default automatically in both `omp` and `omp-starship-model`.
-
+  Project `modelRoles.default` overrides the global default automatically in both `omp` and `omp-starship-model`. Sibling `modelRoles` entries (`smol`, `tiny`, `plan`, comments) are preserved intact.
 ---
 
 ## Environment Variables

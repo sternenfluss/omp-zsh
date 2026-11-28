@@ -57,6 +57,7 @@ _omp_zsh_print_help() {
   print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
   print -r -- "  :model reset          Clear shell model override"
+  print -r -- "  :changemodel [-p] [m] Persist default model globally or per-project (--project; alias: :cm)"
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
@@ -547,7 +548,8 @@ omp() {
 _omp_zsh_apply_model_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
-  local OMP_ZSH_ACTION=""
+  local OMP_ZSH_ACTION="" OMP_ZSH_CM_SCOPE="" OMP_ZSH_CM_MODEL="" OMP_ZSH_CM_PATH=""
+  local OMP_ZSH_CM_SHADOWED="" OMP_ZSH_CM_CHANGED="" OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
   source "$state_file"
   case "$OMP_ZSH_ACTION" in
     reset)
@@ -557,6 +559,25 @@ _omp_zsh_apply_model_state() {
     set)
       export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_MODEL_OVERRIDE"
       _omp_zsh_dim "Model set to: ${OMP_ZSH_MODEL_OVERRIDE}"
+      ;;
+    cm_saved)
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+      fi
+      _omp_zsh_dim "Saved ${OMP_ZSH_CM_SCOPE:-global} default model: ${OMP_ZSH_CM_MODEL} (${OMP_ZSH_CM_PATH})"
+      if [[ -n "$OMP_ZSH_CM_SHADOWED" ]]; then
+        _omp_zsh_dim "Note: .omp/config.yml overrides default to ${OMP_ZSH_CM_SHADOWED} in this directory (use ':cm --project' to update it)."
+      fi
+      ;;
+    cm_reset_project)
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+      fi
+      if [[ "$OMP_ZSH_CM_CHANGED" == "1" ]]; then
+        _omp_zsh_dim "Removed project default model override (${OMP_ZSH_CM_PATH})."
+      else
+        _omp_zsh_dim "No project default model override found (${OMP_ZSH_CM_PATH})."
+      fi
       ;;
   esac
 }
@@ -886,6 +907,51 @@ _omp_zsh_dispatch() {
         else
           bun "$cli" models-resolve --active "$current" --state-file "$state_file" -- "$arg"
         fi
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_model_state "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      changemodel|cm)
+        _omp_zsh_prune_stale_session || true
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a cm_args=(--active "$current" --cwd "$PWD" --state-file "$state_file")
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && cm_args+=(--in-session)
+        local -a cm_pos=()
+        local cm_force_pick=0
+        if [[ -n "$arg" ]]; then
+          local -a cm_tokens=("${(Q)${(z)arg}[@]}")
+          local tok
+          for tok in "${cm_tokens[@]}"; do
+            case "$tok" in
+              --project|-p)
+                cm_args+=(--project)
+                ;;
+              --all|-a)
+                cm_args+=(--all)
+                ;;
+              find|search)
+                if (( ${#cm_pos[@]} == 0 )); then
+                  cm_force_pick=1
+                else
+                  cm_pos+=("$tok")
+                fi
+                ;;
+              *)
+                cm_pos+=("$tok")
+                ;;
+            esac
+          done
+        fi
+        if (( cm_force_pick )); then
+          cm_args+=(--query "${cm_pos[*]}")
+        elif (( ${#cm_pos[@]} > 0 )); then
+          cm_args+=(-- "${cm_pos[@]}")
+        fi
+        bun "$cli" models-change "${cm_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_model_state "$state_file"
@@ -1295,7 +1361,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -1319,11 +1385,11 @@ _omp_zsh_highlight_paint() {
       token="${buf[i,j-1]}"
       (( arg_idx++ ))
 
-      if [[ "$norm_cmd" == (model|models) ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|find|search|reset|default) ]]; then
-          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
-        elif [[ "$token" == (--all|-a) ]]; then
+      if [[ "$norm_cmd" == (model|models|changemodel|cm) ]]; then
+        if [[ "$token" == (--all|-a) ]] || { [[ "$norm_cmd" == (changemodel|cm) ]] && [[ "$token" == (--project|-p) ]]; }; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        elif [[ "$token" == (list|ls|find|search|reset|default) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == :* ]]; then
           effort="${token#:}"
           if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then

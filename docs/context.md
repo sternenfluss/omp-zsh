@@ -17,12 +17,10 @@ Every new Zsh shell initializes clean, shell-local session variables (guarded by
 | `OMP_ZSH_BTW_ID` | Active `/btw` topic ID for `:btw + <follow-up>` (auto-cleared on session switch/reset) |
 
 ### Effective Model Precedence
-`bin/omp-starship-model` (and `:status` / `:model --active`) resolves the displayed model in strict priority order:
-
 1. **`OMP_ZSH_MODEL_OVERRIDE`** — explicit shell override (wins even in a non-session shell)
 2. **Active session `.jsonl`** — latest `model_change` + `thinking_level_change` (falling back to last assistant `provider/model`)
 3. **`OMP_ZSH_MODEL`** — cached shell env fallback when an active session file is not yet materialized
-4. **`config.yml`** — `modelRoles.default` in `<cwd>/.omp/config.yml` (project override) then `${PI_CODING_AGENT_DIR:-~/.omp/agent}/config.yml` (global default)
+4. **`config.yml`** — `modelRoles.default` in `<cwd>/.omp/config.yml` (project override; updated via `:cm --project`) then `${PI_CODING_AGENT_DIR:-~/.omp/agent}/config.yml` (global default; updated via `:cm`)
 
 If the active session file is deleted externally, `_omp_zsh_prune_stale_session` detects the missing file before commands run and resets `OMP_ZSH_SESSION_ID`, `OMP_ZSH_SESSION_FILE`, `OMP_ZSH_MODEL`, and `OMP_ZSH_BTW_ID`.
 

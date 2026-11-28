@@ -149,41 +149,225 @@ export function readSessionModel(sessionFile: string): string | null {
   return resolved;
 }
 
-export function readConfigDefaultModel(
+export function resolveConfigPath(
+  scope: "global" | "project",
   cwd: string = process.cwd(),
   agentDir: string = getAgentDir(),
-): string | null {
-  const candidates = [join(cwd, ".omp", "config.yml"), join(agentDir, "config.yml")];
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    let content: string;
-    try {
-      content = readFileSync(path, "utf8");
-    } catch {
+): string {
+  const dir = scope === "project" ? join(cwd, ".omp") : agentDir;
+  const yml = join(dir, "config.yml");
+  const yaml = join(dir, "config.yaml");
+  if (!existsSync(yml) && existsSync(yaml)) {
+    return yaml;
+  }
+  return yml;
+}
+
+export function readConfigDefaultModelFromFile(configPath: string): string | null {
+  if (!existsSync(configPath)) return null;
+  let content: string;
+  try {
+    content = readFileSync(configPath, "utf8");
+  } catch {
+    return null;
+  }
+  let inModelRoles = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    if (/^modelRoles:\s*(?:#.*)?$/.test(rawLine)) {
+      inModelRoles = true;
       continue;
     }
-    let inModelRoles = false;
-    for (const rawLine of content.split("\n")) {
-      if (/^modelRoles:\s*$/.test(rawLine)) {
-        inModelRoles = true;
-        continue;
-      }
-      if (inModelRoles && /^\S/.test(rawLine)) {
-        inModelRoles = false;
-      }
-      if (inModelRoles) {
-        const m = rawLine.match(/^\s+default:\s*(.+?)\s*$/);
-        if (m) {
-          const cleaned = m[1]
-            .replace(/\s+#.*$/, "")
-            .replace(/^["']|["']$/g, "")
-            .trim();
-          if (cleaned) return cleaned;
-        }
+    if (inModelRoles && /^\S/.test(rawLine)) {
+      inModelRoles = false;
+    }
+    if (inModelRoles) {
+      const m = rawLine.match(/^\s+default:\s*(.+?)\s*$/);
+      if (m) {
+        const cleaned = m[1]
+          .replace(/\s+#.*$/, "")
+          .replace(/^["']|["']$/g, "")
+          .trim();
+        if (cleaned) return cleaned;
       }
     }
   }
   return null;
+}
+
+export function readConfigDefaultModel(
+  cwd: string = process.cwd(),
+  agentDir: string = getAgentDir(),
+): string | null {
+  const candidates = [
+    join(cwd, ".omp", "config.yml"),
+    join(cwd, ".omp", "config.yaml"),
+    join(agentDir, "config.yml"),
+    join(agentDir, "config.yaml"),
+  ];
+  for (const path of candidates) {
+    const found = readConfigDefaultModelFromFile(path);
+    if (found) return found;
+  }
+  return null;
+}
+
+function formatYamlScalar(value: string): string {
+  const needsQuotes =
+    value.length === 0 ||
+    /^\s|\s$/.test(value) ||
+    /^[-?:,[\]{}#&*!|>'"%@`]/.test(value) ||
+    /:\s|\s#|\n|\r/.test(value) ||
+    /^(true|false|null|~)$/i.test(value);
+  if (!needsQuotes) return value;
+  return JSON.stringify(value);
+}
+
+export interface UpdateConfigDefaultResult {
+  path: string;
+  previous: string | null;
+  value: string | null;
+  changed: boolean;
+}
+
+/**
+ * Surgically sets or removes `modelRoles.default` in a YAML config file while
+ * preserving comments, formatting, and sibling keys (e.g. `smol`, `tiny`, `plan`).
+ */
+export function updateConfigDefaultModel(
+  configPath: string,
+  modelSpec: string | null,
+): UpdateConfigDefaultResult {
+  const previous = readConfigDefaultModelFromFile(configPath);
+  const exists = existsSync(configPath);
+
+  if (modelSpec === null) {
+    if (!exists) {
+      return { path: configPath, previous: null, value: null, changed: false };
+    }
+    const raw = readFileSync(configPath, "utf8");
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const hadTrailingNewline = raw.endsWith("\n");
+    const lines = raw.split(/\r?\n/);
+    if (hadTrailingNewline && lines[lines.length - 1] === "") lines.pop();
+
+    let rolesIdx = -1;
+    let blockEnd = lines.length;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^modelRoles:\s*(?:#.*)?$/.test(lines[i])) {
+        rolesIdx = i;
+        blockEnd = lines.length;
+        for (let j = i + 1; j < lines.length; j++) {
+          if (/^\S/.test(lines[j])) {
+            blockEnd = j;
+            break;
+          }
+        }
+        break;
+      }
+    }
+
+    if (rolesIdx === -1) {
+      return { path: configPath, previous, value: null, changed: false };
+    }
+
+    let removed = false;
+    const keptChildLines: string[] = [];
+    for (let j = rolesIdx + 1; j < blockEnd; j++) {
+      if (/^\s+default\s*:/.test(lines[j])) {
+        removed = true;
+        continue;
+      }
+      keptChildLines.push(lines[j]);
+    }
+
+    if (!removed) {
+      return { path: configPath, previous, value: null, changed: false };
+    }
+
+    const hasOtherRoles = keptChildLines.some((l) => /^\s+[A-Za-z0-9_.-]+\s*:/.test(l));
+    const nextLines = hasOtherRoles
+      ? [...lines.slice(0, rolesIdx + 1), ...keptChildLines, ...lines.slice(blockEnd)]
+      : [...lines.slice(0, rolesIdx), ...keptChildLines.filter((l) => l.trim().startsWith("#")), ...lines.slice(blockEnd)];
+
+    const out = nextLines.length > 0 ? `${nextLines.join(eol)}${eol}` : "";
+    writeFileSync(configPath, out, "utf8");
+    return { path: configPath, previous, value: null, changed: true };
+  }
+
+  const formatted = formatYamlScalar(modelSpec);
+  if (!exists) {
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, `modelRoles:\n  default: ${formatted}\n`, "utf8");
+    return { path: configPath, previous: null, value: modelSpec, changed: true };
+  }
+
+  const raw = readFileSync(configPath, "utf8");
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const hadTrailingNewline = raw.endsWith("\n");
+  const lines = raw.split(/\r?\n/);
+  if (hadTrailingNewline && lines[lines.length - 1] === "") lines.pop();
+
+  let rolesIdx = -1;
+  let inlineEmptyRoles = false;
+  let blockEnd = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^modelRoles:\s*\{\s*\}\s*(?:#.*)?$/.test(lines[i])) {
+      rolesIdx = i;
+      inlineEmptyRoles = true;
+      blockEnd = i + 1;
+      break;
+    }
+    if (/^modelRoles:\s*(?:#.*)?$/.test(lines[i])) {
+      rolesIdx = i;
+      blockEnd = lines.length;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^\S/.test(lines[j])) {
+          blockEnd = j;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  if (rolesIdx === -1) {
+    const nextLines = [...lines];
+    while (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() === "") {
+      nextLines.pop();
+    }
+    nextLines.push("modelRoles:", `  default: ${formatted}`);
+    writeFileSync(configPath, `${nextLines.join(eol)}${eol}`, "utf8");
+    return { path: configPath, previous, value: modelSpec, changed: previous !== modelSpec };
+  }
+
+  if (inlineEmptyRoles) {
+    lines[rolesIdx] = "modelRoles:";
+    lines.splice(rolesIdx + 1, 0, `  default: ${formatted}`);
+    writeFileSync(configPath, `${lines.join(eol)}${eol}`, "utf8");
+    return { path: configPath, previous, value: modelSpec, changed: previous !== modelSpec };
+  }
+
+  let defaultIdx = -1;
+  let childIndent = "  ";
+  for (let j = rolesIdx + 1; j < blockEnd; j++) {
+    const mIndent = lines[j].match(/^(\s+)[A-Za-z0-9_.-]+\s*:/);
+    if (mIndent) {
+      childIndent = mIndent[1];
+    }
+    if (/^\s+default\s*:/.test(lines[j])) {
+      defaultIdx = j;
+      break;
+    }
+  }
+
+  if (defaultIdx !== -1) {
+    lines[defaultIdx] = `${childIndent}default: ${formatted}`;
+  } else {
+    lines.splice(rolesIdx + 1, 0, `${childIndent}default: ${formatted}`);
+  }
+
+  writeFileSync(configPath, `${lines.join(eol)}${eol}`, "utf8");
+  return { path: configPath, previous, value: modelSpec, changed: previous !== modelSpec };
 }
 
 function shQuote(val: string): string {

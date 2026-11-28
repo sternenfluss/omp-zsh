@@ -17,8 +17,8 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - [**Architecture**](docs/architecture.md) — component layout, ZLE/RPC flows, and test suites
 
 ## Prerequisites
-- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi)
-- **Optional (recommended):** `fzf` (interactive pickers), `bat` (code block highlighting), `starship` (prompt indicator), `zsh-syntax-highlighting` (custom `:` highlighting)
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf`
+- **Optional:** `bat` (code block highlighting), `starship` (prompt indicator), `zsh-syntax-highlighting` (custom `:` highlighting)
 
 ## Quick Install
 ```sh
@@ -39,7 +39,7 @@ omp-zsh uninstall         # clean removal
 | Command | Action |
 |---|---|
 | `: <prompt>` | Send prompt inline (space required after `:`; continues within this shell) |
-| `:model [spec\|list\|reset]` | Pick or switch shell model (`:effort [level\|pick\|reset]` for thinking level) |
+| `:model [spec\|list\|reset]` | Pick or switch shell model (`:changemodel` / `:cm [--project]` to persist default; `:effort` for thinking level) |
 | `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell command trace) |
 | `:btw [q\|+ q\|list\|@id]` | Off-transcript side questions, multi-turn follow-ups, and interactive topic browser |
