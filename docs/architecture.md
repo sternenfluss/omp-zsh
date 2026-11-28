@@ -12,7 +12,8 @@
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `:ask` read-only `--tools` / `--append-system-prompt`, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
 | `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` cross-platform URL launcher |
-| `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset`, `:ssh`, `:plugins`, `:marketplace`, `:skills`, and `:dirs`/`:add-dir`/`:remove-dir` |
+| `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `FZF_BASE_ARGS`, `shQuote`) used by interactive pickers |
+| `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset` (direct `config.yml` YAML persistence), `:ssh`, `:plugins`, `:marketplace`, `:skills`, and `:dirs`/`:add-dir`/`:remove-dir` (in-place `Ctrl-D` live reload) |
 | `src/rpc-ui.ts` | Bun / TS | RPC v2 `rpc_chunk` frame reassembly, `@image` attachment extraction, `/dev/tty` interactive approval prompts (`select`, `confirm`, `input`, `editor`) |
 | `src/rpc-cmd.ts` | Bun / TS | One-shot RPC maintenance & inspection commands (`compact`, `handoff`, `shake`, `rename`, `fork`, `btw`, `todo` `fzf` board, `context`, `tools`, `login`, `logout`, `mcp`, `memory`, `move`, `add-dir`/`remove-dir`/`dirs`, `forget-approvals`, `changelog`, `trace`, `fresh`, `reload-plugins`, `modelpreset`, `export-themes`, `bash`) |
 | `src/cli.ts` | Bun / TS | Fast local CLI commands (`models-*`, `models-change`, `sessions-*`, `session-*`, `effort`, `tui-sync`) and `fzf` orchestration |

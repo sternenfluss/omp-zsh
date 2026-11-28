@@ -2,6 +2,8 @@
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
+  existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -12,9 +14,10 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { getAgentDir } from "./session.ts";
-
+import { dirname, join, resolve } from "node:path";
+import { FZF_BASE_ARGS, canUseInteractiveFzf, runFzf, shQuote } from "./fzf.ts";
+import { splitModelSpec } from "./models.ts";
+import { getAgentDir, resolveConfigPath } from "./session.ts";
 type Dict = Record<string, unknown>;
 
 function record(value: unknown): Dict | undefined {
@@ -147,6 +150,178 @@ export function formatPresetPreview(entry: ModelPresetEntry, useColor = true): s
     ["Default thinking", entry.defaultThinkingLevel],
     ...Object.entries(entry.modelRoles),
   ], useColor);
+}
+
+function yamlScalar(val: string): string {
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(val) && !/^(true|false|null|~|yes|no|on|off)$/i.test(val)) {
+    return val;
+  }
+  return JSON.stringify(val);
+}
+
+function replaceTopLevelYamlBlock(
+  raw: string,
+  key: string,
+  blockLines: string[] | null,
+): string {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.length > 0 ? raw.replace(/\r\n/g, "\n").split("\n") : [];
+  // Strip trailing empty line from split so we re-add clean trailing newline
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+
+  const keyRe = new RegExp(`^${key}:(?:\\s|$)`);
+  const start = lines.findIndex((l) => keyRe.test(l));
+  if (start !== -1) {
+    let end = start + 1;
+    while (end < lines.length) {
+      const ln = lines[end];
+      if (ln.trim() === "" || /^[ \t]/.test(ln)) {
+        end++;
+      } else {
+        break;
+      }
+    }
+    // Don't swallow trailing blank separator lines that belong before the next key
+    while (end > start + 1 && lines[end - 1].trim() === "") {
+      end--;
+    }
+    if (blockLines && blockLines.length > 0) {
+      lines.splice(start, end - start, ...blockLines);
+    } else {
+      lines.splice(start, end - start);
+    }
+  } else if (blockLines && blockLines.length > 0) {
+    lines.push(...blockLines);
+  }
+
+  return lines.length > 0 ? `${lines.join(eol)}${eol}` : "";
+}
+
+function serializeModelPresetsBlock(
+  presets: Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }>,
+): string[] | null {
+  const names = Object.keys(presets);
+  if (names.length === 0) return null;
+  const out: string[] = ["modelPresets:"];
+  for (const name of names) {
+    const p = presets[name];
+    out.push(`  ${yamlScalar(name)}:`);
+    out.push("    modelRoles:");
+    for (const [role, model] of Object.entries(p.modelRoles)) {
+      if (model.trim()) out.push(`      ${yamlScalar(role)}: ${yamlScalar(model.trim())}`);
+    }
+    if (p.defaultThinkingLevel) {
+      out.push(`    defaultThinkingLevel: ${yamlScalar(p.defaultThinkingLevel)}`);
+    }
+  }
+  return out;
+}
+
+function readGlobalPresetsMap(
+  agentDir: string,
+): Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }> {
+  const globalCfg = readConfig(agentDir);
+  const out: Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }> = {};
+  for (const [name, raw] of Object.entries(record(globalCfg.modelPresets) ?? {})) {
+    const preset = record(raw);
+    const roles = modelRoles(preset?.modelRoles);
+    if (Object.keys(roles).length === 0) continue;
+    const tl = text(preset?.defaultThinkingLevel);
+    out[name] = tl ? { modelRoles: roles, defaultThinkingLevel: tl } : { modelRoles: roles };
+  }
+  return out;
+}
+
+/**
+ * Persists a model preset directly into global `~/.omp/agent/config.yml`
+ * using `omp`'s native `modelPresets:` YAML format (workaround for `omp --mode rpc`
+ * exiting on stdin EOF before flushing async settings writes, and instant <2ms persistence).
+ */
+export function saveModelPresetToConfig(
+  name: string,
+  opts: { cwd: string; agentDir?: string; overrideModel?: string },
+): { path: string; preset: ModelPresetEntry } {
+  if (!NAME.test(name)) {
+    throw new Error(`Invalid preset name "${name}": use a letter, then letters, digits, - or _`);
+  }
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const configPath = resolveConfigPath("global", opts.cwd, agentDir);
+  const loaded = loadModelPresets(opts.cwd, agentDir);
+  const roles: Record<string, string> = { ...loaded.currentRoles };
+  let thinking = loaded.currentThinking;
+
+  if (opts.overrideModel?.trim()) {
+    const split = splitModelSpec(opts.overrideModel.trim());
+    if (split.model) roles.default = split.model;
+    if (split.thinking) thinking = split.thinking;
+  }
+  if (Object.keys(roles).length === 0) {
+    throw new Error("No model roles configured to save. Set a model first with ':changemodel' or ':model'.");
+  }
+
+  const existing = readGlobalPresetsMap(agentDir);
+  existing[name] = thinking ? { modelRoles: roles, defaultThinkingLevel: thinking } : { modelRoles: roles };
+
+  const raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+  const updated = replaceTopLevelYamlBlock(raw, "modelPresets", serializeModelPresetsBlock(existing));
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, updated, "utf8");
+
+  return {
+    path: configPath,
+    preset: {
+      name,
+      scope: "global",
+      modelRoles: roles,
+      defaultThinkingLevel: thinking,
+      active: true,
+    },
+  };
+}
+
+export function deleteModelPresetFromConfig(
+  name: string,
+  opts: { cwd?: string; agentDir?: string } = {},
+): { path: string; deleted: boolean; shadowedByProject: boolean } {
+  const cwd = opts.cwd ?? process.cwd();
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const configPath = resolveConfigPath("global", cwd, agentDir);
+  const existing = readGlobalPresetsMap(agentDir);
+  const hasGlobal = Object.hasOwn(existing, name);
+  if (hasGlobal) {
+    delete existing[name];
+    const raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+    const updated = replaceTopLevelYamlBlock(raw, "modelPresets", serializeModelPresetsBlock(existing));
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, updated, "utf8");
+  }
+  const projectCfg = readConfig(join(cwd, ".omp"));
+  const hasProject = Object.hasOwn(record(projectCfg.modelPresets) ?? {}, name);
+  return { path: configPath, deleted: hasGlobal, shadowedByProject: hasProject };
+}
+
+export function applyModelPresetToConfig(
+  preset: ModelPresetEntry,
+  opts: { cwd?: string; agentDir?: string } = {},
+): { path: string } {
+  const cwd = opts.cwd ?? process.cwd();
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const configPath = resolveConfigPath("global", cwd, agentDir);
+  let raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+
+  const roleLines = ["modelRoles:"];
+  for (const [role, model] of Object.entries(preset.modelRoles)) {
+    if (model.trim()) roleLines.push(`  ${yamlScalar(role)}: ${yamlScalar(model.trim())}`);
+  }
+  raw = replaceTopLevelYamlBlock(raw, "modelRoles", roleLines);
+  raw = replaceTopLevelYamlBlock(
+    raw,
+    "defaultThinkingLevel",
+    preset.defaultThinkingLevel ? [`defaultThinkingLevel: ${yamlScalar(preset.defaultThinkingLevel)}`] : null,
+  );
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(configPath, raw, "utf8");
+  return { path: configPath };
 }
 
 export interface SshHostEntry {
@@ -342,10 +517,7 @@ export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
   ], useColor);
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
+const shellQuote = shQuote;
 export function normalizeDirList(dirs: string[], cwd = process.cwd()): string[] {
   const unique = new Set<string>();
   for (const dir of dirs) {
@@ -378,7 +550,7 @@ function omp(...args: string[]): number {
 }
 
 function hasPicker(): boolean {
-  return Boolean(process.stderr.isTTY && Bun.which("fzf"));
+  return canUseInteractiveFzf();
 }
 
 function ompJson(args: string[]): string | number {
@@ -430,7 +602,7 @@ function pick<T>(
   try {
     writeFileSync(dataFile, JSON.stringify(items));
     const args = [
-      "--ansi", "--layout=reverse", "--height=75%", "--border=rounded", "--no-multi",
+      ...FZF_BASE_ARGS, "--height=75%", "--no-multi",
       "--delimiter=\t", "--with-nth=2..", `--prompt=${prompt}`,
       `--preview=bun ${shellQuote(SELF)} ${preview} ${shellQuote(dataFile)} {1} --index`,
       "--preview-window=right:52%:wrap",
@@ -438,16 +610,16 @@ function pick<T>(
     if (header) args.push(`--header=${header}`);
     if (expect) args.push(`--expect=${expect}`);
     if (query) args.push(`--query=${query}`);
-    const input = items.map((entry, index) => `${index}\t${format(entry)}\n`).join("");
-    const result = spawnSync("fzf", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "inherit"] });
-    if (result.error) {
-      fail(`fzf: ${result.error.message}`);
+    const lines = items.map((entry, index) => `${index}\t${format(entry)}`);
+    const result = runFzf(lines, args, { cwd });
+    if (result.code === 127) {
+      fail("fzf not found.");
       return;
     }
-    if (result.status !== 0 && result.status !== 1) return;
-    const lines = result.stdout.split("\n");
-    const action = expect ? lines.shift() ?? "" : "";
-    const index = lines[0]?.split("\t", 1)[0];
+    if (result.code !== 0 && result.code !== 1) return;
+    const outLines = result.stdout.split("\n");
+    const action = expect ? outLines.shift() ?? "" : "";
+    const index = outLines[0]?.split("\t", 1)[0];
     const entry = index && /^\d+$/.test(index) ? items[Number(index)] : undefined;
     return { action, entry };
   } finally {
@@ -462,41 +634,134 @@ function width<T>(items: T[], name: (entry: T) => string): number {
 const NO_PRESETS = "No model presets saved. Use ':modelpreset save <name>' to create one.";
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
-function modelpreset({ args, cwd, session, stateFile }: LocalOptions): number {
-  const rpc = (args: string[]): number => run("bun", [
-    RPC, "modelpreset", ...(session ? ["--session", session] : []),
-    ...(stateFile ? ["--state-file", stateFile] : []), "--", ...args,
-  ], cwd);
-  const op = args[0];
-  if (op === "save" || op === "switch" || op === "delete") return rpc(args);
+function writePresetState(
+  stateFile: string | undefined,
+  vars: Record<string, string | undefined>,
+): void {
+  if (!stateFile) return;
+  const lines: string[] = [];
+  for (const [k, v] of Object.entries(vars)) {
+    if (v !== undefined) lines.push(`${k}=${shellQuote(v)}`);
+  }
+  writeFileSync(stateFile, `${lines.join("\n")}${lines.length ? "\n" : ""}`, "utf8");
+}
 
-  const { presets } = loadModelPresets(cwd);
-  const nameWidth = width(presets, (entry) => entry.name);
-  const format = (entry: ModelPresetEntry) => formatPresetRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY));
-  const save = (prompt: string): number => {
-    const name = ask(prompt);
-    if (!name) return 0;
-    if (!NAME.test(name)) return fail("Preset names must match [A-Za-z][A-Za-z0-9_-]*.");
-    return rpc(["save", name]);
+function modelpreset({ args, cwd, session, stateFile, overrideModel }: LocalOptions): number {
+  const op = args[0]?.toLowerCase();
+  const doSave = (name: string): number => {
+    const { path } = saveModelPresetToConfig(name, { cwd, overrideModel });
+    console.log(
+      `${paint("✓", GREEN, USE_COLOR && Boolean(process.stdout.isTTY))} Saved model preset "${name}" (${path})`,
+    );
+    writePresetState(stateFile, { OMP_ZSH_PRESET_ACTION: "saved", OMP_ZSH_PRESET_NAME: name });
+    return 0;
   };
-  if (op === "list" || !process.stderr.isTTY || (presets.length > 0 && !hasPicker())) {
-    console.log(presets.length ? presets.map(format).join("\n") : NO_PRESETS);
+  const doDelete = (name: string): number => {
+    const res = deleteModelPresetFromConfig(name, { cwd });
+    if (!res.deleted) {
+      if (res.shadowedByProject) {
+        return fail(`Preset "${name}" is defined in project .omp/config.yml; edit that file to remove it.`);
+      }
+      return fail(`Model preset not found: ${name}`);
+    }
+    console.log(
+      `${paint("✓", GREEN, USE_COLOR && Boolean(process.stdout.isTTY))} Deleted model preset "${name}" (${res.path})`,
+    );
+    writePresetState(stateFile, { OMP_ZSH_PRESET_ACTION: "deleted", OMP_ZSH_PRESET_NAME: name });
+    return 0;
+  };
+  const doSwitch = (preset: ModelPresetEntry): number => {
+    const { path } = applyModelPresetToConfig(preset, { cwd });
+    const defModel = preset.modelRoles.default;
+    const nextSpec =
+      defModel && preset.defaultThinkingLevel && !defModel.includes(":")
+        ? `${defModel}:${preset.defaultThinkingLevel}`
+        : defModel;
+    console.log(
+      `${paint("✓", GREEN, USE_COLOR && Boolean(process.stdout.isTTY))} Switched to preset "${preset.name}" (${path})`,
+    );
+    if (session && nextSpec) {
+      writePresetState(stateFile, {
+        OMP_ZSH_PRESET_ACTION: "switched",
+        OMP_ZSH_PRESET_NAME: preset.name,
+        OMP_ZSH_SET_OVERRIDE: "1",
+        OMP_ZSH_NEXT_OVERRIDE: nextSpec,
+      });
+    } else {
+      writePresetState(stateFile, {
+        OMP_ZSH_PRESET_ACTION: "switched",
+        OMP_ZSH_PRESET_NAME: preset.name,
+        OMP_ZSH_CLEAR_OVERRIDE: "1",
+      });
+    }
+    return 0;
+  };
+
+  if (op === "save") {
+    const name = args[1]?.trim();
+    if (!name) return fail("Usage: :modelpreset save <name>");
+    return doSave(name);
+  }
+  if (op === "delete" || op === "rm") {
+    const name = args[1]?.trim();
+    if (!name) return fail("Usage: :modelpreset delete <name>");
+    return doDelete(name);
+  }
+  if (op === "switch") {
+    const name = args[1]?.trim();
+    if (!name) return fail("Usage: :modelpreset switch <name>");
+    const { presets } = loadModelPresets(cwd);
+    const match = presets.find((p) => p.name === name);
+    if (!match) return fail(`Model preset not found: ${name}`);
+    return doSwitch(match);
+  }
+
+  const interactive = hasPicker();
+  if (op === "list" || op === "ls" || !interactive) {
+    const { presets } = loadModelPresets(cwd);
+    const nameWidth = width(presets, (entry) => entry.name);
+    const fmt = (entry: ModelPresetEntry) =>
+      formatPresetRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY));
+    console.log(presets.length ? presets.map(fmt).join("\n") : NO_PRESETS);
     return 0;
   }
-  if (!presets.length) return save("No saved presets yet. Enter name to save current config (or empty to cancel): ");
 
-  const choice = pick(presets, (entry) => formatPresetRow(entry, nameWidth, USE_COLOR), {
-    prompt: "preset> ",
-    header: "Enter: switch & persist  ·  Ctrl-S: save current as preset  ·  Ctrl-D: delete  ·  Esc: cancel",
-    expect: "ctrl-s,ctrl-d", preview: "preset-preview", query: args.join(" "), cwd,
-  });
-  if (choice?.action === "ctrl-s") return save("Preset name (empty to cancel): ");
-  if (!choice?.entry) return 0;
-  const { name } = choice.entry;
-  if (choice.action === "ctrl-d") {
-    return confirm(`Delete preset ${display(name)}?`) ? rpc(["delete", name]) : 0;
+  let query = args.join(" ");
+  while (true) {
+    const { presets } = loadModelPresets(cwd);
+    const nameWidth = width(presets, (entry) => entry.name);
+    const baseHeader =
+      "Enter: switch & persist  ·  Ctrl-N: save current as preset  ·  Ctrl-D: delete  ·  Esc: cancel";
+    const choice = pick(presets, (entry) => formatPresetRow(entry, nameWidth, USE_COLOR), {
+      prompt: "preset> ",
+      header: presets.length ? baseHeader : `${paint("No presets saved yet.", DIM, USE_COLOR)}\n${baseHeader}`,
+      expect: "ctrl-n,ctrl-s,ctrl-d",
+      preview: "preset-preview",
+      query,
+      cwd,
+    });
+    query = "";
+    if (!choice) return 0;
+    if (choice.action === "ctrl-n" || choice.action === "ctrl-s") {
+      const name = ask("Preset name (empty to cancel): ");
+      if (name) {
+        try {
+          doSave(name);
+        } catch (err) {
+          fail(err instanceof Error ? err.message : String(err));
+        }
+      }
+      continue;
+    }
+    if (choice.action === "ctrl-d") {
+      if (choice.entry && confirm(`Delete preset ${display(choice.entry.name)}?`)) {
+        doDelete(choice.entry.name);
+      }
+      continue;
+    }
+    if (!choice.entry) return 0;
+    return doSwitch(choice.entry);
   }
-  return rpc(["switch", name]);
 }
 
 const NO_SSH = "No SSH hosts configured. Use ':ssh add <name> --host <addr>' or press Ctrl-A.";
@@ -557,22 +822,35 @@ function plugins(args: string[]): number {
   const raw = ompJson(["plugin", "list"]);
   if (typeof raw === "number") return raw;
   const entries = parsePluginListJson(raw);
-  if (!entries.length) {
-    console.log(paint("No plugins installed. Try ':plugins install <pkg>', ':plugins discover', or ':marketplace'.",
-      DIM, USE_COLOR && Boolean(process.stdout.isTTY)));
-    return 0;
-  }
   const nameWidth = width(entries, (entry) => entry.name);
-  if (!hasPicker()) {
+  const interactive = hasPicker();
+  if (!interactive) {
+    if (!entries.length) {
+      console.log(paint("No plugins installed. Try ':plugins install <pkg>', ':plugins discover', or ':marketplace'.",
+        DIM, USE_COLOR && Boolean(process.stdout.isTTY)));
+      return 0;
+    }
     console.log(entries.map((entry) => formatPluginRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY))).join("\n"));
     return 0;
   }
+  const baseHeader = entries.length
+    ? "Enter: details  ·  Ctrl-E: enable  ·  Ctrl-D: disable  ·  Ctrl-U: upgrade  ·  Ctrl-X: uninstall  ·  Ctrl-I: install  ·  Ctrl-M: marketplace  ·  Esc: cancel"
+    : `${paint("No plugins installed.", DIM, USE_COLOR)}\nCtrl-I: install pkg  ·  Ctrl-M: marketplace  ·  Esc: cancel`;
   const choice = pick(entries, (entry) => formatPluginRow(entry, nameWidth, USE_COLOR), {
     prompt: "plugins> ",
-    header: "Enter: details  ·  Ctrl-E: enable  ·  Ctrl-D: disable  ·  Ctrl-U: upgrade  ·  Ctrl-X: uninstall  ·  Esc: cancel",
-    expect: "ctrl-e,ctrl-d,ctrl-u,ctrl-x", preview: "plugin-preview",
+    header: baseHeader,
+    expect: "ctrl-e,ctrl-d,ctrl-u,ctrl-x,ctrl-i,ctrl-m",
+    preview: "plugin-preview",
   });
-  if (!choice?.entry) return 0;
+  if (!choice) return 0;
+  if (choice.action === "ctrl-i") {
+    const pkg = ask("Plugin package/spec to install (empty to cancel): ");
+    return pkg ? omp("plugin", "install", pkg) : 0;
+  }
+  if (choice.action === "ctrl-m") {
+    return omp("plugin", "marketplace", "list");
+  }
+  if (!choice.entry) return 0;
   const { entry, action } = choice;
   const target = [entry.id];
   if (entry.scope === "user" || entry.scope === "project") target.push(`--scope=${entry.scope}`);
@@ -622,12 +900,12 @@ function skills(args: string[]): number {
   if (typeof raw === "number") return raw;
   const entries = parseSkillListJson(raw);
   const nameWidth = width(entries, (entry) => entry.name);
-  const header = "Enter: info  ·  Ctrl-U: update  ·  Ctrl-X: uninstall  ·  Ctrl-S: search registry  ·  Esc: cancel";
+  const header = "Enter: info  ·  Ctrl-U: update  ·  Ctrl-X: uninstall  ·  Ctrl-F: search registry  ·  Esc: cancel";
   const choice = pick(entries, (entry) => formatSkillRow(entry, nameWidth, USE_COLOR), {
     prompt: "skills> ", header: entries.length ? header : `No installed skills.\n${header}`,
-    expect: "ctrl-u,ctrl-x,ctrl-s", preview: "skill-preview",
+    expect: "ctrl-u,ctrl-x,ctrl-f,ctrl-s", preview: "skill-preview",
   });
-  if (choice?.action === "ctrl-s") return searchSkills();
+  if (choice?.action === "ctrl-f" || choice?.action === "ctrl-s") return searchSkills();
   if (!choice?.entry) return 0;
   const { entry, action } = choice;
   const packageId = entry.spec.match(/^@[^/]+\/[^/@]+/)?.[0];
@@ -675,6 +953,7 @@ interface LocalOptions {
   cwd: string;
   session?: string;
   stateFile?: string;
+  overrideModel?: string;
   extraDirs: string[];
 }
 
@@ -692,6 +971,7 @@ function parseLocalArgs(argv: string[]): LocalOptions {
       case "--cwd": options.cwd = resolve(value); break;
       case "--session": options.session = value; break;
       case "--state-file": options.stateFile = resolve(value); break;
+      case "--override": options.overrideModel = value; break;
       case "--extra-dir": options.extraDirs.push(value); break;
       default: throw new Error(`Unknown option: ${flag}`);
     }
@@ -699,32 +979,140 @@ function parseLocalArgs(argv: string[]): LocalOptions {
   return options;
 }
 
+interface LiveDirsState {
+  cwd: string;
+  session?: string;
+  paths: string[];
+  removedCount: number;
+  addedCount: number;
+}
+
+function formatLiveDirLines(state: LiveDirsState): string[] {
+  const extras = state.paths.filter((dir) => dir !== state.cwd);
+  return [
+    `0\t${display(state.cwd)}  [primary]`,
+    ...extras.map((dir, i) => `${i + 1}\t${display(dir)}`),
+  ];
+}
+
+function dirListLive(liveFile: string): number {
+  const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
+  if (!state) return 1;
+  console.log(formatLiveDirLines(state).join("\n"));
+  return 0;
+}
+
+function dirRemoveLive(liveFile: string, rawIdx: string): number {
+  const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
+  if (!state) return 1;
+  const idx = Number(rawIdx);
+  if (!Number.isInteger(idx) || idx < 1) return 0; // index 0 is [primary] — never remove
+  const extras = state.paths.filter((dir) => dir !== state.cwd);
+  const target = extras[idx - 1];
+  if (!target) return 0;
+  state.paths = state.paths.filter((dir) => dir !== target);
+  state.removedCount = (state.removedCount || 0) + 1;
+  writeFileSync(liveFile, JSON.stringify(state));
+  if (state.session) {
+    spawnSync("bun", [RPC, "remove-dir", "--session", state.session, "--", target], {
+      cwd: state.cwd,
+      stdio: "ignore",
+    });
+  }
+  return 0;
+}
+
+function dirPreviewLive(liveFile: string, rawIdx: string): number {
+  const state = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState | undefined;
+  if (!state) return 1;
+  const idx = Number(rawIdx);
+  if (!Number.isInteger(idx) || idx < 0) return 1;
+  const extras = state.paths.filter((dir) => dir !== state.cwd);
+  const target = idx === 0 ? state.cwd : extras[idx - 1];
+  if (!target) return 1;
+  return run("ls", ["-la", "--", target]);
+}
+
 function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): number {
   if (!stateFile) return fail("dirs requires --state-file <path>.");
-  const paths = normalizeDirList(extraDirs, cwd);
+  let paths = normalizeDirList(extraDirs, cwd);
   let [action = "pick", target] = args;
   let message = "";
   let cdTarget: string | undefined;
   const interactive = hasPicker();
+
   if (action === "list" || (action === "pick" && !interactive)) {
     console.log(`${display(cwd)}  [primary]${paths.filter((dir) => dir !== cwd).map((dir) => `\n${display(dir)}  [extra]`).join("")}`);
   } else if (action === "pick") {
-    const entries = [{ path: cwd, primary: true }, ...paths.filter((dir) => dir !== cwd).map((path) => ({ path }))];
-    const choice = pickDir(entries, cwd, {
-      prompt: "dirs> ",
-      header: "Enter: cd into dir  ·  Ctrl-A: add dir  ·  Ctrl-D: remove extra dir  ·  Esc: close",
-      expect: "ctrl-a,ctrl-d",
-    });
-    if (choice?.action === "ctrl-a") {
-      action = "add";
-    } else if (choice?.action === "ctrl-d" && choice.entry && !choice.entry.primary) {
-      action = "remove";
-      target = choice.entry.path;
-    } else if (choice?.entry && !choice.action) {
-      cdTarget = choice.entry.path;
+    const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-dirs-live-"));
+    const liveFile = join(tmpDir, "dirs.json");
+    try {
+      const liveState: LiveDirsState = { cwd, session, paths: [...paths], removedCount: 0, addedCount: 0 };
+      writeFileSync(liveFile, JSON.stringify(liveState));
+      const removeCmd = `bun ${shellQuote(SELF)} dir-remove-live ${shellQuote(liveFile)} {1}`;
+      const reloadCmd = `bun ${shellQuote(SELF)} dir-list-live ${shellQuote(liveFile)}`;
+      const previewCmd = `bun ${shellQuote(SELF)} dir-preview-live ${shellQuote(liveFile)} {1}`;
+
+      while (true) {
+        const current = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
+        const lines = formatLiveDirLines(current);
+        const res = runFzf(
+          lines,
+          [
+            ...FZF_BASE_ARGS,
+            "--height=75%",
+            "--no-multi",
+            "--delimiter=\t",
+            "--with-nth=2..",
+            "--prompt=dirs> ",
+            "--header=Enter: cd into dir  ·  Ctrl-A: add dir  ·  Ctrl-D: remove extra dir (stays open)  ·  Esc: done",
+            "--expect=ctrl-a",
+            `--bind=ctrl-d:execute-silent(${removeCmd})+reload(${reloadCmd})`,
+            `--preview=${previewCmd}`,
+            "--preview-window=right:52%:wrap",
+          ],
+          { cwd },
+        );
+        if (res.code !== 0 && res.code !== 1) break;
+        const outLines = res.stdout.split("\n");
+        const key = (outLines[0] ?? "").trim();
+        const pickedLine = (outLines[1] ?? "").trim();
+        if (key === "ctrl-a") {
+          const latest = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
+          const available = findDirs(cwd).filter((d) => !latest.paths.includes(d));
+          if (available.length) {
+            const added = pickDir(available.map((p) => ({ path: p })), cwd, { prompt: "add-dir> " })?.entry?.path;
+            if (added && !latest.paths.includes(added)) {
+              latest.paths.push(added);
+              latest.addedCount = (latest.addedCount || 0) + 1;
+              writeFileSync(liveFile, JSON.stringify(latest));
+              if (session) {
+                spawnSync("bun", [RPC, "add-dir", "--session", session, "--", added], { cwd, stdio: "ignore" });
+              }
+            }
+          }
+          continue;
+        }
+        const rawIdx = pickedLine.split("\t", 1)[0];
+        if (rawIdx && /^\d+$/.test(rawIdx)) {
+          const latest = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
+          const extras = latest.paths.filter((dir) => dir !== cwd);
+          const idx = Number(rawIdx);
+          cdTarget = idx === 0 ? cwd : extras[idx - 1];
+        }
+        break;
+      }
+
+      const finalState = parseJson(readFileSync(liveFile, "utf8")) as LiveDirsState;
+      paths = finalState.paths;
+      const notes: string[] = [];
+      if (finalState.addedCount > 0) notes.push(`added ${finalState.addedCount}`);
+      if (finalState.removedCount > 0) notes.push(`removed ${finalState.removedCount}`);
+      if (notes.length > 0) message = `Updated extra directories (${notes.join(", ")})`;
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
-  }
-  if (action === "add" || action === "remove") {
+  } else if (action === "add" || action === "remove") {
     if (!target && !interactive) return fail(`Usage: :${action}-dir <path>`);
     if (!target) {
       const available = action === "add" ? findDirs(cwd) : paths;
@@ -753,7 +1141,7 @@ function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): numbe
         spawnSync("bun", [RPC, `${action}-dir`, "--session", session, "--", path], { cwd, stdio: "ignore" });
       }
     }
-  } else if (action !== "pick" && action !== "list") {
+  } else {
     return fail(`Unknown directory action: ${display(action)}`);
   }
 
@@ -803,6 +1191,9 @@ function main([sub, ...args]: string[]): number {
       case "plugin-preview": return printPreview(args, (entry: PluginEntry) => entry.id, formatPluginPreview);
       case "skill-preview": return printPreview(args, (entry: SkillEntry) => entry.id, formatSkillPreview);
       case "dir-preview": return preview(args, (entry: DirEntry) => entry.path, (entry) => run("ls", ["-la", "--", entry.path]));
+      case "dir-list-live": return args[0] ? dirListLive(args[0]) : 1;
+      case "dir-remove-live": return args[0] && args[1] !== undefined ? dirRemoveLive(args[0], args[1]) : 1;
+      case "dir-preview-live": return args[0] && args[1] !== undefined ? dirPreviewLive(args[0], args[1]) : 1;
       default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|dirs> [options]");
     }
   } catch (error) {

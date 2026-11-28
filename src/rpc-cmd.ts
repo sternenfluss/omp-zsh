@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { RpcFrameDecoder } from "./rpc-ui.ts";
@@ -2583,12 +2583,18 @@ async function main(): Promise<number> {
       }
 
       case "move": {
-        const res = await execSlashPrompt(rpc, `/move ${target}`);
+        const expanded =
+          target === "~"
+            ? homedir()
+            : target.startsWith("~/")
+              ? join(homedir(), target.slice(2))
+              : target;
+        const absTarget = resolve(process.cwd(), expanded);
+        const res = await execSlashPrompt(rpc, `/move ${absTarget}`);
         if (res.code !== 0) return res.code;
         // Older OMP RPC acks report command admission, not whether a local command succeeded.
         const moved = /^Moved to (.+)\.$/s.exec(res.output.trim());
         if (!moved) return 1;
-        if (!stateFile) return 0;
         const st = await rpc.request({ type: "get_state" }, 15_000);
         const data = st.data as Record<string, unknown> | undefined;
         if (!st.success || typeof data?.sessionFile !== "string" || !data.sessionFile) {

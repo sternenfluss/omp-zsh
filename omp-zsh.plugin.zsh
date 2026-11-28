@@ -1527,6 +1527,7 @@ _omp_zsh_dispatch() {
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-preset.XXXXXX") || return 1
         local -a mp_args=(modelpreset --cwd "$PWD" --state-file "$state_file")
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && mp_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && mp_args+=(--override "$OMP_ZSH_MODEL_OVERRIDE")
         if [[ -n "$arg" ]]; then
           local -a mp_parts=("${(Q)${(z)arg}[@]}")
           mp_args+=(-- "${mp_parts[@]}")
@@ -1535,8 +1536,11 @@ _omp_zsh_dispatch() {
         bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${mp_args[@]}" || rc=$?
         if (( rc == 0 )) && [[ -s "$state_file" ]]; then
           local OMP_ZSH_PRESET_ACTION="" OMP_ZSH_PRESET_NAME="" OMP_ZSH_CLEAR_OVERRIDE=""
+          local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
           source "$state_file"
-          if [[ "$OMP_ZSH_CLEAR_OVERRIDE" == "1" ]]; then
+          if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+            export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+          elif [[ "$OMP_ZSH_CLEAR_OVERRIDE" == "1" ]]; then
             export OMP_ZSH_MODEL_OVERRIDE=""
           fi
           [[ -n "$OMP_ZSH_MODEL" ]] && export OMP_ZSH_MODEL
@@ -1637,6 +1641,19 @@ _omp_zsh_dispatch() {
             return 1
           fi
         fi
+        if [[ "$move_target" == "~" ]]; then
+          move_target="$HOME"
+        elif [[ "$move_target" == "~/"* ]]; then
+          move_target="${HOME}/${move_target#~/}"
+        fi
+        if [[ "$move_target" != /* ]]; then
+          move_target="${PWD}/${move_target}"
+        fi
+        if [[ ! -d "$move_target" ]]; then
+          _omp_zsh_err "Directory does not exist: ${move_target}"
+          return 1
+        fi
+        move_target="${move_target:A}"
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move.XXXXXX") || return 1
         rc=0
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" move --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$move_target" || rc=$?

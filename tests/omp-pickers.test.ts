@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  applyModelPresetToConfig,
+  deleteModelPresetFromConfig,
   formatDirShellArray,
   formatPluginPreview,
   formatPluginRow,
@@ -18,6 +20,7 @@ import {
   parsePluginListJson,
   parseSkillListJson,
   parseSshListJson,
+  saveModelPresetToConfig,
 } from "../src/omp-pickers.ts";
 
 const picker = join(import.meta.dir, "../src/omp-pickers.ts");
@@ -235,6 +238,75 @@ describe("extra directories", () => {
       expect(invalid.stderr).toContain("Not a directory:");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("saves, applies, and deletes model presets in config.yml while preserving unrelated keys and comments", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-preset-persist-"));
+    try {
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "proj");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+      const cfgPath = join(agentDir, "config.yml");
+      writeFileSync(
+        cfgPath,
+        "# User comment\nsetupVersion: 3\nmodelRoles:\n  default: aigo-gemini/gemini-4-neon\n  smol: openai/gpt-4o-mini\nupdate:\n  auto: false\n",
+      );
+
+      saveModelPresetToConfig("daily", { cwd, agentDir, overrideModel: "anthropic/claude-opus-4-6:high" });
+      const loaded1 = loadModelPresets(cwd, agentDir);
+      expect(loaded1.presets.map((p) => p.name)).toEqual(["daily"]);
+      expect(loaded1.presets[0]?.modelRoles.default).toBe("anthropic/claude-opus-4-6");
+      expect(loaded1.presets[0]?.modelRoles.smol).toBe("openai/gpt-4o-mini");
+      expect(loaded1.presets[0]?.defaultThinkingLevel).toBe("high");
+      // Unrelated keys and comments preserved
+      const raw1 = readFileSync(cfgPath, "utf8");
+      expect(raw1).toContain("# User comment");
+      expect(raw1).toContain("setupVersion: 3");
+      expect(raw1).toContain("auto: false");
+
+      // Apply preset updates global modelRoles and defaultThinkingLevel
+      applyModelPresetToConfig(loaded1.presets[0]!, { cwd, agentDir });
+      const loaded2 = loadModelPresets(cwd, agentDir);
+      expect(loaded2.currentRoles.default).toBe("anthropic/claude-opus-4-6");
+      expect(loaded2.currentThinking).toBe("high");
+      expect(loaded2.presets[0]?.active).toBe(true);
+
+      // Delete removes preset cleanly
+      const del = deleteModelPresetFromConfig("daily", { cwd, agentDir });
+      expect(del.deleted).toBe(true);
+      expect(loadModelPresets(cwd, agentDir).presets).toEqual([]);
+      expect(readFileSync(cfgPath, "utf8")).toContain("setupVersion: 3");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("dir-remove-live removes extra dir without touching primary and updates live list", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-dirs-live-test-"));
+    try {
+      const liveFile = join(root, "live.json");
+      const cwd = join(root, "main");
+      const d1 = join(root, "extra1");
+      const d2 = join(root, "extra2");
+      writeFileSync(liveFile, JSON.stringify({ cwd, paths: [d1, d2], removedCount: 0, addedCount: 0 }));
+
+      // Index 0 ([primary]) is never removed
+      expect(spawnSync(process.execPath, [picker, "dir-remove-live", liveFile, "0"]).status).toBe(0);
+      expect(JSON.parse(readFileSync(liveFile, "utf8")).paths).toEqual([d1, d2]);
+
+      // Index 1 removes extra1, keeping extra2
+      expect(spawnSync(process.execPath, [picker, "dir-remove-live", liveFile, "1"]).status).toBe(0);
+      const after = JSON.parse(readFileSync(liveFile, "utf8"));
+      expect(after.paths).toEqual([d2]);
+      expect(after.removedCount).toBe(1);
+
+      const listed = spawnSync(process.execPath, [picker, "dir-list-live", liveFile], { encoding: "utf8" });
+      expect(listed.status).toBe(0);
+      expect(listed.stdout).toBe(`0\t${cwd}  [primary]\n1\t${d2}\n`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
