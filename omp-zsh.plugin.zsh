@@ -32,20 +32,20 @@ _omp_zsh_reset_session() {
 
 _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
-  print -r -- "  : <prompt>            Send prompt inline (fresh session on first use, continues in this shell)"
-  print -r -- "  :/model               Interactive model picker (fzf: Enter select, Ctrl-T +effort, Ctrl-A all)"
-  print -r -- "  :/model <spec|query>  Switch model (provider/model[:effort], :effort shorthand, or search)"
-  print -r -- "  :/model list [query]  List configured models (add --all for full catalog; alias: :/models)"
-  print -r -- "  :/model reset         Clear shell model override"
-  print -r -- "  :/sessions [query]    Interactive session picker with preview (aliases: :/session, :/s)"
-  print -r -- "  :/sessions list [q]   List recent sessions (add --cwd for current directory)"
-  print -r -- "  :/resume [id|query]   Attach to session by ID prefix, search, or interactive picker"
-  print -r -- "  :/continue [--any]    Attach to most recent session in cwd (fallback: global; alias: :/c)"
-  print -r -- "  :/new                 Clear current shell session so the next ':' starts fresh"
-  print -r -- "  :/tui                 Open current shell session in full interactive omp TUI"
-  print -r -- "  :/status              Show current shell session ID, file, and active model"
-  print -r -- "  :/help                Show this help"
-  print -r -- $'\e[2;38;5;245m  Tip: prefix with a leading space (" : ...") to run Zsh builtin ":" directly.\e[0m'
+  print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
+  print -r -- "  :model                Interactive model picker (fzf: Enter select, Ctrl-T +effort, Ctrl-A all)"
+  print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
+  print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
+  print -r -- "  :model reset          Clear shell model override"
+  print -r -- "  :sessions [query]     Interactive session picker with preview (aliases: :session, :s)"
+  print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
+  print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
+  print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
+  print -r -- "  :new                  Clear current shell session so the next ':' starts fresh"
+  print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
+  print -r -- "  :status               Show current shell session ID, file, and active model"
+  print -r -- "  :help                 Show this help"
+  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/model) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_open_tui() {
@@ -120,10 +120,12 @@ _omp_zsh_dispatch() {
   local raw="$1"
   local body="${raw#:}"
 
-  # Slash meta-commands (no space after `:`, e.g. `:/new`, `:/tui`) never collide with `: model`
-  if [[ "$body" == /* ]]; then
-    local cmd="${body%%[[:space:]]*}"
-    local arg="${body#"$cmd"}"
+  # Meta-commands come directly after `:` (`:new`, `:model`; `:/new` alias also supported).
+  # Chat prompts start with at least one space after `:` (`: explain this`, `: /review`).
+  if [[ -n "$body" && "$body" != [[:space:]]* ]]; then
+    local raw_cmd="${body%%[[:space:]]*}"
+    local cmd="${raw_cmd#/}"
+    local arg="${body#"$raw_cmd"}"
     arg="${arg#"${arg%%[![:space:]]*}"}"
     arg="${arg%"${arg##*[![:space:]]}"}"
 
@@ -131,15 +133,15 @@ _omp_zsh_dispatch() {
     local state_file rc current
 
     case "$cmd" in
-      /new|/reset)
+      new|reset)
         _omp_zsh_reset_session
         return 0
         ;;
-      /tui)
+      tui)
         _omp_zsh_open_tui
         return $?
         ;;
-      /resume)
+      resume)
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         if [[ -z "$arg" ]]; then
           bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
@@ -154,7 +156,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      /sessions|/session|/s)
+      sessions|session|s)
         local sub="${arg%%[[:space:]]*}"
         local rest="${arg#"$sub"}"
         rest="${rest#"${rest%%[![:space:]]*}"}"
@@ -188,7 +190,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      /continue|/c)
+      continue|c)
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         local -a cont_args=(--cwd "$PWD" --state-file "$state_file")
         [[ "$arg" == "--any" || "$arg" == "--all" || "$arg" == "-a" ]] && cont_args+=(--any)
@@ -201,7 +203,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      /models)
+      models)
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
         local -a mlist_args=(--active "$current")
         local q="$arg"
@@ -215,7 +217,7 @@ _omp_zsh_dispatch() {
         bun "$cli" models-list "${mlist_args[@]}"
         return $?
         ;;
-      /model)
+      model)
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
         local msub="${arg%%[[:space:]]*}"
         local mrest="${arg#"$msub"}"
@@ -259,7 +261,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      /status)
+      status)
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" 2>/dev/null)
         print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
         print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
@@ -267,12 +269,12 @@ _omp_zsh_dispatch() {
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
         return 0
         ;;
-      /help)
+      help)
         _omp_zsh_print_help
         return 0
         ;;
       *)
-        _omp_zsh_err "Unknown omp-zsh command: :${cmd} (try :/help)"
+        _omp_zsh_err "Unknown omp-zsh command: :${raw_cmd} (try :help)"
         return 1
         ;;
     esac
@@ -360,7 +362,7 @@ if [[ -o interactive && -o zle ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Custom zsh-syntax-highlighting rules for `:` prompts and `:/` commands
+# Custom zsh-syntax-highlighting rules for `: <prompt>` and `:<cmd>` / `:/<cmd>`
 # ---------------------------------------------------------------------------
 typeset -gA ZSH_HIGHLIGHT_STYLES
 : ${ZSH_HIGHLIGHT_STYLES[omp-prefix]:=fg=cyan,bold}
@@ -400,18 +402,19 @@ _omp_zsh_highlight_paint() {
   (( len > 1 )) || return
 
   local -i i j tok_start tok_end arg_idx colon_pos
-  local cmd token base effort ch
+  local cmd norm_cmd token base effort ch
 
-  # 1. Slash meta-commands (`:/...`)
-  if [[ "${buf[2]}" == "/" ]]; then
+  # 1. Meta-commands (`:<cmd>` or `:/<cmd>`, no space after `:`)
+  if [[ "${buf[2]}" != [[:space:]] ]]; then
     i=2
     while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
       (( i++ ))
     done
     # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
     cmd="${buf[2,i-1]}"
-    case "$cmd" in
-      /new|/reset|/tui|/resume|/sessions|/session|/s|/continue|/c|/model|/models|/status|/help)
+    norm_cmd="${cmd#/}"
+    case "$norm_cmd" in
+      new|reset|tui|resume|sessions|session|s|continue|c|model|models|status|help)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -435,7 +438,7 @@ _omp_zsh_highlight_paint() {
       token="${buf[i,j-1]}"
       (( arg_idx++ ))
 
-      if [[ "$cmd" == (/model|/models) ]]; then
+      if [[ "$norm_cmd" == (model|models) ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (list|ls|find|search|reset|default) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == (--all|-a) ]]; then
@@ -460,7 +463,7 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$cmd" == (/sessions|/session|/s) ]]; then
+      elif [[ "$norm_cmd" == (sessions|session|s) ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (list|ls) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == (--cwd|--all|-a|.) ]]; then
@@ -468,7 +471,7 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$cmd" == (/continue|/c) ]]; then
+      elif [[ "$norm_cmd" == (continue|c) ]]; then
         if [[ "$token" == (--any|--all|-a) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
@@ -506,8 +509,8 @@ _omp_zsh_highlight_paint() {
         continue
       fi
     fi
-    # `@file` reference (at start of prompt or after whitespace)
-    if [[ "$ch" == "@" ]] && { (( i == 2 )) || [[ "${buf[i-1]}" == [[:space:]] ]]; }; then
+    # `@file` reference (after whitespace)
+    if [[ "$ch" == "@" ]] && [[ "${buf[i-1]}" == [[:space:]] ]]; then
       j=$(( i + 1 ))
       while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
         (( j++ ))
