@@ -82,13 +82,13 @@ _omp_zsh_print_help() {
   print -r -- "  :share [--gist]       Share active session via encrypted link"
   print -r -- "  :dump [all|anon]      Print Markdown transcript (all includes pre-/clear) or anonymize"
   print -r -- "  :context              Show context window token usage breakdown for active session"
-  print -r -- "  :tools                List active tools for current session or default config"
+  print -r -- "  :tools [query]        Interactive fzf tool browser with descriptions & schemas (session or default)"
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
   print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
   print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
   print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
-  print -r -- "  :login [args]         Authenticate with an LLM provider (omp login)"
+  print -r -- "  :login [provider|q]   Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
   print -r -- "  :logout [provider]    Log out of an LLM provider"
   print -r -- "  :doctor               Check omp-zsh installation and dependencies"
   print -r -- "  :status               Show current shell session ID, file, and active model"
@@ -1292,15 +1292,20 @@ _omp_zsh_dispatch() {
         _omp_zsh_prune_stale_session || true
         local -a tools_args=(tools)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && tools_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$arg" ]] && tools_args+=(-- "$arg")
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tools_args[@]}"
         return $?
         ;;
       login)
         if [[ -n "$arg" ]]; then
           local -a login_parts=("${(Q)${(z)arg}[@]}")
-          command omp login "${login_parts[@]}"
+          if [[ "${login_parts[1]}" == -* ]]; then
+            command omp login "${login_parts[@]}"
+          else
+            bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" login -- "${login_parts[@]}"
+          fi
         else
-          command omp login
+          bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" login
         fi
         return $?
         ;;
@@ -1488,20 +1493,22 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'share\tShare active session via encrypted link'
   print -r -- $'dump\tPrint Markdown transcript (all|anon)'
   print -r -- $'context\tShow context window token usage breakdown'
-  print -r -- $'tools\tList active tools for current session or default config'
+  print -r -- $'tools\tInteractive fzf browser of active tools, commands, and parameter schemas'
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
   print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
   print -r -- $'tui\tOpen current shell session in full omp TUI'
   print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
-  print -r -- $'login\tAuthenticate with an LLM provider (omp login)'
+  print -r -- $'login\tInteractive fzf provider login picker (Enter: log in, Ctrl-X: log out)'
   print -r -- $'logout\tLog out of an LLM provider'
   print -r -- $'status\tShow current shell session ID, file, and active model'
   print -r -- $'help\tShow omp-zsh inline commands help'
 }
 
 _omp_zsh_complete_widget() {
+  setopt localoptions pipefail no_aliases no_multios 2>/dev/null
+
   if [[ "$LBUFFER" != :* ]]; then
     zle "${_OMP_ZSH_ORIG_TAB_WIDGET:-expand-or-complete}"
     return
@@ -1526,7 +1533,7 @@ _omp_zsh_complete_widget() {
         --prompt="omp-zsh> " \
         --query="$prefix" \
         --select-1 \
-        --exit-0 </dev/tty)
+        --exit-0)
       chosen="${selection%%$'\t'*}"
       if [[ -n "$chosen" ]]; then
         case "$chosen" in
@@ -1558,7 +1565,7 @@ _omp_zsh_complete_widget() {
           --query="$file_prefix" \
           --select-1 \
           --exit-0 \
-          --preview "$preview_cmd" </dev/tty)
+          --preview "$preview_cmd")
       else
         selected=$(find . -maxdepth 5 -not -path '*/.git/*' -type f 2>/dev/null | sed 's|^\./||' | fzf \
           --layout=reverse \
@@ -1568,7 +1575,7 @@ _omp_zsh_complete_widget() {
           --query="$file_prefix" \
           --select-1 \
           --exit-0 \
-          --preview "$preview_cmd" </dev/tty)
+          --preview "$preview_cmd")
       fi
       if [[ -n "$selected" ]]; then
         local formatted="$selected"

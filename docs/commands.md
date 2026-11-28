@@ -136,8 +136,8 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 | Command | Action |
 |---|---|
-| `:tools` | List active tools via one-shot RPC (works with or without an active session) |
-| `:login [provider]` | Sign in to a model provider (`omp login`) |
+| `:tools [query]` | Interactive `fzf` browser over active tools, mounted CLI tool commands (`ast_edit`, `debug`, `lsp`), and inactive tools with live Markdown description & parameter schema preview (works with or without an active session; `Enter` prints details) |
+| `:login [provider\|query]` | Interactive `fzf` provider picker over all `omp` login providers showing auth status (`●` logged in / `○` available) with live preview (`Enter`: run `omp login <id>`, `Ctrl-X`: log out). Exact provider IDs jump straight to `omp login <id>`. |
 | `:logout [provider]` | Log out a stored provider credential via sessionless RPC (`get_logout_accounts` + `fzf` picker + `logout`) |
 | `:usage [args]` | Show provider usage and rate limits (`omp usage`) |
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |

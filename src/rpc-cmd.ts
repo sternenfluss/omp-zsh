@@ -462,13 +462,453 @@ export function formatToolsList(tools: string[], useColor = true): string {
   return [header, ...rows].join("\n") + "\n";
 }
 
+export interface ToolParamInfo {
+  name: string;
+  type: string;
+  required: boolean;
+  description?: string;
+  enumValues?: string[];
+}
+
+export type ToolStatus = "active" | "command" | "inactive";
+
+export interface ToolDetailInfo {
+  name: string;
+  status: ToolStatus;
+  summary: string;
+  description: string;
+  parameters: ToolParamInfo[];
+  examples?: string[];
+}
+
+export interface ParsedToolsSlashOutput {
+  active: string[];
+  inactive: string[];
+  commands: string[];
+}
+
+/**
+ * Parses `/tools` RPC command_output (`* active`, `- inactive`, `~ mounted-command`).
+ */
+export function parseToolsCommandOutput(text: string): ParsedToolsSlashOutput {
+  const active: string[] = [];
+  const inactive: string[] = [];
+  const commands: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^([*\-~])\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const marker = m[1];
+    const name = m[2].trim();
+    if (!name) continue;
+    if (marker === "*") active.push(name);
+    else if (marker === "-") inactive.push(name);
+    else if (marker === "~") commands.push(name);
+  }
+  return { active, inactive, commands };
+}
+
+/**
+ * Extracts mounted CLI tool-command summaries (`- \`ast_edit\` — ...`) from
+ * `get_state.systemPrompt` sections so `~` mounted commands display TUI-parity summaries.
+ */
+export function parseMountedCommandDocs(systemPrompt: unknown): Map<string, string> {
+  const docs = new Map<string, string>();
+  const sections = Array.isArray(systemPrompt)
+    ? systemPrompt.filter((s): s is string => typeof s === "string")
+    : typeof systemPrompt === "string"
+      ? [systemPrompt]
+      : [];
+
+  for (const section of sections) {
+    let inToolCommands = false;
+    for (const rawLine of section.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (/^#\s+Tool Commands\b/i.test(line)) {
+        inToolCommands = true;
+        continue;
+      }
+      if (inToolCommands && /^#\s+/.test(line) && !/^##/.test(line)) {
+        inToolCommands = false;
+        continue;
+      }
+      if (!inToolCommands) continue;
+      const m = /^[-*]\s+`([A-Za-z0-9_.-]+)`\s+[—–-]\s+(.+)$/.exec(line);
+      if (m) {
+        const name = m[1].trim();
+        const summary = m[2].trim();
+        if (name && summary && !docs.has(name)) {
+          docs.set(name, summary);
+        }
+      }
+    }
+  }
+  return docs;
+}
+
+function describeSchemaType(schema: Record<string, unknown>): { type: string; enumValues?: string[] } {
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const vals = schema.enum.map((v) => String(v));
+    return { type: "enum", enumValues: vals };
+  }
+  if (typeof schema.type === "string") {
+    if (schema.type === "array" && schema.items && typeof schema.items === "object") {
+      const inner = describeSchemaType(schema.items as Record<string, unknown>);
+      return { type: `${inner.type}[]` };
+    }
+    return { type: schema.type };
+  }
+  if (Array.isArray(schema.type)) {
+    return { type: schema.type.map((t) => String(t)).join(" | ") };
+  }
+  const union = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : null;
+  if (union && union.length > 0) {
+    const parts = union
+      .map((branch) => {
+        if (!branch || typeof branch !== "object") return "";
+        const b = branch as Record<string, unknown>;
+        if (typeof b.const === "string") return JSON.stringify(b.const);
+        if (typeof b.type === "string") return b.type;
+        return "";
+      })
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return { type: Array.from(new Set(parts)).join(" | ") };
+    }
+  }
+  return { type: "any" };
+}
+
+export function extractToolParameters(schema: unknown): ToolParamInfo[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return [];
+  const obj = schema as Record<string, unknown>;
+  const props = obj.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return [];
+  const reqSet = new Set<string>(
+    Array.isArray(obj.required)
+      ? obj.required.filter((r): r is string => typeof r === "string")
+      : [],
+  );
+  const result: ToolParamInfo[] = [];
+  for (const [name, rawDef] of Object.entries(props as Record<string, unknown>)) {
+    if (!rawDef || typeof rawDef !== "object" || Array.isArray(rawDef)) {
+      result.push({ name, type: "any", required: reqSet.has(name) });
+      continue;
+    }
+    const def = rawDef as Record<string, unknown>;
+    const { type, enumValues } = describeSchemaType(def);
+    const description =
+      typeof def.description === "string" && def.description.trim()
+        ? def.description.replace(/\s+/g, " ").trim()
+        : undefined;
+    const info: ToolParamInfo = { name, type, required: reqSet.has(name) };
+    if (description) info.description = description;
+    if (enumValues && enumValues.length > 0) info.enumValues = enumValues;
+    result.push(info);
+  }
+  return result;
+}
+
+export function summarizeToolDescription(description: string, maxLen = 78): string {
+  if (!description) return "";
+  for (const rawLine of description.split(/\r?\n/)) {
+    const cleaned = rawLine
+      .replace(/^#+\s*/, "")
+      .replace(/^[-*]\s+/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || /^<\/?[a-z][^>]*>$/i.test(cleaned)) continue;
+    return truncateText(cleaned, maxLen);
+  }
+  return "";
+}
+
+/**
+ * Combines `get_state` (`dumpTools`, `systemPrompt`, `toolNames`/`activeTools`)
+ * with `/tools` slash output (`*`/`-`/`~`) into a rich, deduplicated tool list
+ * matching `omp` TUI `/tools` plus parameter metadata and inactive status.
+ */
+export function mergeToolDetails(
+  stateData: Record<string, unknown>,
+  slashOutput = "",
+): ToolDetailInfo[] {
+  const dumpMap = new Map<
+    string,
+    { description: string; parameters: ToolParamInfo[]; examples?: string[] }
+  >();
+  const dumpOrder: string[] = [];
+
+  if (Array.isArray(stateData.dumpTools)) {
+    for (const raw of stateData.dumpTools) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const name = typeof obj.name === "string" ? obj.name.trim() : "";
+      if (!name) continue;
+      const description = typeof obj.description === "string" ? obj.description.trim() : "";
+      const parameters = extractToolParameters(obj.parameters);
+      const examples = Array.isArray(obj.examples)
+        ? obj.examples
+            .map((e) => (typeof e === "string" ? e.trim() : JSON.stringify(e)))
+            .filter(Boolean)
+        : undefined;
+      if (!dumpMap.has(name)) dumpOrder.push(name);
+      dumpMap.set(name, {
+        description,
+        parameters,
+        examples: examples && examples.length > 0 ? examples : undefined,
+      });
+    }
+  }
+
+  const extractFallbackNames = (val: unknown): string[] => {
+    if (!Array.isArray(val)) return [];
+    return val
+      .map((t) => {
+        if (typeof t === "string") return t.trim();
+        if (t && typeof t === "object" && typeof (t as Record<string, unknown>).name === "string") {
+          return ((t as Record<string, unknown>).name as string).trim();
+        }
+        return "";
+      })
+      .filter(Boolean);
+  };
+
+  const parsed = parseToolsCommandOutput(slashOutput);
+  const commandDocs = parseMountedCommandDocs(stateData.systemPrompt);
+
+  const activeNames =
+    dumpOrder.length > 0
+      ? dumpOrder
+      : parsed.active.length > 0
+        ? parsed.active
+        : extractFallbackNames(stateData.toolNames).length > 0
+          ? extractFallbackNames(stateData.toolNames)
+          : extractFallbackNames(stateData.activeTools);
+
+  const seen = new Set<string>();
+  const activeTools: ToolDetailInfo[] = [];
+  const commandTools: ToolDetailInfo[] = [];
+  const inactiveTools: ToolDetailInfo[] = [];
+
+  const addActive = (name: string) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    const meta = dumpMap.get(name);
+    const description = meta?.description || "";
+    const summary = summarizeToolDescription(description) || "Active tool";
+    activeTools.push({
+      name,
+      status: "active",
+      summary,
+      description,
+      parameters: meta?.parameters || [],
+      examples: meta?.examples,
+    });
+  };
+
+  for (const name of activeNames) addActive(name);
+  for (const name of parsed.active) addActive(name);
+
+  for (const name of parsed.commands) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const docSummary = commandDocs.get(name);
+    const summary = docSummary
+      ? truncateText(docSummary, 78)
+      : `Mounted CLI tool command (run '${name} --help' via bash)`;
+    const description = docSummary
+      ? `${docSummary}\n\nMounted as a CLI tool command inside \`bash\`. Run \`${name} --help\` for usage.`
+      : `Mounted as a CLI tool command inside \`bash\`. Run \`${name} --help\` for usage.`;
+    commandTools.push({
+      name,
+      status: "command",
+      summary,
+      description,
+      parameters: [],
+    });
+  }
+
+  for (const name of parsed.inactive) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    inactiveTools.push({
+      name,
+      status: "inactive",
+      summary: "Registered in omp, not active in this session",
+      description: "Registered in omp, currently inactive (not exposed to the model in this session).",
+      parameters: [],
+    });
+  }
+
+  return [...activeTools, ...commandTools, ...inactiveTools];
+}
+
+export function formatToolRow(tool: ToolDetailInfo, nameWidth: number, useColor = true): string {
+  const padName = tool.name.padEnd(nameWidth);
+  if (!useColor) {
+    const badge = tool.status === "active" ? "*" : tool.status === "command" ? "~" : "-";
+    return `${badge} ${padName}  ${tool.summary}`;
+  }
+  if (tool.status === "active") {
+    return `${GREEN}●${RESET} ${BOLD}${CYAN}${padName}${RESET}  ${DIM}${tool.summary}${RESET}`;
+  }
+  if (tool.status === "command") {
+    return `${CYAN}~${RESET} ${CYAN}${padName}${RESET}  ${DIM}${tool.summary}${RESET}`;
+  }
+  return `${DIM}○ ${padName}  ${tool.summary}${RESET}`;
+}
+
+export function formatToolDetail(tool: ToolDetailInfo, useColor = true): string {
+  const lines: string[] = [];
+  const statusText =
+    tool.status === "active"
+      ? useColor
+        ? `${GREEN}active${RESET}`
+        : "active"
+      : tool.status === "command"
+        ? useColor
+          ? `${CYAN}command (bash)${RESET}`
+          : "command (bash)"
+        : useColor
+          ? `${DIM}inactive${RESET}`
+          : "inactive";
+
+  lines.push(
+    useColor
+      ? `${BOLD}${CYAN}${tool.name}${RESET}  ${DIM}[${RESET}${statusText}${DIM}]${RESET}`
+      : `${tool.name} [${statusText}]`,
+  );
+  lines.push("");
+
+  const desc = tool.description.trim();
+  if (desc) {
+    if (useColor) {
+      const renderer = new StreamingMarkdownRenderer({ isTTY: true });
+      const rendered = (renderer.push(`${desc}\n`) + renderer.flush()).trimEnd();
+      lines.push(rendered);
+    } else {
+      lines.push(desc);
+    }
+    lines.push("");
+  }
+
+  if (tool.parameters.length > 0) {
+    lines.push(useColor ? `${BOLD}Parameters${RESET}` : "Parameters");
+    for (const param of tool.parameters) {
+      const reqTag = param.required
+        ? useColor
+          ? `${YELLOW}required${RESET}`
+          : "required"
+        : useColor
+          ? `${DIM}optional${RESET}`
+          : "optional";
+      const typeStr =
+        param.enumValues && param.enumValues.length > 0
+          ? param.enumValues.map((v) => `"${v}"`).join(" | ")
+          : param.type;
+      const header = useColor
+        ? `  ${CYAN}${param.name}${RESET} ${DIM}(${typeStr}, ${RESET}${reqTag}${DIM})${RESET}`
+        : `  ${param.name} (${typeStr}, ${reqTag})`;
+      lines.push(header);
+      if (param.description) {
+        lines.push(useColor ? `    ${DIM}${param.description}${RESET}` : `    ${param.description}`);
+      }
+    }
+    lines.push("");
+  }
+
+  if (tool.examples && tool.examples.length > 0) {
+    lines.push(useColor ? `${BOLD}Examples${RESET}` : "Examples");
+    for (const ex of tool.examples) {
+      lines.push(`  ${ex}`);
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+export function formatToolsTable(tools: ToolDetailInfo[], useColor = true): string {
+  if (tools.length === 0) {
+    return `${useColor ? DIM : ""}No tools available.${useColor ? RESET : ""}\n`;
+  }
+  const activeCount = tools.filter((t) => t.status === "active").length;
+  const cmdCount = tools.filter((t) => t.status === "command").length;
+  const inactiveCount = tools.filter((t) => t.status === "inactive").length;
+  const countParts: string[] = [];
+  if (activeCount > 0) countParts.push(`${activeCount} active`);
+  if (cmdCount > 0) countParts.push(`${cmdCount} commands`);
+  if (inactiveCount > 0) countParts.push(`${inactiveCount} inactive`);
+  const summaryCounts = countParts.join(" · ");
+
+  const header = useColor
+    ? `${BOLD}${CYAN}Available Tools${RESET} ${DIM}(${summaryCounts})${RESET}`
+    : `Available Tools (${summaryCounts})`;
+  const nameWidth = Math.min(24, Math.max(8, ...tools.map((t) => t.name.length)));
+  const rows = tools.map((tool) => `  ${formatToolRow(tool, nameWidth, useColor)}`);
+  return [header, ...rows].join("\n") + "\n";
+}
+
+function pickToolWithFzf(tools: ToolDetailInfo[], query?: string): ToolDetailInfo | null {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-tools-"));
+  const dataFile = join(tmpDir, "tools.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(tools), "utf8");
+    const nameWidth = Math.min(22, Math.max(8, ...tools.map((t) => t.name.length)));
+    const lines = tools.map((tool) => `${tool.name}\t${formatToolRow(tool, nameWidth, true)}`);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} tools-preview ${shellQuoteDouble(dataFile)} {1}`;
+
+    const activeCount = tools.filter((t) => t.status === "active").length;
+    const cmdCount = tools.filter((t) => t.status === "command").length;
+    const inactiveCount = tools.filter((t) => t.status === "inactive").length;
+    const parts = [`${activeCount} active`];
+    if (cmdCount > 0) parts.push(`${cmdCount} cmd`);
+    if (inactiveCount > 0) parts.push(`${inactiveCount} inactive`);
+
+    const fzfArgs = [
+      "--ansi",
+      "--layout=reverse",
+      "--height=75%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--prompt=tools> ",
+      `--header=${parts.join(" · ")}  |  Enter: print details  ·  Esc: close`,
+      `--preview=${previewCmd}`,
+      "--preview-window=right:58%:wrap",
+    ];
+    if (query) {
+      fzfArgs.push(`--query=${query}`);
+    }
+
+    const fzf = spawnSync("fzf", fzfArgs, {
+      input: `${lines.join("\n")}\n`,
+      stdio: ["pipe", "pipe", "inherit"],
+      encoding: "utf8",
+    });
+    if (fzf.status !== 0) return null;
+    const pickedLine = (fzf.stdout || "").split("\n")[0]?.trim() || "";
+    if (!pickedLine) return null;
+    const pickedName = pickedLine.split("\t")[0];
+    return tools.find((t) => t.name === pickedName) || null;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export interface LoginProviderInfo {
   id: string;
   name?: string;
   loggedIn: boolean;
+  available?: boolean;
   detail?: string;
 }
-
 export interface LogoutAccountInfo {
   credentialId: number;
   provider: string;
@@ -556,6 +996,7 @@ export function normalizeLoginProviders(data: unknown): LoginProviderInfo[] {
 
     const entry: LoginProviderInfo = { id, loggedIn };
     if (name) entry.name = name;
+    if (typeof obj.available === "boolean") entry.available = obj.available;
     if (detail) entry.detail = detail;
     result.push(entry);
   }
@@ -647,6 +1088,150 @@ export function formatLogoutAccountDisplay(acc: LogoutAccountInfo, useColor = tr
   return parts.join(" ");
 }
 
+export function sortLoginProviders(providers: LoginProviderInfo[]): LoginProviderInfo[] {
+  const rank = (p: LoginProviderInfo): number => {
+    if (p.loggedIn) return 0;
+    if (p.available === false) return 2;
+    return 1;
+  };
+  return providers
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => rank(a.p) - rank(b.p) || a.idx - b.idx)
+    .map((entry) => entry.p);
+}
+
+export function formatLoginProviderRow(
+  prov: LoginProviderInfo,
+  idWidth: number,
+  useColor = true,
+): string {
+  const padId = prov.id.padEnd(idWidth);
+  const cleanName = prov.name ? prov.name.replace(/\s+/g, " ").trim() : "";
+  const namePart = cleanName && cleanName !== prov.id ? cleanName : "";
+  const statusTag = prov.loggedIn
+    ? useColor
+      ? `${GREEN}[logged in]${RESET}`
+      : "[logged in]"
+    : prov.available === false
+      ? useColor
+        ? `${RED}[unavailable]${RESET}`
+        : "[unavailable]"
+      : "";
+
+  if (!useColor) {
+    const badge = prov.loggedIn ? "*" : prov.available === false ? "x" : "-";
+    return [badge, padId, namePart, statusTag].filter(Boolean).join("  ");
+  }
+  const badge = prov.loggedIn
+    ? `${GREEN}●${RESET}`
+    : prov.available === false
+      ? `${RED}✕${RESET}`
+      : `${DIM}○${RESET}`;
+  const idStyled = prov.available === false ? `${DIM}${padId}${RESET}` : `${CYAN}${padId}${RESET}`;
+  const nameStyled = namePart
+    ? prov.loggedIn
+      ? `${BOLD}${namePart}${RESET}`
+      : prov.available === false
+        ? `${DIM}${namePart}${RESET}`
+        : namePart
+    : "";
+  return `${badge} ${idStyled}  ${nameStyled}${statusTag ? `  ${statusTag}` : ""}`;
+}
+
+export function formatLoginProviderPreview(prov: LoginProviderInfo, useColor = true): string {
+  const lines: string[] = [];
+  const title = prov.name && prov.name !== prov.id ? `${prov.name}` : prov.id;
+  lines.push(useColor ? `${BOLD}${CYAN}${title}${RESET}` : title);
+  lines.push("");
+  lines.push(useColor ? `  ${DIM}provider:${RESET}  ${prov.id}` : `  provider:  ${prov.id}`);
+  const statusText = prov.loggedIn
+    ? useColor
+      ? `${GREEN}● Authenticated${RESET}`
+      : "Authenticated"
+    : prov.available === false
+      ? useColor
+        ? `${RED}✕ Unavailable${RESET}`
+        : "Unavailable"
+      : useColor
+        ? `${DIM}○ Not logged in${RESET}`
+        : "Not logged in";
+  lines.push(useColor ? `  ${DIM}status:${RESET}    ${statusText}` : `  status:    ${statusText}`);
+  if (prov.detail) {
+    lines.push(useColor ? `  ${DIM}detail:${RESET}    ${prov.detail}` : `  detail:    ${prov.detail}`);
+  }
+  lines.push("");
+  lines.push(
+    useColor
+      ? `  ${DIM}command:${RESET}   omp login ${prov.id}`
+      : `  command:   omp login ${prov.id}`,
+  );
+  lines.push("");
+  if (prov.loggedIn) {
+    lines.push(
+      useColor
+        ? `${DIM}Enter: re-authenticate or add another account\nCtrl-X: log out stored credential${RESET}`
+        : "Enter: re-authenticate or add another account\nCtrl-X: log out stored credential",
+    );
+  } else {
+    lines.push(
+      useColor
+        ? `${DIM}Enter: launch interactive 'omp login ${prov.id}' flow${RESET}`
+        : `Enter: launch interactive 'omp login ${prov.id}' flow`,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+function pickLoginProviderWithFzf(
+  providers: LoginProviderInfo[],
+  query?: string,
+): { action: "login" | "logout" | "cancel"; provider?: LoginProviderInfo } {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-login-"));
+  const dataFile = join(tmpDir, "providers.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(providers), "utf8");
+    const idWidth = Math.min(26, Math.max(10, ...providers.map((p) => p.id.length)));
+    const lines = providers.map((prov) => `${prov.id}\t${formatLoginProviderRow(prov, idWidth, true)}`);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} login-preview ${shellQuoteDouble(dataFile)} {1}`;
+    const authedCount = providers.filter((p) => p.loggedIn).length;
+
+    const fzfArgs = [
+      "--ansi",
+      "--layout=reverse",
+      "--height=70%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--prompt=login> ",
+      `--header=${providers.length} providers (${authedCount} logged in)  |  Enter: log in  ·  Ctrl-X: log out  ·  Esc: cancel`,
+      "--expect=ctrl-x",
+      `--preview=${previewCmd}`,
+      "--preview-window=right:44%:wrap",
+    ];
+    if (query) {
+      fzfArgs.push(`--query=${query}`, "--select-1");
+    }
+
+    const fzf = spawnSync("fzf", fzfArgs, {
+      input: `${lines.join("\n")}\n`,
+      stdio: ["pipe", "pipe", "inherit"],
+      encoding: "utf8",
+    });
+    if (fzf.status !== 0 && fzf.status !== 1) return { action: "cancel" };
+    const outLines = (fzf.stdout || "").split("\n");
+    const key = (outLines[0] || "").trim();
+    const pickedLine = (outLines[1] || "").trim();
+    if (!pickedLine) return { action: "cancel" };
+    const pickedId = pickedLine.split("\t")[0];
+    const provider = providers.find((p) => p.id === pickedId);
+    if (!provider) return { action: "cancel" };
+    return { action: key === "ctrl-x" ? "logout" : "login", provider };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function pickProviderWithFzf(providers: LoginProviderInfo[]): LoginProviderInfo | null {
   const lines = providers.map((prov) => {
     const cleanName = prov.name ? prov.name.replace(/\s+/g, " ").trim() : "";
@@ -661,7 +1246,7 @@ function pickProviderWithFzf(providers: LoginProviderInfo[]): LoginProviderInfo 
       "--ansi",
       "--layout=reverse",
       "--height=40%",
-      "--border",
+      "--border=rounded",
       "--delimiter=\t",
       "--with-nth=2",
       "--prompt=logout provider> ",
@@ -949,14 +1534,17 @@ function extractCommandOutput(frame: Record<string, unknown>): string {
 interface SlashPromptResult {
   code: number;
   hadOutput: boolean;
+  output: string;
   error?: string;
 }
 
 async function execSlashPrompt(
   rpc: RpcSessionHandle,
   message: string,
-  suppressError = false,
+  opts: boolean | { suppressError?: boolean; captureOnly?: boolean } = false,
 ): Promise<SlashPromptResult> {
+  const suppressError = typeof opts === "boolean" ? opts : Boolean(opts.suppressError);
+  const captureOnly = typeof opts === "boolean" ? false : Boolean(opts.captureOnly);
   const outputs: string[] = [];
   let promptId = "";
   const doneDeferred = Promise.withResolvers<{ status: string; error?: string }>();
@@ -983,7 +1571,7 @@ async function execSlashPrompt(
       if (!suppressError) {
         process.stderr.write(`${RED}${err}${RESET}\n`);
       }
-      return { code: 1, hadOutput: false, error: err };
+      return { code: 1, hadOutput: false, output: "", error: err };
     }
     const data = resp.data as Record<string, unknown> | undefined;
     if (data?.agentInvoked !== false) {
@@ -993,19 +1581,19 @@ async function execSlashPrompt(
         if (!suppressError) {
           process.stderr.write(`${RED}${err}${RESET}\n`);
         }
-        return { code: 1, hadOutput: false, error: err };
+        return { code: 1, hadOutput: false, output: "", error: err };
       }
     }
   } finally {
     unsub();
   }
 
-  let hadOutput = false;
-  for (const out of outputs) {
-    if (out.trim().length > 0) hadOutput = true;
-    process.stdout.write(out.endsWith("\n") ? out : `${out}\n`);
+  const joined = outputs.map((o) => (o.endsWith("\n") ? o : `${o}\n`)).join("");
+  const hadOutput = joined.trim().length > 0;
+  if (!captureOnly && joined) {
+    process.stdout.write(joined);
   }
-  return { code: 0, hadOutput };
+  return { code: 0, hadOutput, output: joined };
 }
 
 async function runSlashPrompt(rpc: RpcSessionHandle, message: string): Promise<number> {
@@ -1013,16 +1601,144 @@ async function runSlashPrompt(rpc: RpcSessionHandle, message: string): Promise<n
   return res.code;
 }
 
-async function main(): Promise<number> {
-  const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
-  if (!sub) {
+async function runLogoutFlow(
+  rpc: RpcSessionHandle,
+  initialProviderId: string,
+  isTTY: boolean,
+): Promise<number> {
+  let providerId = initialProviderId.trim();
+  let prefetchedAccounts: LogoutAccountInfo[] | undefined;
+
+  if (!providerId) {
+    const provResp = await rpc.request({ type: "get_login_providers" }, 20_000);
+    if (!provResp.success) {
+      process.stderr.write(
+        `${RED}${provResp.error || "Failed to list login providers"}${RESET}\n`,
+      );
+      return 1;
+    }
+    const rawItems = extractRawLoginProviderItems(provResp.data);
+    const allProviders = normalizeLoginProviders(provResp.data);
+    const anyExplicitFlag = rawItems.some((item) => hasExplicitLoginFlag(item));
+
+    let candidates = allProviders.filter((p) => p.loggedIn);
+    const cachedAccounts = new Map<string, LogoutAccountInfo[]>();
+
+    if (candidates.length === 0 && !anyExplicitFlag && allProviders.length > 0) {
+      const withAccounts: LoginProviderInfo[] = [];
+      for (const prov of allProviders) {
+        const accResp = await rpc
+          .request({ type: "get_logout_accounts", providerId: prov.id }, 15_000)
+          .catch(() => null);
+        if (accResp && accResp.success) {
+          const accs = normalizeLogoutAccounts(accResp.data);
+          if (accs.length > 0) {
+            cachedAccounts.set(prov.id, accs);
+            withAccounts.push({ ...prov, loggedIn: true });
+          }
+        }
+      }
+      candidates = withAccounts;
+    }
+
+    if (candidates.length === 0) {
+      process.stdout.write(`${DIM}No logged-in providers found.${RESET}\n`);
+      return 0;
+    }
+
+    if (candidates.length === 1) {
+      providerId = candidates[0].id;
+    } else if (!isTTY || !commandExists("fzf")) {
+      for (const prov of candidates) {
+        const namePart = prov.name && prov.name !== prov.id ? ` (${prov.name})` : "";
+        const detailPart = prov.detail ? ` — ${prov.detail}` : "";
+        process.stdout.write(`  ${prov.id}${namePart}${detailPart}\n`);
+      }
+      process.stderr.write(
+        `${DIM}Multiple logged-in providers found. Specify one with: :logout <provider>${RESET}\n`,
+      );
+      return 1;
+    } else {
+      const picked = pickProviderWithFzf(candidates);
+      if (!picked) return 0;
+      providerId = picked.id;
+    }
+
+    prefetchedAccounts = cachedAccounts.get(providerId);
+  }
+
+  let accounts: LogoutAccountInfo[];
+  if (prefetchedAccounts) {
+    accounts = prefetchedAccounts;
+  } else {
+    const accResp = await rpc.request({ type: "get_logout_accounts", providerId }, 20_000);
+    if (!accResp.success) {
+      process.stderr.write(
+        `${RED}${accResp.error || `Failed to load stored credentials for ${providerId}`}${RESET}\n`,
+      );
+      return 1;
+    }
+    accounts = normalizeLogoutAccounts(accResp.data);
+  }
+
+  if (accounts.length === 0) {
+    process.stdout.write(`${DIM}No stored credentials for ${providerId}.${RESET}\n`);
+    return 0;
+  }
+
+  let selectedAccount: LogoutAccountInfo;
+  if (accounts.length === 1) {
+    selectedAccount = accounts[0];
+  } else if (!isTTY || !commandExists("fzf")) {
+    for (const acc of accounts) {
+      process.stdout.write(`  ${formatLogoutAccountDisplay(acc, isTTY)}\n`);
+    }
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|logout> [--session <id>] [-- args...]${RESET}\n`,
+      `${RED}Multiple stored credentials for ${providerId}; run interactively with fzf to select one.${RESET}\n`,
+    );
+    return 1;
+  } else {
+    const picked = pickLogoutAccountWithFzf(providerId, accounts);
+    if (!picked) return 0;
+    selectedAccount = picked;
+  }
+
+  const logoutResp = await rpc.request(
+    { type: "logout", providerId, credentialId: selectedAccount.credentialId },
+    30_000,
+  );
+  if (!logoutResp.success) {
+    process.stderr.write(
+      `${RED}${logoutResp.error || `Failed to log out of ${providerId}`}${RESET}\n`,
     );
     return 1;
   }
 
-  // Fast local preview helper for `fzf` (reads temp JSON snapshot, no RPC startup)
+  const displayLabel = selectedAccount.label.trim() || `#${selectedAccount.credentialId}`;
+  process.stdout.write(`${GREEN}Logged out of ${providerId} (${displayLabel})${RESET}\n`);
+  const logoutData =
+    logoutResp.data && typeof logoutResp.data === "object"
+      ? (logoutResp.data as Record<string, unknown>)
+      : undefined;
+  const remainingSource =
+    logoutData && typeof logoutData.remainingSource === "string"
+      ? logoutData.remainingSource.trim()
+      : "";
+  if (remainingSource) {
+    process.stdout.write(`${DIM}Still authenticated via ${remainingSource}.${RESET}\n`);
+  }
+  return 0;
+}
+async function main(): Promise<number> {
+  const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
+  if (!sub) {
+    process.stderr.write(
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout> [--session <id>] [-- args...]${RESET}\n`,
+    );
+    return 1;
+  }
+
+  // Fast local preview helpers for `fzf` (reads temp JSON snapshot, no RPC startup)
   if (sub === "btw-preview") {
     const [dataFile, targetId] = rest;
     if (!dataFile || !targetId) return 1;
@@ -1034,6 +1750,40 @@ async function main(): Promise<number> {
         return 0;
       }
       process.stdout.write(formatBtwThread(rec, true));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "tools-preview") {
+    const [dataFile, targetName] = rest;
+    if (!dataFile || !targetName) return 1;
+    try {
+      const tools = JSON.parse(readFileSync(dataFile, "utf8")) as ToolDetailInfo[];
+      const tool = tools.find((t) => t.name === targetName);
+      if (!tool) {
+        process.stdout.write(`${DIM}Tool not found.${RESET}\n`);
+        return 0;
+      }
+      process.stdout.write(formatToolDetail(tool, true));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "login-preview") {
+    const [dataFile, targetId] = rest;
+    if (!dataFile || !targetId) return 1;
+    try {
+      const providers = JSON.parse(readFileSync(dataFile, "utf8")) as LoginProviderInfo[];
+      const prov = providers.find((p) => p.id === targetId);
+      if (!prov) {
+        process.stdout.write(`${DIM}Provider not found.${RESET}\n`);
+        return 0;
+      }
+      process.stdout.write(formatLoginProviderPreview(prov, true));
       return 0;
     } catch {
       return 1;
@@ -1052,7 +1802,7 @@ async function main(): Promise<number> {
     }
   }
 
-  const sessionOptional = sub === "tools" || sub === "logout";
+  const sessionOptional = sub === "tools" || sub === "login" || sub === "logout";
   if (!sessionOptional && !sessionId) {
     process.stderr.write(`${RED}No active session in this shell. Start a session or :resume one first.${RESET}\n`);
     return 1;
@@ -1061,12 +1811,25 @@ async function main(): Promise<number> {
   let rpc: RpcSessionHandle | null = null;
   try {
     const rpcOpts: OpenRpcSessionOptions =
-      sub === "logout"
+      sub === "login" || sub === "logout"
         ? { noSession: true }
         : sessionId
           ? { sessionId }
           : { noSession: true };
-    rpc = await openRpcSession(rpcOpts);
+    const showSpinner =
+      (sub === "tools" || sub === "login") && Boolean(process.stderr.isTTY);
+    if (showSpinner) {
+      process.stderr.write(
+        `${DIM}${sub === "tools" ? "Loading tools…" : "Loading login providers…"}${RESET}`,
+      );
+    }
+    try {
+      rpc = await openRpcSession(rpcOpts);
+    } catch (err) {
+      if (showSpinner) process.stderr.write("\r\x1b[2K");
+      throw err;
+    }
+    if (showSpinner) process.stderr.write("\r\x1b[2K");
     switch (sub) {
       case "compact": {
         const cmd = buildCompactRpcCommand(rest);
@@ -1420,169 +2183,148 @@ async function main(): Promise<number> {
       }
 
       case "tools": {
-        const argStr = rest.join(" ").trim();
-        const msg = argStr ? `/tools ${argStr}` : "/tools";
-        const slashRes = await execSlashPrompt(rpc, msg, true);
-        if (slashRes.code === 0 && slashRes.hadOutput) {
+        const query = rest.join(" ").trim();
+        const isTTY = Boolean(process.stdout.isTTY);
+        const [stResp, slashRes] = await Promise.all([
+          rpc.request({ type: "get_state" }, 20_000).catch(() => null),
+          execSlashPrompt(rpc, "/tools", { suppressError: true, captureOnly: true }),
+        ]);
+        await rpc.close();
+        rpc = null;
+
+        const stData =
+          stResp && stResp.success && stResp.data && typeof stResp.data === "object"
+            ? (stResp.data as Record<string, unknown>)
+            : {};
+        const tools = mergeToolDetails(stData, slashRes.output);
+
+        if (tools.length === 0) {
+          if (slashRes.hadOutput) {
+            process.stdout.write(slashRes.output);
+            return 0;
+          }
+          if (!stResp?.success) {
+            const err = slashRes.error || stResp?.error || "Failed to list tools";
+            process.stderr.write(`${RED}${err}${RESET}\n`);
+            return 1;
+          }
+          process.stdout.write(`${isTTY ? DIM : ""}No tools available.${isTTY ? RESET : ""}\n`);
           return 0;
         }
-        const stResp = await rpc.request({ type: "get_state" }, 20_000);
-        if (!stResp.success || !stResp.data || typeof stResp.data !== "object") {
-          const err = slashRes.error || stResp.error || "Failed to list tools";
-          process.stderr.write(`${RED}${err}${RESET}\n`);
+
+        if (!isTTY || !commandExists("fzf")) {
+          if (query) {
+            const q = query.toLowerCase();
+            const exact = tools.find((t) => t.name.toLowerCase() === q);
+            if (exact) {
+              process.stdout.write(formatToolDetail(exact, isTTY));
+              return 0;
+            }
+            const filtered = tools.filter(
+              (t) =>
+                t.name.toLowerCase().includes(q) ||
+                t.summary.toLowerCase().includes(q),
+            );
+            if (filtered.length === 0) {
+              process.stderr.write(`${DIM}No tools matching "${query}".${RESET}\n`);
+              return 1;
+            }
+            process.stdout.write(formatToolsTable(filtered, isTTY));
+            return 0;
+          }
+          process.stdout.write(formatToolsTable(tools, isTTY));
+          return 0;
+        }
+
+        const picked = pickToolWithFzf(tools, query || undefined);
+        if (picked) {
+          process.stdout.write(formatToolDetail(picked, true));
+        }
+        return 0;
+      }
+
+      case "login": {
+        const isTTY = Boolean(process.stdout.isTTY);
+        const query = rest.join(" ").trim();
+        const provResp = await rpc.request({ type: "get_login_providers" }, 20_000);
+        if (!provResp.success) {
+          process.stderr.write(
+            `${RED}${provResp.error || "Failed to list login providers"}${RESET}\n`,
+          );
           return 1;
         }
-        const stData = stResp.data as Record<string, unknown>;
-        const extractTools = (val: unknown): string[] => {
-          if (!Array.isArray(val)) return [];
-          return val
-            .map((t) => {
-              if (typeof t === "string") return t.trim();
-              if (
-                t &&
-                typeof t === "object" &&
-                typeof (t as Record<string, unknown>).name === "string"
-              ) {
-                return ((t as Record<string, unknown>).name as string).trim();
-              }
-              return "";
-            })
-            .filter(Boolean);
+        const providers = sortLoginProviders(normalizeLoginProviders(provResp.data));
+        await rpc.close();
+        rpc = null;
+
+        const launchOmpLogin = (providerId: string): number => {
+          const res = spawnSync("omp", ["login", providerId], { stdio: "inherit" });
+          return typeof res.status === "number" ? res.status : 1;
         };
-        const toolNames = extractTools(stData.toolNames);
-        const tools = toolNames.length > 0 ? toolNames : extractTools(stData.activeTools);
-        const isTTY = Boolean(process.stdout.isTTY);
-        process.stdout.write(formatToolsList(tools, isTTY));
-        return 0;
+
+        if (query) {
+          const q = query.toLowerCase();
+          const exact = providers.find((p) => p.id.toLowerCase() === q);
+          if (exact) {
+            return launchOmpLogin(exact.id);
+          }
+          const matches = providers.filter(
+            (p) =>
+              p.id.toLowerCase().includes(q) ||
+              (p.name ? p.name.toLowerCase().includes(q) : false),
+          );
+          if (matches.length === 0) {
+            // Pass unknown explicit provider ID through to omp login for canonical handling
+            return launchOmpLogin(query);
+          }
+          if (!isTTY || !commandExists("fzf")) {
+            if (matches.length === 1) {
+              return launchOmpLogin(matches[0].id);
+            }
+            const idWidth = Math.min(26, Math.max(10, ...matches.map((p) => p.id.length)));
+            for (const p of matches) {
+              process.stdout.write(`  ${formatLoginProviderRow(p, idWidth, isTTY)}\n`);
+            }
+            process.stderr.write(
+              `${DIM}Multiple providers match "${query}". Specify one with: :login <provider>${RESET}\n`,
+            );
+            return 1;
+          }
+          const picked = pickLoginProviderWithFzf(providers, query);
+          if (picked.action === "cancel" || !picked.provider) return 0;
+          if (picked.action === "logout") {
+            rpc = await openRpcSession({ noSession: true });
+            return await runLogoutFlow(rpc, picked.provider.id, isTTY);
+          }
+          return launchOmpLogin(picked.provider.id);
+        }
+
+        if (providers.length === 0) {
+          process.stdout.write(`${DIM}No login providers available.${RESET}\n`);
+          return 0;
+        }
+
+        if (!isTTY || !commandExists("fzf")) {
+          const idWidth = Math.min(26, Math.max(10, ...providers.map((p) => p.id.length)));
+          for (const p of providers) {
+            process.stdout.write(`  ${formatLoginProviderRow(p, idWidth, isTTY)}\n`);
+          }
+          process.stderr.write(`${DIM}Run ':login <provider>' to authenticate.${RESET}\n`);
+          return 0;
+        }
+
+        const picked = pickLoginProviderWithFzf(providers);
+        if (picked.action === "cancel" || !picked.provider) return 0;
+        if (picked.action === "logout") {
+          rpc = await openRpcSession({ noSession: true });
+          return await runLogoutFlow(rpc, picked.provider.id, isTTY);
+        }
+        return launchOmpLogin(picked.provider.id);
       }
 
       case "logout": {
         const isTTY = Boolean(process.stdout.isTTY);
-        let providerId = rest.join(" ").trim();
-        let prefetchedAccounts: LogoutAccountInfo[] | undefined;
-
-        if (!providerId) {
-          const provResp = await rpc.request({ type: "get_login_providers" }, 20_000);
-          if (!provResp.success) {
-            process.stderr.write(
-              `${RED}${provResp.error || "Failed to list login providers"}${RESET}\n`,
-            );
-            return 1;
-          }
-          const rawItems = extractRawLoginProviderItems(provResp.data);
-          const allProviders = normalizeLoginProviders(provResp.data);
-          const anyExplicitFlag = rawItems.some((item) => hasExplicitLoginFlag(item));
-
-          let candidates = allProviders.filter((p) => p.loggedIn);
-          const cachedAccounts = new Map<string, LogoutAccountInfo[]>();
-
-          if (candidates.length === 0 && !anyExplicitFlag && allProviders.length > 0) {
-            const withAccounts: LoginProviderInfo[] = [];
-            for (const prov of allProviders) {
-              const accResp = await rpc
-                .request({ type: "get_logout_accounts", providerId: prov.id }, 15_000)
-                .catch(() => null);
-              if (accResp && accResp.success) {
-                const accs = normalizeLogoutAccounts(accResp.data);
-                if (accs.length > 0) {
-                  cachedAccounts.set(prov.id, accs);
-                  withAccounts.push({ ...prov, loggedIn: true });
-                }
-              }
-            }
-            candidates = withAccounts;
-          }
-
-          if (candidates.length === 0) {
-            process.stdout.write(`${DIM}No logged-in providers found.${RESET}\n`);
-            return 0;
-          }
-
-          if (candidates.length === 1) {
-            providerId = candidates[0].id;
-          } else if (!isTTY || !commandExists("fzf")) {
-            for (const prov of candidates) {
-              const namePart = prov.name && prov.name !== prov.id ? ` (${prov.name})` : "";
-              const detailPart = prov.detail ? ` — ${prov.detail}` : "";
-              process.stdout.write(`  ${prov.id}${namePart}${detailPart}\n`);
-            }
-            process.stderr.write(
-              `${DIM}Multiple logged-in providers found. Specify one with: :logout <provider>${RESET}\n`,
-            );
-            return 1;
-          } else {
-            const picked = pickProviderWithFzf(candidates);
-            if (!picked) return 0;
-            providerId = picked.id;
-          }
-
-          prefetchedAccounts = cachedAccounts.get(providerId);
-        }
-
-        let accounts: LogoutAccountInfo[];
-        if (prefetchedAccounts) {
-          accounts = prefetchedAccounts;
-        } else {
-          const accResp = await rpc.request(
-            { type: "get_logout_accounts", providerId },
-            20_000,
-          );
-          if (!accResp.success) {
-            process.stderr.write(
-              `${RED}${accResp.error || `Failed to load stored credentials for ${providerId}`}${RESET}\n`,
-            );
-            return 1;
-          }
-          accounts = normalizeLogoutAccounts(accResp.data);
-        }
-
-        if (accounts.length === 0) {
-          process.stdout.write(`${DIM}No stored credentials for ${providerId}.${RESET}\n`);
-          return 0;
-        }
-
-        let selectedAccount: LogoutAccountInfo;
-        if (accounts.length === 1) {
-          selectedAccount = accounts[0];
-        } else if (!isTTY || !commandExists("fzf")) {
-          for (const acc of accounts) {
-            process.stdout.write(`  ${formatLogoutAccountDisplay(acc, isTTY)}\n`);
-          }
-          process.stderr.write(
-            `${RED}Multiple stored credentials for ${providerId}; run interactively with fzf to select one.${RESET}\n`,
-          );
-          return 1;
-        } else {
-          const picked = pickLogoutAccountWithFzf(providerId, accounts);
-          if (!picked) return 0;
-          selectedAccount = picked;
-        }
-
-        const logoutResp = await rpc.request(
-          { type: "logout", providerId, credentialId: selectedAccount.credentialId },
-          30_000,
-        );
-        if (!logoutResp.success) {
-          process.stderr.write(
-            `${RED}${logoutResp.error || `Failed to log out of ${providerId}`}${RESET}\n`,
-          );
-          return 1;
-        }
-
-        const displayLabel = selectedAccount.label.trim() || `#${selectedAccount.credentialId}`;
-        process.stdout.write(`${GREEN}Logged out of ${providerId} (${displayLabel})${RESET}\n`);
-        const logoutData =
-          logoutResp.data && typeof logoutResp.data === "object"
-            ? (logoutResp.data as Record<string, unknown>)
-            : undefined;
-        const remainingSource =
-          logoutData && typeof logoutData.remainingSource === "string"
-            ? logoutData.remainingSource.trim()
-            : "";
-        if (remainingSource) {
-          process.stdout.write(`${DIM}Still authenticated via ${remainingSource}.${RESET}\n`);
-        }
-        return 0;
+        return await runLogoutFlow(rpc, rest.join(" ").trim(), isTTY);
       }
 
       default:

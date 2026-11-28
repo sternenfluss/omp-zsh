@@ -6,17 +6,26 @@ import { join } from "node:path";
 import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
+  extractToolParameters,
   formatBtwHistory,
   formatBtwList,
   formatBtwThread,
   formatContextReport,
+  formatLoginProviderPreview,
+  formatLoginProviderRow,
   formatLogoutAccountDisplay,
+  formatToolDetail,
   formatToolsList,
+  formatToolsTable,
+  getLatestBtwTurn,
+  mergeToolDetails,
   normalizeLoginProviders,
   normalizeLogoutAccounts,
-  getLatestBtwTurn,
   parseBtwInvocation,
+  parseMountedCommandDocs,
+  parseToolsCommandOutput,
   resolveBtwRecord,
+  sortLoginProviders,
 } from "../src/rpc-cmd.ts";
 import {
   appendResetBoundary,
@@ -556,5 +565,112 @@ describe("Wave 1 slash command helpers", () => {
       false,
     );
     expect(fallbackLabel).toBe("#9");
+  });
+
+  test(":tools parsers and formatters merge dumpTools, mounted commands, and inactive tools like omp TUI /tools", () => {
+    const slashOut = "* read\n* bash\n- ast_edit\n- goal\n~ ast_edit\n~ lsp\n";
+    expect(parseToolsCommandOutput(slashOut)).toEqual({
+      active: ["read", "bash"],
+      inactive: ["ast_edit", "goal"],
+      commands: ["ast_edit", "lsp"],
+    });
+
+    const sysPrompt = [
+      "Intro\n# Tool Commands\n## More commands\n- `ast_edit` — Perform AST-aware code edits\n- `lsp` — Query LSP diagnostics\n# Next Section\n- `ignored` — not a tool command",
+    ];
+    const cmdDocs = parseMountedCommandDocs(sysPrompt);
+    expect(cmdDocs.get("ast_edit")).toBe("Perform AST-aware code edits");
+    expect(cmdDocs.get("lsp")).toBe("Query LSP diagnostics");
+    expect(cmdDocs.has("ignored")).toBe(false);
+
+    const params = extractToolParameters({
+      type: "object",
+      required: ["command"],
+      properties: {
+        command: { type: "string", description: "Command to execute" },
+        mode: { enum: ["fast", "safe"], description: "Execution mode" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+    });
+    expect(params).toEqual([
+      { name: "command", type: "string", required: true, description: "Command to execute" },
+      { name: "mode", type: "enum", required: false, description: "Execution mode", enumValues: ["fast", "safe"] },
+      { name: "tags", type: "string[]", required: false },
+    ]);
+
+    const merged = mergeToolDetails(
+      {
+        dumpTools: [
+          {
+            name: "read",
+            description: "Read files or URLs.\n\nSupports line ranges.",
+            parameters: {
+              type: "object",
+              required: ["path"],
+              properties: { path: { type: "string", description: "File path" } },
+            },
+          },
+          {
+            name: "bash",
+            description: "Run shell commands.",
+            parameters: {
+              type: "object",
+              required: ["command"],
+              properties: { command: { type: "string" } },
+            },
+          },
+        ],
+        systemPrompt: sysPrompt,
+      },
+      slashOut,
+    );
+
+    // ast_edit appears once as 'command' (not duplicated as inactive)
+    expect(merged.map((t) => `${t.status}:${t.name}`)).toEqual([
+      "active:read",
+      "active:bash",
+      "command:ast_edit",
+      "command:lsp",
+      "inactive:goal",
+    ]);
+    expect(merged[2]?.summary).toContain("Perform AST-aware code edits");
+
+    const table = formatToolsTable(merged, false);
+    expect(table).toContain("Available Tools (2 active · 2 commands · 1 inactive)");
+    expect(table).toContain("* read");
+    expect(table).toContain("~ ast_edit");
+    expect(table).toContain("- goal");
+
+    const detail = formatToolDetail(merged[0]!, false);
+    expect(detail).toContain("read [active]");
+    expect(detail).toContain("Parameters");
+    expect(detail).toContain("path (string, required)");
+    expect(detail).toContain("File path");
+  });
+
+  test(":login provider sorting, row formatting, and preview rendering", () => {
+    const providers = normalizeLoginProviders({
+      providers: [
+        { id: "anthropic", name: "Anthropic (Claude Pro/Max)", available: true, authenticated: false },
+        { id: "broken", name: "Broken", available: false, authenticated: false },
+        { id: "openrouter", name: "OpenRouter", available: true, authenticated: true },
+        { id: "openai-codex", name: "ChatGPT Plus/Pro", available: true, authenticated: false },
+      ],
+    });
+    const sorted = sortLoginProviders(providers);
+    expect(sorted.map((p) => p.id)).toEqual(["openrouter", "anthropic", "openai-codex", "broken"]);
+
+    const authedRow = formatLoginProviderRow(sorted[0]!, 14, false);
+    expect(authedRow).toContain("*  openrouter");
+    expect(authedRow).toContain("[logged in]");
+
+    const unavailRow = formatLoginProviderRow(sorted[3]!, 14, false);
+    expect(unavailRow).toContain("x  broken");
+    expect(unavailRow).toContain("[unavailable]");
+
+    const preview = formatLoginProviderPreview(sorted[0]!, false);
+    expect(preview).toContain("OpenRouter");
+    expect(preview).toContain("omp login openrouter");
+    expect(preview).toContain("Ctrl-X: log out");
   });
 });
