@@ -5,6 +5,7 @@ Zsh inline `:` command integration and session-aware Starship prompt indicator f
 ## Features
 - **Shell-scoped sessions with TUI handoff:** Every new Zsh shell starts clean; the first `: <prompt>` creates a fresh `omp` session and subsequent `:` prompts continue it (`--resume`). Quitting interactive `omp` (launched via `:tui` or plain `omp`) automatically hands its active session back to the Zsh shell.
 - **Shell command context (Tier 1):** Automatically captures recent non-sensitive shell commands (`cmd`, exit code, `cwd`, timestamp) per shell and injects only the unsent, same-repo delta into your next `: <prompt>`, `:tui`, or `omp` turn via a bundled `omp` extension—keeping prompt caches intact and raw user prompts clean.
+- **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, so tool approval prompts (`always-ask`, `always-ask-cached`, `write`, `tools.restrictedFolders`, critical `bash` overrides) render interactively right in your terminal via `/dev/tty` instead of failing closed.
 - **Interactive model switching:** Fuzzy-search configured and recently used models via `fzf` (`:model`), with live thinking-effort selection (`Ctrl-T`), full catalog toggle (`Ctrl-A`), and `:effort` shorthand (`:model :medium`).
 - **Interactive session management:** Browse, search, preview, attach, continue, or open sessions in TUI directly from the shell (`:sessions`, `:resume`, `:continue`).
 - **Rich Starship prompt indicator:** Bright magenta-violet `π` icon with live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped solid-block thinking-effort meter (`▁▂▃▄▅▆▇█`) when in a session, plus a muted default indicator when idle.
@@ -142,6 +143,7 @@ All `omp-zsh` highlight rules can be customized via `ZSH_HIGHLIGHT_STYLES`:
 - `OMP_ZSH_TERM_MAX_COMMANDS` — max recent commands injected per turn (default: `5`).
 - `OMP_ZSH_TERM_TTL_SECONDS` — drop commands older than this many seconds (default: `900`; `0` disables TTL).
 - `OMP_ZSH_TERM_BUFFER_SIZE` — in-memory shell ring buffer capacity across repos (default: `20`).
+- `OMP_ZSH_APPROVAL_MODE` — override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts.
 
 ## Development
 ```sh
