@@ -684,6 +684,57 @@ function readLineFromTty(promptText: string): string | undefined {
   }
 }
 
+export type CrossSessionNonTipChoice = "navigate" | "attach-tip" | "fork" | "cancel";
+
+export function parseCrossSessionNonTipChoice(
+  raw: string | undefined,
+  allowFork: boolean,
+): CrossSessionNonTipChoice {
+  const ans = (raw ?? "").trim().toLowerCase();
+  if (ans === "n" || ans === "nav" || ans === "navigate") return "navigate";
+  if (ans === "a" || ans === "attach" || ans === "tip") return "attach-tip";
+  if (allowFork && (ans === "f" || ans === "fork" || ans === "rewind" || ans === "new")) return "fork";
+  return "cancel";
+}
+
+export function parseYesNoConfirm(raw: string | undefined): boolean {
+  const ans = (raw ?? "").trim().toLowerCase();
+  return ans === "y" || ans === "yes";
+}
+
+function confirmNewSessionRewindOnTty(opts: {
+  entryId: string;
+  summary: string;
+  sourceSessionId?: string;
+  indexLabel?: string;
+}): boolean {
+  const snippet = truncateText(opts.summary.replace(/\s+/g, " ").trim() || "(empty)", 56);
+  const ref = opts.indexLabel ? `${opts.indexLabel} (${opts.entryId.slice(0, 8)})` : opts.entryId.slice(0, 8);
+  const orig = opts.sourceSessionId ? `session ${opts.sourceSessionId.slice(0, 8)}` : "current session";
+  const prompt =
+    `${YELLOW}Create a new session rewound to ${ref}?${RESET}\n` +
+    `${DIM}  "${snippet}" (original ${orig} stays unchanged)${RESET}\n` +
+    `Proceed? [y/N]: `;
+  return parseYesNoConfirm(readLineFromTty(prompt));
+}
+
+function promptCrossSessionNonTipOnTty(row: GraphRow): CrossSessionNonTipChoice {
+  const entryShort = row.entryId.slice(0, 8);
+  const sessShort = row.sessionShortId;
+  const lines = [
+    `${YELLOW}Entry ${entryShort} is inside session ${sessShort} (not its current tip).${RESET}`,
+    `  ${CYAN}[n]${RESET} Attach ${sessShort} & move its leaf to ${entryShort} (in-place)`,
+    `  ${CYAN}[a]${RESET} Attach ${sessShort} at its current tip (leave leaf unchanged)`,
+  ];
+  if (row.isUserMessage) {
+    lines.push(`  ${CYAN}[f]${RESET} Create a NEW session rewound to ${entryShort} (original unchanged)`);
+  }
+  lines.push(`  ${DIM}[Enter/Esc] Cancel${RESET}`);
+  const optsLabel = row.isUserMessage ? "[n/a/f/c]" : "[n/a/c]";
+  const raw = readLineFromTty(`${lines.join("\n")}\nChoice ${optsLabel}: `);
+  return parseCrossSessionNonTipChoice(raw, row.isUserMessage);
+}
+
 export interface SessionTreeNode {
   entry: Record<string, unknown>;
   children: SessionTreeNode[];
@@ -2998,6 +3049,7 @@ async function main(): Promise<number> {
         const showAll = rest.includes("--all") || rest.includes("-a");
         const summarizeFlag = rest.includes("--summarize") || rest.includes("-s");
         const expandedFlag = rest.includes("--expanded") || rest.includes("-e");
+        const yesFlag = rest.includes("--yes") || rest.includes("-y");
         const currentOnlyFlag =
           rest.includes("--current") || rest.includes("--session-only") || rest.includes("-c");
         const treeFlags = new Set([
@@ -3007,6 +3059,8 @@ async function main(): Promise<number> {
           "-s",
           "--expanded",
           "-e",
+          "--yes",
+          "-y",
           "--current",
           "--session-only",
           "-c",
@@ -3264,6 +3318,17 @@ async function main(): Promise<number> {
               );
               continue;
             }
+            if (
+              isTTY &&
+              !yesFlag &&
+              !confirmNewSessionRewindOnTty({
+                entryId: picked.row.entryId,
+                summary: picked.row.summary,
+                sourceSessionId: picked.row.sessionId,
+              })
+            ) {
+              continue;
+            }
             return await runBranchFork(
               picked.row.entryId,
               picked.row.inCurrentSession ? undefined : picked.row.sessionId,
@@ -3288,10 +3353,20 @@ async function main(): Promise<number> {
             }
             return await runNavigate(picked.row.entryId, summarizeFlag);
           }
-          const navInsideTarget =
-            !picked.row.isSessionTip && !picked.row.isSyntheticTip && picked.row.entryId
-              ? picked.row.entryId
-              : undefined;
+          const isOtherNonTip =
+            !picked.row.isSessionTip && !picked.row.isSyntheticTip && Boolean(picked.row.entryId);
+          if (isOtherNonTip && isTTY && !yesFlag) {
+            const choice = promptCrossSessionNonTipOnTty(picked.row);
+            if (choice === "cancel") continue;
+            if (choice === "attach-tip") {
+              return await runAttachSession(picked.row.sessionId, model);
+            }
+            if (choice === "fork") {
+              return await runBranchFork(picked.row.entryId, picked.row.sessionId);
+            }
+            return await runAttachSession(picked.row.sessionId, model, picked.row.entryId);
+          }
+          const navInsideTarget = isOtherNonTip ? picked.row.entryId : undefined;
           return await runAttachSession(picked.row.sessionId, model, navInsideTarget);
         }
       }
@@ -3299,9 +3374,9 @@ async function main(): Promise<number> {
       case "branch": {
         const isTTY = Boolean(process.stdout.isTTY);
         const inPlaceFlag = rest.includes("--in-place") || rest.includes("-i");
-        const positional = rest.filter((a) => !["--in-place", "-i"].includes(a));
+        const yesFlag = rest.includes("--yes") || rest.includes("-y");
+        const positional = rest.filter((a) => !["--in-place", "-i", "--yes", "-y"].includes(a));
         const op = positional[0] || "";
-
         const [msgResp, treeResp] = await Promise.all([
           rpc.request({ type: "get_branch_messages" }, 20_000),
           rpc.request({ type: "get_tree" }, 20_000).catch(() => null),
@@ -3381,21 +3456,55 @@ async function main(): Promise<number> {
           const match = byIndex
             ? items[Number(byIndex[1]) - 1]
             : items.find((m) => m.entryId === op) || items.find((m) => m.entryId.startsWith(op));
-          if (match) return await executeRewind(match, inPlaceFlag);
+          if (match) {
+            if (
+              !inPlaceFlag &&
+              isTTY &&
+              !yesFlag &&
+              !confirmNewSessionRewindOnTty({
+                entryId: match.entryId,
+                summary: match.text,
+                sourceSessionId: sessionId,
+                indexLabel: `#${match.index}`,
+              })
+            ) {
+              process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
+              return 0;
+            }
+            return await executeRewind(match, inPlaceFlag);
+          }
           if (!isTTY || !commandExists("fzf")) {
             process.stderr.write(`${RED}Message not found: ${op}${RESET}\n`);
             return 1;
           }
         }
 
-        const picked = pickBranchMessageWithFzf(items, positional.join(" "));
-        if (picked.action === "cancel") return 0;
-        if (picked.action === "tree") {
-          writeVars(stateFile, { OMP_ZSH_ACTION: "open_tree" });
-          return 0;
+        let branchQuery = positional.join(" ");
+        while (true) {
+          const picked = pickBranchMessageWithFzf(items, branchQuery);
+          branchQuery = "";
+          if (picked.action === "cancel") return 0;
+          if (picked.action === "tree") {
+            writeVars(stateFile, { OMP_ZSH_ACTION: "open_tree" });
+            return 0;
+          }
+          if (!picked.item) return 0;
+          const doInPlace = picked.action === "inplace" || inPlaceFlag;
+          if (
+            !doInPlace &&
+            isTTY &&
+            !yesFlag &&
+            !confirmNewSessionRewindOnTty({
+              entryId: picked.item.entryId,
+              summary: picked.item.text,
+              sourceSessionId: sessionId,
+              indexLabel: `#${picked.item.index}`,
+            })
+          ) {
+            continue;
+          }
+          return await executeRewind(picked.item, doInPlace);
         }
-        if (!picked.item) return 0;
-        return await executeRewind(picked.item, picked.action === "inplace" || inPlaceFlag);
       }
 
       case "btw": {

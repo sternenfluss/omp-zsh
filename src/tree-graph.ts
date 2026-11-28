@@ -13,12 +13,12 @@ const BOLD = "\x1b[1m";
 const DIM = "\x1b[2m";
 const GREEN = "\x1b[32m";
 const YELLOW = "\x1b[33m";
-const BLUE = "\x1b[34m";
-const MAGENTA = "\x1b[35m";
+const BRIGHT_BLUE = "\x1b[94m";
+const BRIGHT_MAGENTA = "\x1b[95m";
 const CYAN = "\x1b[36m";
 const BRIGHT_CYAN = "\x1b[96m";
 
-const LANE_COLORS = [CYAN, YELLOW, MAGENTA, BLUE, GREEN, BRIGHT_CYAN] as const;
+const LANE_COLORS = [CYAN, YELLOW, BRIGHT_MAGENTA, BRIGHT_BLUE, GREEN, BRIGHT_CYAN] as const;
 
 export type TreeViewMode = "family-compact" | "family-expanded" | "current-full";
 
@@ -1138,10 +1138,14 @@ export function renderUnifiedTreeRows(
 
   const displayRoots = scopedRoots.map((r) => buildDisplaySubtree(r));
 
-  // Crossing-free git-graph lane layout:
-  // Invariant: active node is ALWAYS on the rightmost occupied lane `L`.
-  // Secondary children spawn to lanes `L+1..L+k` and are traversed right-to-left (L+k down to L+1)
-  // before the primary child continues down lane `L`.
+  // Crossing-free git-graph lane layout with stable per-column colors:
+  // - Primary child continues down the parent's lane `L` (same vertical rail & color).
+  // - ALL secondary sibling forks off a branch point share lane `L + 1` sequentially:
+  //   first sibling connects via `◆─╮`, each subsequent sibling ticks off lane `L` via `├─`.
+  //   Fanout of 20 siblings therefore consumes only +1 lane instead of +20 lanes.
+  // - If true nesting depth reaches `lane >= maxLanes`, outer rails `0..maxLanes-3` stay
+  //   FIXED in place and color, column `maxLanes-2` shows `» ` (or `»─`), and column `maxLanes-1`
+  //   draws the deep node — so no vertical rail ever shifts color across rows.
   const rows: GraphRow[] = [];
   const activeLaneColors: number[] = [];
 
@@ -1152,12 +1156,16 @@ export function renderUnifiedTreeRows(
   ): number {
     const sessColor = model.sessionsById[child.sessionId]?.colorIdx;
     if (sessColor !== undefined && child.forkMeta) {
-      return sessColor;
+      return sessColor === parentColorIdx ? (sessColor + 1) % LANE_COLORS.length : sessColor;
     }
     return (parentColorIdx + secondaryIndex + 1) % LANE_COLORS.length;
   }
 
-  function layoutNode(node: DisplayTreeNode, lane: number): void {
+  function layoutNode(
+    node: DisplayTreeNode,
+    lane: number,
+    branchTickFromParent = false,
+  ): void {
     const colorIdx = activeLaneColors[lane] ?? 0;
     const colAnsi = laneColor(colorIdx);
     const isBranchPoint = node.children.length > 1;
@@ -1185,47 +1193,51 @@ export function renderUnifiedTreeRows(
       glyphAnsi = `${colAnsi}•${RESET}`;
     }
 
-    // Build prefix rails capped to `maxLanes` so deeply nested forks stay compact horizontally.
-    // When `lane >= maxLanes`, outer lanes collapse into a 2-col `» ` fold marker.
+    // Build prefix rails with fixed per-column colors
     let graphPlain = "";
     let graphAnsi = "";
-    let visualLane = lane;
     if (lane < maxLanes) {
       for (let k = 0; k < lane; k++) {
+        const kColor = laneColor(activeLaneColors[k] ?? 0);
+        if (branchTickFromParent && k === lane - 1) {
+          graphPlain += "├─";
+          graphAnsi += `${kColor}├${RESET}${colAnsi}─${RESET}`;
+        } else {
+          graphPlain += "│ ";
+          graphAnsi += `${kColor}│${RESET} `;
+        }
+      }
+    } else {
+      // Fixed prefix lanes 0..maxLanes-3 keep exact stable colors; fold indicator occupies maxLanes-2
+      const fixedCols = Math.max(1, maxLanes - 2);
+      for (let k = 0; k < fixedCols; k++) {
         const kColor = laneColor(activeLaneColors[k] ?? 0);
         graphPlain += "│ ";
         graphAnsi += `${kColor}│${RESET} `;
       }
-    } else {
-      visualLane = maxLanes - 1;
-      graphPlain += "» ";
-      graphAnsi += `${DIM}»${RESET} `;
-      const startLane = lane - (maxLanes - 2);
-      for (let k = startLane; k < lane; k++) {
-        const kColor = laneColor(activeLaneColors[k] ?? 0);
-        graphPlain += "│ ";
-        graphAnsi += `${kColor}│${RESET} `;
+      if (branchTickFromParent) {
+        graphPlain += "»─";
+        graphAnsi += `${DIM}»${RESET}${colAnsi}─${RESET}`;
+      } else {
+        graphPlain += "» ";
+        graphAnsi += `${DIM}»${RESET} `;
       }
     }
     graphPlain += glyphPlain;
     graphAnsi += glyphAnsi;
 
-    // Prepare secondary lane colors & capped branch-out connectors on this row
+    // Secondary children share lane `lane + 1` sequentially, so branch point draws a single `─╮`
     const secondaries = node.children.slice(1);
     const secondaryColors: number[] = [];
     if (secondaries.length > 0) {
       for (let j = 0; j < secondaries.length; j++) {
         secondaryColors.push(chooseColorForChild(secondaries[j]!, colorIdx, j));
       }
-      const maxConnectors = Math.max(1, maxLanes - visualLane);
-      const drawnCount = Math.min(secondaries.length, maxConnectors);
-      for (let j = 0; j < drawnCount; j++) {
-        const scAnsi = laneColor(secondaryColors[j]!);
-        const seg = j === drawnCount - 1 ? "─╮" : "─┬";
-        graphPlain += seg;
-        graphAnsi += `${scAnsi}${seg}${RESET}`;
-      }
+      const firstColorAnsi = laneColor(secondaryColors[0]!);
+      graphPlain += "─╮";
+      graphAnsi += `${firstColorAnsi}─╮${RESET}`;
     }
+
     const sessMeta = model.sessionsById[node.sessionId];
     rows.push({
       key: node.key,
@@ -1233,7 +1245,7 @@ export function renderUnifiedTreeRows(
       entryId: node.entryId,
       sessionId: node.sessionId,
       sessionShortId: sessMeta?.shortId ?? node.sessionId.slice(0, 8),
-      sessionTagId: sessMeta?.tagId ?? node.sessionId.slice(0, 4),
+      sessionTagId: sessMeta?.tagId ?? node.sessionId.slice(0, 8),
       inCurrentSession: node.inCurrentSession,
       isActive: node.isActive,
       onActivePath: node.onActivePath,
@@ -1262,26 +1274,24 @@ export function renderUnifiedTreeRows(
 
     if (node.children.length === 0) return;
     if (node.children.length === 1) {
-      layoutNode(node.children[0]!, lane);
+      layoutNode(node.children[0]!, lane, false);
       return;
     }
 
-    // Push secondary lanes onto stack, traverse right-to-left so active lane stays rightmost
-    for (const sc of secondaryColors) {
-      activeLaneColors.push(sc);
-    }
-    for (let j = secondaries.length - 1; j >= 0; j--) {
-      layoutNode(secondaries[j]!, lane + 1 + j);
+    // Walk each secondary sibling sequentially on lane `lane + 1`
+    for (let j = 0; j < secondaries.length; j++) {
+      activeLaneColors.push(secondaryColors[j]!);
+      layoutNode(secondaries[j]!, lane + 1, j > 0);
       activeLaneColors.pop();
     }
     // Finally continue primary child down `lane`
-    layoutNode(node.children[0]!, lane);
+    layoutNode(node.children[0]!, lane, false);
   }
 
   for (const root of displayRoots) {
     const rootColor = model.sessionsById[root.sessionId]?.colorIdx ?? 0;
     activeLaneColors.push(rootColor);
-    layoutNode(root, 0);
+    layoutNode(root, 0, false);
     activeLaneColors.pop();
   }
 
@@ -1393,7 +1403,7 @@ export function formatGraphRow(
     const tag = row.forkMeta.viaMissingParentId
       ? `[${row.forkMeta.kind}*]`
       : `[${row.forkMeta.kind}]`;
-    parts.push(useColor ? `${DIM}${sessColor}${tag}${RESET}` : tag);
+    parts.push(useColor ? `${sessColor}${tag}${RESET}` : tag);
   }
 
   if (row.label) {

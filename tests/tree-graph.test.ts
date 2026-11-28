@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "../src/fzf.ts";
+import { parseCrossSessionNonTipChoice, parseYesNoConfirm } from "../src/rpc-cmd.ts";
 import {
   discoverSessionFamily,
   normalizeParentSessionId,
@@ -283,16 +284,18 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(rootRun.entryCount).toBe(3); // u1, a1, u2
     expect(rootRun.graphPlain).toContain("┆");
 
-    // Branch point a2 shows ◆─╮ connector; a3 has 3 children (u4, u4alt, u4f) so shows ◆─┬─╮!
+    // Branch point a2 shows ◆─╮ connector; a3 has 3 children (u4 primary + u4alt, u4f secondaries on lane 1 via ├─)
     const a2Row = compactRows.find((r) => r.key === `${fx.rootId}:a2`)!;
     expect(a2Row.isBranchPoint).toBe(true);
     expect(a2Row.graphPlain).toBe("◆─╮");
 
     const a3Row = compactRows.find((r) => r.key === `${fx.rootId}:a3`)!;
     expect(a3Row.isBranchPoint).toBe(true);
-    expect(a3Row.graphPlain).toBe("◆─┬─╮");
-
-    // Active HEAD a4r has ● glyph on lane 1 (with trunk │ on lane 0)
+    expect(a3Row.graphPlain).toBe("◆─╮");
+    const u4altRow = compactRows.find((r) => r.key === `${fx.rootId}:u4alt`)!;
+    const u4fRow = compactRows.find((r) => r.key === `${fx.forkId}:u4f`)!;
+    expect(u4altRow.graphPlain).toBe("│ *");
+    expect(u4fRow.graphPlain).toBe("├─*");
     const headRow = compactRows.find((r) => r.isActive)!;
     expect(headRow.key).toBe(`${fx.rewindId}:a4r`);
     expect(headRow.graphPlain).toBe("│ ●");
@@ -538,12 +541,27 @@ describe("Unified git-graph :tree and session family lineage", () => {
     const model = buildUnifiedTreeModel([parsed], rootId);
     const rows = renderUnifiedTreeRows(model, { mode: "family-expanded", maxLanes: 4 });
 
+    // 6 sibling hub branches all reuse lane 1 via ├─ without consuming 6 lanes!
+    const b1Row = rows.find((r) => r.entryId === "b1")!;
+    const b2Row = rows.find((r) => r.entryId === "b2")!;
+    const b5Row = rows.find((r) => r.entryId === "b5")!;
+    expect(b1Row.lane).toBe(1);
+    expect(b2Row.lane).toBe(1);
+    expect(b5Row.lane).toBe(1);
+    expect(b2Row.graphPlain).toBe("├─*");
+    expect(b5Row.graphPlain).toBe("├─*");
+
     // Max rail width stays strictly bounded even with 6-way hub + depth-6 nested forks
     const maxWidth = Math.max(...rows.map((r) => r.graphWidth));
-    expect(maxWidth).toBeLessThanOrEqual(11);
-    expect(rows.some((r) => r.graphPlain.startsWith("» "))).toBe(true);
+    expect(maxWidth).toBeLessThanOrEqual(9);
+    const foldedRows = rows.filter((r) => r.graphPlain.includes("»"));
+    expect(foldedRows.length).toBeGreaterThan(0);
+    // Fixed-prefix columns 0..maxLanes-3 ALWAYS keep exact stable color (cyan \x1b[36m on lane 0)
+    for (const row of foldedRows) {
+      expect(row.graphPlain.startsWith("│ │ »")).toBe(true);
+      expect(row.graphAnsi.startsWith("\x1b[36m│\x1b[0m ")).toBe(true);
+    }
   });
-
   test("formatFzfHeader wraps key hints to narrow pane widths and formatTreePrompt shows +raw", () => {
     const hdr = formatTreeHeader(5, { showAll: true, maxWidth: 46, useColor: false });
     const lines = hdr.split("\n");
@@ -564,5 +582,21 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(getFzfPreviewWindow(52, 85)).toBe("down:45%:wrap");
     expect(getFzfPreviewWindow(52, 120)).toBe("right:52%:wrap");
     expect(getFzfPaneWidth(52, 120)).toBeLessThan(60);
+  });
+
+  test("confirmation guard parsers handle cross-session non-tip actions and new-session y/N prompts", () => {
+    expect(parseCrossSessionNonTipChoice("n", true)).toBe("navigate");
+    expect(parseCrossSessionNonTipChoice("a", true)).toBe("attach-tip");
+    expect(parseCrossSessionNonTipChoice("f", true)).toBe("fork");
+    // Fork disallowed for non-user entries
+    expect(parseCrossSessionNonTipChoice("f", false)).toBe("cancel");
+    expect(parseCrossSessionNonTipChoice("", true)).toBe("cancel");
+    expect(parseCrossSessionNonTipChoice(undefined, true)).toBe("cancel");
+
+    expect(parseYesNoConfirm("y")).toBe(true);
+    expect(parseYesNoConfirm("YES")).toBe(true);
+    expect(parseYesNoConfirm("n")).toBe(false);
+    expect(parseYesNoConfirm("")).toBe(false);
+    expect(parseYesNoConfirm(undefined)).toBe(false);
   });
 });
