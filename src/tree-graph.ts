@@ -11,6 +11,9 @@ import {
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const DIM = "\x1b[2m";
+const UNDERLINE = "\x1b[4m";
+const GRAY = "\x1b[38;5;245m";
+const LIGHT_GRAY = "\x1b[38;5;250m";
 const GREEN = "\x1b[32m";
 const YELLOW = "\x1b[33m";
 const BRIGHT_BLUE = "\x1b[94m";
@@ -1170,7 +1173,9 @@ export function renderUnifiedTreeRows(
     const colAnsi = laneColor(colorIdx);
     const isBranchPoint = node.children.length > 1;
 
-    // High-visibility solid/ASCII width-1 glyphs (avoids faint hollow ○/◦/◇ on non-HiDPI/WSL terminals)
+    // High-visibility solid/ASCII width-1 glyphs (avoids faint hollow ○/◦/◇ on non-HiDPI/WSL terminals).
+    // On a branch-tick row (`├─`) that starts a collapsed run, turn cleanly downward with `╮`
+    // (`├─╮`) instead of slamming `─` sideways into `┆`.
     let glyphPlain: string;
     let glyphAnsi: string;
     if (node.isActive && isBranchPoint) {
@@ -1183,8 +1188,13 @@ export function renderUnifiedTreeRows(
       glyphPlain = "◆";
       glyphAnsi = `${BOLD}${YELLOW}◆${RESET}`;
     } else if (node.kind === "run") {
-      glyphPlain = "┆";
-      glyphAnsi = `${colAnsi}┆${RESET}`;
+      if (branchTickFromParent) {
+        glyphPlain = "╮";
+        glyphAnsi = `${colAnsi}╮${RESET}`;
+      } else {
+        glyphPlain = "┆";
+        glyphAnsi = `${colAnsi}┆${RESET}`;
+      }
     } else if (node.isSessionTip || node.isSessionStart || node.isUserMessage) {
       glyphPlain = "*";
       glyphAnsi = `${BOLD}${colAnsi}*${RESET}`;
@@ -1193,10 +1203,14 @@ export function renderUnifiedTreeRows(
       glyphAnsi = `${colAnsi}•${RESET}`;
     }
 
-    // Build prefix rails with fixed per-column colors
+    // Build prefix rails with exact per-column alignment and fixed per-column colors:
+    // - Lanes 0..maxLanes occupy exact columns 0, 2, 4, ..., maxLanes*2 (so a branch off
+    //   lane `maxLanes - 1` whose `─╮` lands at col `maxLanes*2` aligns directly above lane `maxLanes`).
+    // - Only depths strictly beyond `maxLanes` (`lane > maxLanes`) fold into col `maxLanes*2`
+    //   with `»` at col `maxLanes*2 - 1` (`│ │ │ │»*`), preserving ALL outer rails 0..maxLanes-1 intact.
     let graphPlain = "";
     let graphAnsi = "";
-    if (lane < maxLanes) {
+    if (lane <= maxLanes) {
       for (let k = 0; k < lane; k++) {
         const kColor = laneColor(activeLaneColors[k] ?? 0);
         if (branchTickFromParent && k === lane - 1) {
@@ -1208,36 +1222,33 @@ export function renderUnifiedTreeRows(
         }
       }
     } else {
-      // Fixed prefix lanes 0..maxLanes-3 keep exact stable colors; fold indicator occupies maxLanes-2
-      const fixedCols = Math.max(1, maxLanes - 2);
-      for (let k = 0; k < fixedCols; k++) {
+      // Keep ALL outer rails 0..maxLanes-1 pinned in exact columns 0, 2, ..., (maxLanes-1)*2
+      for (let k = 0; k < maxLanes - 1; k++) {
         const kColor = laneColor(activeLaneColors[k] ?? 0);
         graphPlain += "│ ";
         graphAnsi += `${kColor}│${RESET} `;
       }
-      if (branchTickFromParent) {
-        graphPlain += "»─";
-        graphAnsi += `${DIM}»${RESET}${colAnsi}─${RESET}`;
-      } else {
-        graphPlain += "» ";
-        graphAnsi += `${DIM}»${RESET} `;
-      }
+      const lastOuterColor = laneColor(activeLaneColors[maxLanes - 1] ?? 0);
+      graphPlain += "│»";
+      graphAnsi += `${lastOuterColor}│${RESET}${DIM}»${RESET}`;
     }
     graphPlain += glyphPlain;
     graphAnsi += glyphAnsi;
 
-    // Secondary children share lane `lane + 1` sequentially, so branch point draws a single `─╮`
+    // Secondary children share lane `lane + 1` sequentially, so branch points below the depth cap draw `─╮`.
+    // At `lane >= maxLanes`, omit `─╮` so width never exceeds `maxLanes * 2 + 1` (deeper children fold via `│»`).
     const secondaries = node.children.slice(1);
     const secondaryColors: number[] = [];
     if (secondaries.length > 0) {
       for (let j = 0; j < secondaries.length; j++) {
         secondaryColors.push(chooseColorForChild(secondaries[j]!, colorIdx, j));
       }
-      const firstColorAnsi = laneColor(secondaryColors[0]!);
-      graphPlain += "─╮";
-      graphAnsi += `${firstColorAnsi}─╮${RESET}`;
+      if (lane < maxLanes) {
+        const firstColorAnsi = laneColor(secondaryColors[0]!);
+        graphPlain += "─╮";
+        graphAnsi += `${firstColorAnsi}─╮${RESET}`;
+      }
     }
-
     const sessMeta = model.sessionsById[node.sessionId];
     rows.push({
       key: node.key,
@@ -1407,31 +1418,33 @@ export function formatGraphRow(
   }
 
   if (row.label) {
-    parts.push(useColor ? `${YELLOW}#${row.label}${RESET}` : `#${row.label}`);
+    parts.push(useColor ? `${BOLD}${UNDERLINE}#${row.label}${RESET}` : `#${row.label}`);
   }
 
   if (row.kind === "run") {
     const turns = row.turnCount ?? 1;
-    const runBadge = `${turns} ${turns === 1 ? "turn" : "turns"}`;
-    parts.push(useColor ? `${DIM}${runBadge}${RESET}` : runBadge);
-    parts.push(useColor ? `${DIM}${row.summary}${RESET}` : row.summary);
+    const runBadge = `┆ ${turns} ${turns === 1 ? "turn" : "turns"}`;
+    parts.push(useColor ? `${GRAY}${runBadge}${RESET}` : runBadge);
+    parts.push(useColor ? `${GRAY}${row.summary}${RESET}` : row.summary);
     return `${rail}${parts.join(" ")}`;
   }
 
   if (row.isSyntheticTip) {
-    parts.push(useColor ? `${DIM}${row.summary}${RESET}` : row.summary);
+    parts.push(useColor ? `${GRAY}${row.summary}${RESET}` : row.summary);
     return `${rail}${parts.join(" ")}`;
   }
 
-  const roleColor =
-    row.kind === "user"
-      ? CYAN
+  // Monochrome typographic role markers (zero chromatic collision with branch/lane colors):
+  // bold default for [user], muted gray for [asst], light gray bold for structural milestones.
+  const roleTag = !useColor
+    ? `[${row.roleLabel}]`
+    : row.kind === "user"
+      ? `${BOLD}[${row.roleLabel}]${RESET}`
       : row.kind === "assistant"
-        ? GREEN
-        : row.kind === "summary" || row.kind === "compact"
-          ? YELLOW
-          : DIM;
-  const roleTag = useColor ? `${roleColor}[${row.roleLabel}]${RESET}` : `[${row.roleLabel}]`;
+        ? `${GRAY}[${row.roleLabel}]${RESET}`
+        : row.kind === "summary" || row.kind === "compact" || row.kind === "clear"
+          ? `${BOLD}${LIGHT_GRAY}[${row.roleLabel}]${RESET}`
+          : `${GRAY}[${row.roleLabel}]${RESET}`;
   parts.push(roleTag);
 
   const summaryText = truncateText(row.summary, multiSession ? 44 : 52);

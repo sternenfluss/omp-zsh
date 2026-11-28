@@ -556,11 +556,15 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(maxWidth).toBeLessThanOrEqual(9);
     const foldedRows = rows.filter((r) => r.graphPlain.includes("»"));
     expect(foldedRows.length).toBeGreaterThan(0);
-    // Fixed-prefix columns 0..maxLanes-3 ALWAYS keep exact stable color (cyan \x1b[36m on lane 0)
+    // Fixed outer columns 0..maxLanes-1 ALWAYS stay pinned in exact columns (│ │ │ │»*) with invariant colors!
     for (const row of foldedRows) {
-      expect(row.graphPlain.startsWith("│ │ »")).toBe(true);
+      expect(row.graphPlain.startsWith("│ │ │ │»")).toBe(true);
       expect(row.graphAnsi.startsWith("\x1b[36m│\x1b[0m ")).toBe(true);
     }
+    // Role tags use monochrome styling (no cyan/green/yellow chromatic collision with lane colors)
+    const coloredUserRow = formatGraphRow(b1Row, 9, { useColor: true, multiSession: false });
+    expect(coloredUserRow).toContain("\x1b[1m[user]\x1b[0m");
+    expect(coloredUserRow).not.toContain("\x1b[36m[user]");
   });
   test("formatFzfHeader wraps key hints to narrow pane widths and formatTreePrompt shows +raw", () => {
     const hdr = formatTreeHeader(5, { showAll: true, maxWidth: 46, useColor: false });
