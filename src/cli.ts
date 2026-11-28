@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { runFzf, shQuote } from "./fzf.ts";
 import {
   THINKING_LEVELS,
   filterModels,
@@ -39,10 +40,6 @@ const DIM = "\x1b[2;38;5;245m";
 const RED = "\x1b[31m";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
-
-function shQuote(val: string): string {
-  return `'${val.replace(/'/g, "'\\''")}'`;
-}
 
 function writeVars(stateFile: string | undefined, vars: Record<string, string | undefined>): void {
   if (!stateFile) return;
@@ -113,22 +110,6 @@ function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; 
 function strFlag(flags: Record<string, string | boolean>, name: string): string | undefined {
   const v = flags[name];
   return typeof v === "string" ? v : undefined;
-}
-
-function runFzf(lines: string[], extraArgs: string[]): { code: number; stdout: string } {
-  const fzfPath = Bun.which("fzf");
-  if (!fzfPath) {
-    return { code: 127, stdout: "" };
-  }
-  const proc = Bun.spawnSync([fzfPath, ...extraArgs], {
-    stdin: new TextEncoder().encode(lines.join("\n") + (lines.length ? "\n" : "")),
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  return {
-    code: proc.exitCode,
-    stdout: new TextDecoder().decode(proc.stdout),
-  };
 }
 
 function pickThinkingLevel(modelKey: string): string | null {

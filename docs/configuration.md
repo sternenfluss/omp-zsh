@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.2
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.4
 # or switch an existing installation:
-omp-zsh update --version 0.5.2
+omp-zsh update --version 0.5.4
 ```
-Environment variables `OMP_ZSH_VERSION=0.5.2` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.5.4` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.5.2
+bun add -g github:sternenfluss/omp-zsh#v0.5.4
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.5.2"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.5.2"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.5.4"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.5.4"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.5.2"
+  # tag = "v0.5.4"
   ```
 - **Local development checkout:**
   ```sh
@@ -82,9 +82,8 @@ format = '$output'
 ```
 
 ### Indicator Format
-- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, and height-stepped thinking-effort block.
-- **Idle (no session):** muted `π` and configured default (or active `OMP_ZSH_MODEL_OVERRIDE`).
-
+- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
+- **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
 ### Thinking Effort Glyph Scale
 | Level | Glyph |
 |---|---|
@@ -134,9 +133,10 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 ### Execution & Approvals
 | Variable | Default | Description |
 |---|---|---|
+| `OMP_ZSH_SERVICE_TIER` | unset | Active service tier (`priority`, `ultrafast`, `flex`) managed by `:fast` / `:slow` and forwarded via `--service-tier` |
 | `OMP_ZSH_APPROVAL_MODE` | unset | Override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts |
 | `OMP_ZSH_ALLOW_HOME` | `0` | Set to `1` to pass `--allow-home` to `omp` |
-
+| `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` | unset | Override auto-detected project commands for `:test` and `:lint` |
 ### TUI & Shell Command Context
 | Variable | Default | Description |
 |---|---|---|

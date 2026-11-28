@@ -7,6 +7,7 @@
 #
 # Env:
 #   OMP_ZSH_PROMPT_EFFORT_LABEL=1  Append uppercase effort name next to the height block (e.g. `▆ HIGH`)
+#   OMP_ZSH_SERVICE_TIER           Display a service tier glyph (priority, ultrafast, or flex)
 #   NO_COLOR                       Disable ANSI color escapes
 
 set -u
@@ -256,6 +257,17 @@ case "$effort" in
   max)     effort_glyph="█"; effort_color='\033[1;31m';       effort_upper="MAX" ;;
 esac
 
+tier_glyph=""
+tier_color=""
+case "${OMP_ZSH_SERVICE_TIER:-}" in
+  [Pp][Rr][Ii][Oo][Rr][Ii][Tt][Yy]|[Ff][Aa][Ss][Tt])
+    tier_glyph="⚡"; tier_color='\033[1;33m' ;;
+  [Uu][Ll][Tt][Rr][Aa][Ff][Aa][Ss][Tt]|[Uu][Ll][Tt][Rr][Aa])
+    tier_glyph="⚡⚡"; tier_color='\033[1;31m' ;;
+  [Ff][Ll][Ee][Xx]|[Ss][Ll][Oo][Ww])
+    tier_glyph="▽"; tier_color='\033[36m' ;;
+esac
+
 badge="${OMP_ZSH_PROMPT_BADGE:-π}"
 
 show_label=0
@@ -296,6 +308,7 @@ if [ "$use_color" -eq 0 ]; then
     printf ' %s' "$effort_glyph"
     [ "$show_label" -eq 1 ] && printf ' %s' "$effort_upper"
   fi
+  [ -n "$tier_glyph" ] && printf ' %s' "$tier_glyph"
   printf '\n'
   exit 0
 fi
@@ -335,4 +348,5 @@ else
     printf '\033[0m'
   fi
 fi
+[ -n "$tier_glyph" ] && printf " ${tier_color}%s\033[0m" "$tier_glyph"
 printf '\n'

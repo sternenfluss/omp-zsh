@@ -25,10 +25,10 @@ Install omp-zsh into your Zsh environment.
 Usage:
   ./install.sh [options]
   curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.2
+  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.4
 
 Options:
-  -v, --version <ver>     Install a specific version tag (e.g. 0.5.2 or v0.5.2)
+  -v, --version <ver>     Install a specific version tag (e.g. 0.5.4 or v0.5.4)
   --dir <path>            Installation directory
                           (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh)
   --link                  Use the local checkout in-place instead of copying/cloning
@@ -327,6 +327,8 @@ chmod +x \
   "$INSTALL_DIR/src/rpc-cmd.ts" \
   "$INSTALL_DIR/src/cli.ts" \
   "$INSTALL_DIR/src/suggest.ts"
+[ -f "$INSTALL_DIR/src/local-cmd.ts" ] && chmod +x "$INSTALL_DIR/src/local-cmd.ts"
+[ -f "$INSTALL_DIR/src/omp-pickers.ts" ] && chmod +x "$INSTALL_DIR/src/omp-pickers.ts"
 [ -f "$INSTALL_DIR/uninstall.sh" ] && chmod +x "$INSTALL_DIR/uninstall.sh"
 
 if [ "$EDIT_BIN" -eq 1 ]; then

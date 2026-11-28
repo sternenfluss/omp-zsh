@@ -7,6 +7,8 @@ import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
   extractToolParameters,
+  flattenTodoItems,
+  formatBashExecutionFooter,
   formatBtwHistory,
   formatBtwList,
   formatBtwThread,
@@ -14,6 +16,8 @@ import {
   formatLoginProviderPreview,
   formatLoginProviderRow,
   formatLogoutAccountDisplay,
+  formatTodoPreview,
+  formatTodoRow,
   formatToolDetail,
   formatToolsList,
   formatToolsTable,
@@ -21,10 +25,13 @@ import {
   mergeToolDetails,
   normalizeLoginProviders,
   normalizeLogoutAccounts,
+  normalizeTodoPhases,
   parseBtwInvocation,
   parseMountedCommandDocs,
+  parseRunArgs,
   parseToolsCommandOutput,
   resolveBtwRecord,
+  serializeTodosMarkdown,
   sortLoginProviders,
 } from "../src/rpc-cmd.ts";
 import {
@@ -36,6 +43,136 @@ import {
   loadPinnedSessionIds,
   setSessionPinned,
 } from "../src/session.ts";
+
+describe("Bash RPC helpers", () => {
+  test("parseRunArgs stops at the command and preserves its flags and spelling", () => {
+    expect(parseRunArgs(["pwd"])).toEqual({ yes: false, exclude: false, command: "pwd" });
+    expect(parseRunArgs(["ls", "-la"])).toEqual({ yes: false, exclude: false, command: "ls -la" });
+    expect(parseRunArgs(["git log -n 5 --yes"])).toEqual({ yes: false, exclude: false, command: "git log -n 5 --yes" });
+    expect(parseRunArgs([" -e\tfoo  "])).toEqual({ yes: false, exclude: false, command: "-e\tfoo" });
+  });
+
+  test("parseRunArgs consumes only leading runner flags from raw and split input", () => {
+    expect(parseRunArgs(["-y ls -la"])).toEqual({ yes: true, exclude: false, command: "ls -la" });
+    expect(parseRunArgs(["--no-context git status"])).toEqual({ yes: false, exclude: true, command: "git status" });
+    const expected = { yes: true, exclude: true, command: "printf  '%s' 'a b'" };
+    expect(parseRunArgs(["  --yes\t--no-context  printf  '%s' 'a b'  "])).toEqual(expected);
+    expect(parseRunArgs(["--exclude", "--yes", "printf", " '%s' 'a b'"])).toEqual(expected);
+  });
+
+  test("parseRunArgs honors the delimiter and handles missing commands", () => {
+    expect(parseRunArgs(["--", "--yes", "ls"])).toEqual({ yes: false, exclude: false, command: "--yes ls" });
+    expect(parseRunArgs(["-y --\t--exclude ls"])).toEqual({ yes: true, exclude: false, command: "--exclude ls" });
+    expect(parseRunArgs([])).toEqual({ yes: false, exclude: false, command: "" });
+    expect(parseRunArgs(["  \t "])).toEqual({ yes: false, exclude: false, command: "" });
+    expect(parseRunArgs(["--yes --no-context -- "])).toEqual({ yes: true, exclude: true, command: "" });
+  });
+
+  test("formatBashExecutionFooter reports success, line counts, and context exclusion", () => {
+    expect(formatBashExecutionFooter({ exitCode: 0, totalLines: 12, outputLines: 2 }, true, false))
+      .toBe("✓ Added output to session context (exit 0, 12 lines)");
+    expect(formatBashExecutionFooter({ exitCode: 0, outputLines: 1 }, true, false))
+      .toBe("✓ Added output to session context (exit 0, 1 line)");
+    expect(formatBashExecutionFooter({ exitCode: 0 }, false, false))
+      .toBe("✓ Executed without adding to context (exit 0)");
+    expect(formatBashExecutionFooter({}, false))
+      .toBe("\x1b[2;38;5;245m✓ Executed without adding to context\x1b[0m");
+  });
+
+  test("formatBashExecutionFooter reports failures, truncation, cancellation, and timeout", () => {
+    expect(formatBashExecutionFooter({ exitCode: 1, totalLines: 45, truncated: true, artifactId: "abc" }, true, false))
+      .toBe("✗ Command exited 1 — output added to session context (45 lines, truncated, artifact abc)");
+    expect(formatBashExecutionFooter({ exitCode: 2 }, false, false))
+      .toBe("✗ Command exited 2 — output not added to context");
+    expect(formatBashExecutionFooter({ cancelled: true, exitCode: 1 }, true, false))
+      .toBe("✗ Command cancelled — output added to session context");
+    expect(formatBashExecutionFooter({ timedOut: true, exitCode: 1 }, false, false))
+      .toBe("✗ Command timed out — output not added to context");
+  });
+});
+
+describe("Todo RPC helpers", () => {
+  const phases = normalizeTodoPhases([
+    {
+      id: "build",
+      name: "Build",
+      tasks: [
+        { id: "active", content: "Wire the editor", status: "in_progress", notes: "Use the controlling TTY." },
+        { id: "default", content: "Run checks", status: "unknown" },
+        { content: "Replace old path", status: "dropped" },
+        { content: "Skip migration", status: "abandoned", notes: false },
+      ],
+    },
+    { name: "Ship", tasks: [{ id: "active", content: "Draft release", status: "completed" }] },
+  ]);
+
+  test("normalizes OMP phases with no IDs and skips malformed entries", () => {
+    expect(normalizeTodoPhases(null)).toEqual([]);
+    expect(normalizeTodoPhases([
+      null, 42, { name: "Bad", tasks: {} },
+      { name: "Good", tasks: [null, {}, { content: " " }, { content: "One", status: "pending" }] },
+    ])).toEqual([{ id: "phase-1", name: "Good", tasks: [{ id: "task-1", content: "One", status: "pending" }] }]);
+    expect(phases[0].id).toBe("build");
+    expect(phases[0].tasks).toEqual([
+      { id: "active", content: "Wire the editor", status: "in_progress", notes: "Use the controlling TTY." },
+      { id: "default", content: "Run checks", status: "pending" },
+      { id: "task-3", content: "Replace old path", status: "abandoned" },
+      { id: "task-4", content: "Skip migration", status: "abandoned" },
+    ]);
+    expect(phases[1].tasks[0].status).toBe("completed");
+  });
+
+  test("flattens phases in order with unique keys even when IDs repeat", () => {
+    const rows = flattenTodoItems(phases);
+    expect(flattenTodoItems([])).toEqual([]);
+    expect(rows.map((r) => [r.index, r.phaseId, r.phaseName, r.task.content])).toEqual([
+      [0, "build", "Build", "Wire the editor"],
+      [1, "build", "Build", "Run checks"],
+      [2, "build", "Build", "Replace old path"],
+      [3, "build", "Build", "Skip migration"],
+      [4, "phase-2", "Ship", "Draft release"],
+    ]);
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+  });
+
+  test("formats todo rows with the requested icons and optional ANSI color", () => {
+    const rows = flattenTodoItems(phases);
+    expect(rows.map((row) => formatTodoRow(row, false))).toEqual([
+      "● [Build] Wire the editor",
+      "○ [Build] Run checks",
+      "✕ [Build] Replace old path",
+      "✕ [Build] Skip migration",
+      "✓ [Ship] Draft release",
+    ]);
+    expect(formatTodoRow(rows[0])).toContain("\x1b[33m●\x1b[0m");
+    expect(formatTodoRow(rows[4])).toContain("\x1b[32m✓\x1b[0m");
+  });
+
+  test("previews the selected task, its notes, and only its phase checklist", () => {
+    const preview = formatTodoPreview(phases, flattenTodoItems(phases)[0].key, false);
+    expect(preview).toStartWith("● Wire the editor\n");
+    expect(preview).toContain("Use the controlling TTY.\n\nBuild\n");
+    expect(preview).toContain("> ● Wire the editor\n  ○ Run checks\n  ✕ Replace old path\n  ✕ Skip migration\n");
+    expect(preview).not.toContain("Draft release");
+    expect(preview).not.toContain("\x1b[");
+    expect(formatTodoPreview(phases, "missing", false)).toBe("Task not found.\n");
+  });
+
+  test("serializes all statuses and separates phases with a blank line", () => {
+    expect(serializeTodosMarkdown([])).toBe("");
+    expect(serializeTodosMarkdown(phases)).toBe([
+      "## Build",
+      "- [-] Wire the editor",
+      "- [ ] Run checks",
+      "- [~] Replace old path",
+      "- [~] Skip migration",
+      "",
+      "## Ship",
+      "- [x] Draft release",
+      "",
+    ].join("\n"));
+  });
+});
 
 describe("Wave 1 slash command helpers", () => {
   test("pins and unpins sessions in omp-compatible session-pins.json and sorts pinned sessions first", () => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { RpcFrameDecoder } from "./rpc-ui.ts";
@@ -150,6 +150,83 @@ export function formatContextReport(
   }
 
   return lines.join("\n") + "\n";
+}
+
+export function parseRunArgs(argv: string[]): { yes: boolean; exclude: boolean; command: string } {
+  const input = argv.join(" ").trim();
+  const tokens = /\S+\s*/y;
+  let yes = false;
+  let exclude = false;
+  let offset = 0;
+  for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
+    switch (match[0].trimEnd()) {
+      case "-y":
+      case "--yes":
+        yes = true;
+        break;
+      case "--no-context":
+      case "--exclude":
+        exclude = true;
+        break;
+      case "--":
+        return { yes, exclude, command: input.slice(tokens.lastIndex) };
+      default:
+        return { yes, exclude, command: input.slice(offset) };
+    }
+    offset = tokens.lastIndex;
+  }
+  return { yes, exclude, command: "" };
+}
+
+export function formatBashExecutionFooter(
+  res: Record<string, unknown>,
+  includedInContext: boolean,
+  useColor = true,
+): string {
+  const exitCode = typeof res.exitCode === "number" ? res.exitCode : undefined;
+  const status = res.cancelled === true
+    ? "Command cancelled"
+    : res.timedOut === true
+      ? "Command timed out"
+      : exitCode !== undefined && exitCode !== 0
+        ? `Command exited ${exitCode}`
+        : undefined;
+  const details: string[] = [];
+  if (!status && exitCode !== undefined) details.push(`exit ${exitCode}`);
+  const lines = typeof res.totalLines === "number" ? res.totalLines : res.outputLines;
+  if (typeof lines === "number") details.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+  if (res.truncated === true) details.push("truncated");
+  if (typeof res.artifactId === "string" && res.artifactId) details.push(`artifact ${res.artifactId}`);
+
+  const summary = status
+    ? `${status} — ${includedInContext ? "output added to session context" : "output not added to context"}`
+    : includedInContext ? "Added output to session context" : "Executed without adding to context";
+  const footer = `${status ? "✗" : "✓"} ${summary}${details.length ? ` (${details.join(", ")})` : ""}`;
+  return useColor ? `${DIM}${footer}${RESET}` : footer;
+}
+
+function confirmBashInjection(command: string): boolean {
+  let fdIn: number | undefined;
+  let fdOut: number | undefined;
+  try {
+    try {
+      fdIn = openSync("/dev/tty", "r");
+      fdOut = openSync("/dev/tty", "w");
+    } catch {
+      return true;
+    }
+    writeSync(fdOut, `${DIM}Run and add output to session context?${RESET} ${CYAN}${command}${RESET} ${DIM}[Y/n]${RESET} `);
+    const bytes: number[] = [];
+    const buf = Buffer.alloc(1);
+    while (readSync(fdIn, buf, 0, 1, null) > 0 && buf[0] !== 0x0a && buf[0] !== 0x0d) {
+      bytes.push(buf[0]);
+    }
+    const answer = Buffer.from(bytes).toString("utf8").trim().toLowerCase();
+    return answer === "" || answer === "y" || answer === "yes";
+  } finally {
+    if (fdOut !== undefined) closeSync(fdOut);
+    if (fdIn !== undefined) closeSync(fdIn);
+  }
 }
 
 export interface BtwHistoryTurn {
@@ -378,6 +455,210 @@ function commandExists(name: string): boolean {
 
 function shellQuoteDouble(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export interface TodoTaskItem {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "abandoned";
+  notes?: string;
+}
+
+export interface TodoPhaseItem {
+  id: string;
+  name: string;
+  tasks: TodoTaskItem[];
+}
+
+export interface FlatTodoRow {
+  key: string;
+  phaseId: string;
+  phaseName: string;
+  task: TodoTaskItem;
+  index: number;
+}
+
+export function normalizeTodoPhases(raw: unknown): TodoPhaseItem[] {
+  if (!Array.isArray(raw)) return [];
+  const phases: TodoPhaseItem[] = [];
+  for (const phase of raw) {
+    if (!phase || typeof phase.name !== "string" || !phase.name.trim() || !Array.isArray(phase.tasks)) continue;
+    const tasks: TodoTaskItem[] = [];
+    for (const task of phase.tasks) {
+      if (!task || typeof task.content !== "string" || !task.content.trim()) continue;
+      const status = task.status === "dropped" ? "abandoned" : task.status;
+      const item: TodoTaskItem = {
+        id: typeof task.id === "string" && task.id ? task.id : `task-${tasks.length + 1}`,
+        content: task.content,
+        status: status === "in_progress" || status === "completed" || status === "abandoned" ? status : "pending",
+      };
+      if (typeof task.notes === "string") item.notes = task.notes;
+      tasks.push(item);
+    }
+    phases.push({
+      id: typeof phase.id === "string" && phase.id ? phase.id : `phase-${phases.length + 1}`,
+      name: phase.name,
+      tasks,
+    });
+  }
+  return phases;
+}
+
+export function flattenTodoItems(phases: TodoPhaseItem[]): FlatTodoRow[] {
+  const rows: FlatTodoRow[] = [];
+  for (const [phaseIndex, phase] of phases.entries()) {
+    for (const [taskIndex, task] of phase.tasks.entries()) {
+      rows.push({ key: `${phaseIndex}:${taskIndex}`, phaseId: phase.id, phaseName: phase.name, task, index: rows.length });
+    }
+  }
+  return rows;
+}
+
+const TODO_STATUS = {
+  pending: { icon: "○", color: DIM, marker: " " },
+  in_progress: { icon: "●", color: YELLOW, marker: "-" },
+  completed: { icon: "✓", color: GREEN, marker: "x" },
+  abandoned: { icon: "✕", color: `\x1b[2m${RED}`, marker: "~" },
+} as const;
+
+function todoLine(text: string): string {
+  return text.replace(/[\t\r\n]+/g, " ");
+}
+
+function todoIcon(task: TodoTaskItem, useColor: boolean): string {
+  const { icon, color } = TODO_STATUS[task.status];
+  return useColor ? `${color}${icon}${RESET}` : icon;
+}
+
+export function formatTodoRow(row: FlatTodoRow, useColor = true): string {
+  return `${todoIcon(row.task, useColor)} [${todoLine(row.phaseName)}] ${todoLine(row.task.content)}`;
+}
+
+export function formatTodoPreview(phases: TodoPhaseItem[], selectedKey: string, useColor = true): string {
+  const position = /^(\d+):(\d+)$/.exec(selectedKey);
+  const phase = position ? phases[Number(position[1])] : undefined;
+  const taskIndex = position ? Number(position[2]) : -1;
+  const task = phase?.tasks[taskIndex];
+  if (!phase || !task) return "Task not found.\n";
+
+  const bold = useColor ? BOLD : "";
+  const reset = useColor ? RESET : "";
+  const lines = [`${todoIcon(task, useColor)} ${bold}${task.content}${reset}`];
+  if (task.notes) lines.push("", task.notes);
+  lines.push("", `${bold}${phase.name}${reset}`);
+  for (const [index, item] of phase.tasks.entries()) {
+    lines.push(`${index === taskIndex ? ">" : " "} ${todoIcon(item, useColor)} ${todoLine(item.content)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function serializeTodosMarkdown(phases: TodoPhaseItem[]): string {
+  const sections = phases.map((phase) => [
+    `## ${todoLine(phase.name)}`,
+    ...phase.tasks.map((task) => `- [${TODO_STATUS[task.status].marker}] ${todoLine(task.content)}`),
+  ].join("\n"));
+  return sections.length ? `${sections.join("\n\n")}\n` : "";
+}
+
+type TodoBoardAction = { kind: "edit" } | { kind: "prompt"; message: string };
+
+function pickTodoWithFzf(phases: TodoPhaseItem[]): TodoBoardAction | undefined {
+  const rows = flattenTodoItems(phases);
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-todo-"));
+  const dataFile = join(tmpDir, "todos.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify({ phases, rows }), "utf8");
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} todo-preview ${shellQuoteDouble(dataFile)} {1}`;
+    let active = 0;
+    let pending = 0;
+    let done = 0;
+    const lines = rows.map((row) => {
+      if (row.task.status === "in_progress") active++;
+      else if (row.task.status === "pending") pending++;
+      else if (row.task.status === "completed") done++;
+      return `${row.key}\t${formatTodoRow(row)}`;
+    });
+    const fzf = spawnSync("fzf", [
+      "--ansi",
+      "--layout=reverse",
+      "--height=75%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--prompt=todo> ",
+      `--header=${active} active · ${pending} pending · ${done} done  |  Enter: start/done  ·  Ctrl-D: done  ·  Ctrl-X: drop  ·  Ctrl-R: rm  ·  Ctrl-N: append  ·  Ctrl-E: $EDITOR`,
+      "--expect=ctrl-d,ctrl-x,ctrl-r,ctrl-n,ctrl-e",
+      `--preview=${previewCmd}`,
+      "--preview-window=right:55%:wrap",
+    ], {
+      input: `${lines.join("\n")}\n`,
+      stdio: ["pipe", "pipe", "inherit"],
+      encoding: "utf8",
+    });
+    if (fzf.status !== 0 && fzf.status !== 1) return;
+    const [key, pickedLine] = (fzf.stdout || "").split("\n", 2);
+    if (key === "ctrl-e") return { kind: "edit" };
+    if (key === "ctrl-n") {
+      const text = readTodoFromTty();
+      if (!text) return;
+      // OMP treats the first token of a multi-token append as the phase name.
+      return { kind: "prompt", message: `/todo append "${text.replace(/[\\"]/g, "\\$&")}"` };
+    }
+    const task = rows.find((row) => row.key === pickedLine?.split("\t", 1)[0])?.task;
+    if (!task) return;
+    const verb = key === "ctrl-x" ? "drop" : key === "ctrl-r" ? "rm"
+      : key === "ctrl-d" || task.status === "in_progress" ? "done" : "start";
+    // `start` tokenizes its argument; the other verbs match the rest of the line verbatim.
+    const content = verb === "start" && /[\\"]/.test(task.content)
+      ? `"${task.content.replace(/[\\"]/g, "\\$&")}"` : task.content;
+    return { kind: "prompt", message: `/todo ${verb} ${content}` };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function readTodoFromTty(): string {
+  const tty = openSync("/dev/tty", "r+");
+  try {
+    writeSync(tty, "New task: ");
+    const bytes: number[] = [];
+    const buf = Buffer.alloc(1);
+    while (readSync(tty, buf, 0, 1, null) > 0 && buf[0] !== 0x0a && buf[0] !== 0x0d) {
+      bytes.push(buf[0]);
+    }
+    return Buffer.from(bytes).toString("utf8").trim();
+  } finally {
+    closeSync(tty);
+  }
+}
+
+async function editTodos(phases: TodoPhaseItem[], importFile: (file: string) => Promise<number>): Promise<number> {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-todo-"));
+  const file = join(tmpDir, "todos.md");
+  try {
+    const before = serializeTodosMarkdown(phases);
+    writeFileSync(file, before, "utf8");
+    const editor = process.env.VISUAL || process.env.EDITOR || "vi";
+    const tty = openSync("/dev/tty", "r+");
+    try {
+      const result = spawnSync("sh", ["-c", `${editor} "$1"`, "omp-zsh-todo", file], {
+        stdio: [tty, tty, tty],
+      });
+      if (result.error) throw result.error;
+      if (result.status !== 0) return result.status ?? 1;
+    } finally {
+      closeSync(tty);
+    }
+    const after = readFileSync(file, "utf8");
+    if (after === before) return 0;
+    // OMP reads [-] as abandoned. Translate the board's active marker on import.
+    const markdown = after.replace(/^(\s*[-*+]\s*\\?\[)-(\\?\])/gm, "$1/$2");
+    if (markdown !== after) writeFileSync(file, markdown, "utf8");
+    return await importFile(file);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function pickBtwWithFzf(
@@ -1733,7 +2014,7 @@ async function main(): Promise<number> {
   const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout> [--session <id>] [-- args...]${RESET}\n`,
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
     );
     return 1;
   }
@@ -1790,6 +2071,21 @@ async function main(): Promise<number> {
     }
   }
 
+  if (sub === "todo-preview") {
+    const [dataFile, key] = rest;
+    if (!dataFile || !key) return 1;
+    try {
+      const { phases, rows } = JSON.parse(readFileSync(dataFile, "utf8")) as {
+        phases: TodoPhaseItem[];
+        rows: FlatTodoRow[];
+      };
+      process.stdout.write(formatTodoPreview(phases, rows.some((row) => row.key === key) ? key : ""));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
   if (sub === "btw") {
     const inv = parseBtwInvocation(rest);
     if (inv.mode === "error") {
@@ -1802,14 +2098,35 @@ async function main(): Promise<number> {
     }
   }
 
-  const sessionOptional = sub === "tools" || sub === "login" || sub === "logout";
+  const run = sub === "bash" ? parseRunArgs(rest) : undefined;
+  if (run && !run.command) {
+    process.stderr.write(`${RED}Usage: :run [-y] [--no-context] <command> (alias: :!<command>)${RESET}\n`);
+    return 1;
+  }
+
+  const sessionOptional = [
+    "tools", "login", "logout", "mcp", "memory", "forget-approvals", "changelog", "reload-plugins", "modelpreset",
+  ].includes(sub);
   if (!sessionOptional && !sessionId) {
     process.stderr.write(`${RED}No active session in this shell. Start a session or :resume one first.${RESET}\n`);
     return 1;
   }
 
+  const pathCommand = sub === "move" || sub === "add-dir" || sub === "remove-dir";
+  const target = pathCommand ? rest.join(" ").trim() : "";
+  if (pathCommand && !target) {
+    process.stderr.write(`${RED}Usage: :${sub} <path>${RESET}\n`);
+    return 1;
+  }
+
   let rpc: RpcSessionHandle | null = null;
   try {
+    if (run && !run.yes && !run.exclude && process.stdin.isTTY && process.stdout.isTTY &&
+        !confirmBashInjection(run.command)) {
+      process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
+      return 0;
+    }
+
     const rpcOpts: OpenRpcSessionOptions =
       sub === "login" || sub === "logout"
         ? { noSession: true }
@@ -1831,6 +2148,23 @@ async function main(): Promise<number> {
     }
     if (showSpinner) process.stderr.write("\r\x1b[2K");
     switch (sub) {
+      case "bash": {
+        const { command, exclude } = run!;
+        const resp = await rpc.request({ type: "bash", command, excludeFromContext: exclude }, 300_000);
+        if (!resp.success) {
+          process.stderr.write(`${RED}${resp.error || "Command execution failed"}${RESET}\n`);
+          return 1;
+        }
+        const data = (resp.data || {}) as Record<string, unknown>;
+        if (typeof data.output === "string" && data.output.length > 0) {
+          process.stdout.write(data.output);
+          if (!data.output.endsWith("\n")) process.stdout.write("\n");
+        }
+        process.stderr.write(`${formatBashExecutionFooter(data, !exclude, Boolean(process.stderr.isTTY))}\n`);
+        if (data.cancelled === true) return 130;
+        if (data.timedOut === true) return 124;
+        return typeof data.exitCode === "number" ? data.exitCode : 0;
+      }
       case "compact": {
         const cmd = buildCompactRpcCommand(rest);
         if (cmd.type === "prompt") {
@@ -2180,6 +2514,147 @@ async function main(): Promise<number> {
         const argStr = rest.join(" ").trim();
         const msg = argStr ? `/export --themes ${argStr}` : "/export --themes";
         return await runSlashPrompt(rpc, msg);
+      }
+
+      case "todo": {
+        const verb = rest[0];
+        const list = verb === "list" || verb === "ls";
+        if (verb && !list && verb !== "edit") return await runSlashPrompt(rpc, `/todo ${rest.join(" ")}`);
+
+        const st = await rpc.request({ type: "get_state" }, 20_000);
+        if (!st.success || !st.data || typeof st.data !== "object") {
+          process.stderr.write(`${RED}${st.error || "Failed to read session todos"}${RESET}\n`);
+          return 1;
+        }
+        const phases = normalizeTodoPhases((st.data as Record<string, unknown>).todoPhases);
+        await rpc.close();
+        rpc = null;
+
+        const sendTodoPrompt = async (message: string): Promise<number> => {
+          const actionRpc = await openRpcSession(rpcOpts);
+          rpc = actionRpc;
+          return await runSlashPrompt(actionRpc, message);
+        };
+        if (verb !== "edit") {
+          const isTTY = Boolean(process.stdout.isTTY);
+          const interactive = !list && isTTY && commandExists("fzf");
+          if (!phases.some((phase) => phase.tasks.length > 0)) {
+            process.stdout.write("No todos in this session.\n");
+            if (interactive) process.stdout.write(`Use ${BOLD}:todo append <task>${RESET} to add one.\n`);
+            return 0;
+          }
+          if (!interactive) {
+            const rows = flattenTodoItems(phases);
+            process.stdout.write(`${rows.map((row) => formatTodoRow(row, isTTY)).join("\n")}\n`);
+            return 0;
+          }
+          const action = pickTodoWithFzf(phases);
+          if (!action) return 0;
+          if (action.kind === "prompt") return await sendTodoPrompt(action.message);
+        }
+        return await editTodos(phases, (file) => sendTodoPrompt(`/todo import ${file}`));
+      }
+
+      case "mcp":
+        return await runSlashPrompt(rpc, rest.length ? `/mcp ${rest.join(" ")}` : "/mcp list");
+
+      case "memory":
+        return await runSlashPrompt(rpc, rest.length ? `/memory ${rest.join(" ")}` : "/memory stats");
+
+      case "forget-approvals":
+      case "reload-plugins":
+      case "fresh":
+      case "trace":
+      case "dirs":
+        return await runSlashPrompt(rpc, `/${sub}`);
+
+      case "add-dir":
+      case "remove-dir": {
+        const rawDir = rest.join(" ").trim();
+        const expandedDir =
+          rawDir === "~"
+            ? homedir()
+            : rawDir.startsWith("~/")
+              ? join(homedir(), rawDir.slice(2))
+              : rawDir;
+        const absDir = expandedDir ? resolve(process.cwd(), expandedDir) : "";
+        return await runSlashPrompt(rpc, `/${sub} ${absDir}`);
+      }
+
+      case "changelog": {
+        const msg = rest.length ? `/changelog ${rest.join(" ")}` : "/changelog";
+        const res = await execSlashPrompt(rpc, msg, { captureOnly: true });
+        if (res.output) {
+          const renderer = new StreamingMarkdownRenderer({ isTTY: Boolean(process.stdout.isTTY) });
+          process.stdout.write(renderer.push(res.output) + renderer.flush());
+        }
+        return res.code;
+      }
+
+      case "move": {
+        const expanded =
+          target === "~"
+            ? homedir()
+            : target.startsWith("~/")
+              ? join(homedir(), target.slice(2))
+              : target;
+        const absTarget = resolve(process.cwd(), expanded);
+        const res = await execSlashPrompt(rpc, `/move ${absTarget}`);
+        if (res.code !== 0) return res.code;
+        // Older OMP RPC acks report command admission, not whether a local command succeeded.
+        const moved = /^Moved to (.+)\.$/s.exec(res.output.trim());
+        if (!moved) return 1;
+        const st = await rpc.request({ type: "get_state" }, 15_000);
+        const data = st.data as Record<string, unknown> | undefined;
+        if (!st.success || typeof data?.sessionFile !== "string" || !data.sessionFile) {
+          process.stderr.write(`${RED}${st.error || "Failed to read moved session file"}${RESET}\n`);
+          return 1;
+        }
+        writeVars(stateFile, {
+          OMP_ZSH_SESSION_FILE: data.sessionFile,
+          OMP_ZSH_MOVED_CWD: resolve(moved[1]),
+        });
+        return 0;
+      }
+
+      case "modelpreset": {
+        const msg = rest.length ? `/modelpreset ${rest.join(" ")}` : "/modelpreset list";
+        const res = await execSlashPrompt(rpc, msg);
+        if (res.code !== 0) return res.code;
+        const verb = rest[0]?.toLowerCase();
+        const confirmation = verb === "switch" ? "Switched to preset "
+          : verb === "save" ? "Saved model preset "
+          : verb === "delete" ? "Deleted model preset " : undefined;
+        if (!confirmation) return 0;
+        // A rejected preset can arrive as command output alongside a successful RPC ack.
+        if (!res.output.startsWith(confirmation)) return 1;
+        if (!stateFile) return 0;
+        if (verb === "switch") {
+          const st = await rpc.request({ type: "get_state" }, 15_000);
+          if (!st.success) {
+            process.stderr.write(`${RED}${st.error || "Failed to read the switched model preset"}${RESET}\n`);
+            return 1;
+          }
+          const data = st.data as Record<string, unknown> | undefined;
+          const model = data?.model as Record<string, unknown> | undefined;
+          const modelName = typeof model?.id === "string" && model.id
+            ? (typeof model.provider === "string" && model.provider ? `${model.provider}/${model.id}` : model.id)
+            : undefined;
+          const thinking = data?.configuredThinkingLevel || data?.thinkingLevel;
+          writeVars(stateFile, {
+            OMP_ZSH_PRESET_ACTION: "switched",
+            OMP_ZSH_PRESET_NAME: rest[1] || "",
+            OMP_ZSH_CLEAR_OVERRIDE: "1",
+            OMP_ZSH_MODEL: modelName && typeof thinking === "string" && !modelName.includes(":")
+              ? `${modelName}:${thinking}` : modelName,
+          });
+        } else if (verb === "save" || verb === "delete") {
+          writeVars(stateFile, {
+            OMP_ZSH_PRESET_ACTION: verb === "save" ? "saved" : "deleted",
+            OMP_ZSH_PRESET_NAME: rest[1] || "",
+          });
+        }
+        return 0;
       }
 
       case "tools": {
