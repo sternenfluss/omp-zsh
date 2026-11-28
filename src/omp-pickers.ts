@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { FZF_BASE_ARGS, canUseInteractiveFzf, runFzf, shQuote } from "./fzf.ts";
+import { FZF_BASE_ARGS, canUseInteractiveFzf, formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, runFzf, shQuote } from "./fzf.ts";
 import { splitModelSpec } from "./models.ts";
 import { getAgentDir, readSessionSummary, resolveConfigPath } from "./session.ts";
 type Dict = Record<string, unknown>;
@@ -1587,9 +1587,17 @@ function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefine
         "--delimiter=\t",
         "--with-nth=2..",
         "--prompt=add-dir> ",
-        "--header=Enter: add selected (or typed path, e.g. ~/other/repo)  ·  Ctrl-P: type custom path  ·  Esc: cancel",
+        `--header=${formatFzfHeader(
+          "Type any path (e.g. ~/other/repo) or pick below",
+          [
+            ["Enter", "add"],
+            ["^P", "custom path"],
+            ["Esc", "cancel"],
+          ],
+          { maxWidth: getFzfPaneWidth(52) },
+        )}`,
         `--preview=${previewCmd}`,
-        "--preview-window=right:52%:wrap",
+        `--preview-window=${getFzfPreviewWindow(52)}`,
       ],
       { cwd },
     );
@@ -1666,7 +1674,7 @@ function dirs({ args, cwd, session, sessionFile, stateFile, extraDirs }: LocalOp
             "--expect=ctrl-a",
             `--bind=ctrl-d:execute-silent(${removeCmd})+reload(${reloadCmd})+transform-header(${headerCmd})`,
             `--preview=${previewCmd}`,
-            "--preview-window=right:52%:wrap",
+            `--preview-window=${getFzfPreviewWindow(52)}`,
           ],
           { cwd },
         );

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { RpcFrameDecoder } from "./rpc-ui.ts";
 import { discoverSessionFamily, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
@@ -604,10 +605,21 @@ function pickTodoWithFzf(phases: TodoPhaseItem[]): TodoBoardAction | undefined {
       "--delimiter=\t",
       "--with-nth=2",
       "--prompt=todo> ",
-      `--header=${active} active · ${pending} pending · ${done} done  |  Enter: start/done  ·  Ctrl-D: done  ·  Ctrl-X: drop  ·  Ctrl-R: rm  ·  Ctrl-N: append  ·  Ctrl-E: $EDITOR`,
+      `--header=${formatFzfHeader(
+        `${active} active · ${pending} pending · ${done} done`,
+        [
+          ["Enter", "toggle"],
+          ["^D", "done"],
+          ["^X", "drop"],
+          ["^R", "rm"],
+          ["^N", "add"],
+          ["^E", "$EDITOR"],
+        ],
+        { maxWidth: getFzfPaneWidth(55) },
+      )}`,
       "--expect=ctrl-d,ctrl-x,ctrl-r,ctrl-n,ctrl-e",
       `--preview=${previewCmd}`,
-      "--preview-window=right:55%:wrap",
+      `--preview-window=${getFzfPreviewWindow(55)}`,
     ], {
       input: `${lines.join("\n")}\n`,
       stdio: ["pipe", "pipe", "inherit"],
@@ -1114,13 +1126,13 @@ function pickUnifiedTreeWithFzf(
       "--border=rounded",
       "--delimiter=\t",
       "--with-nth=2",
-      `--prompt=${formatTreePrompt(opts.mode, sessionCount)}`,
-      `--header=${formatTreeHeader(sessionCount)}`,
+      `--prompt=${formatTreePrompt(opts.mode, sessionCount, model.showAll)}`,
+      `--header=${formatTreeHeader(sessionCount, { showAll: model.showAll })}`,
       "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o",
       `--bind=ctrl-g:execute-silent(${cycleCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})`,
       `--bind=tab:execute-silent(${toggleRunCmd})+reload(${renderCmd})`,
       `--preview=${previewCmd}`,
-      "--preview-window=right:52%:wrap",
+      `--preview-window=${getFzfPreviewWindow(52)}`,
     ];
     if (opts.initialQuery) fzfArgs.push("--query", opts.initialQuery);
     const res = spawnSync("fzf", fzfArgs, {
@@ -1186,10 +1198,19 @@ function pickBranchMessageWithFzf(
       "--delimiter=\t",
       "--with-nth=2",
       "--prompt=rewind> ",
-      "--header=Enter: rewind in new session (keeps current)  ·  Ctrl-I: rewind in-place (same session)  ·  Ctrl-O: :tree  ·  Esc: cancel",
+      `--header=${formatFzfHeader(
+        null,
+        [
+          ["Enter", "rewind new"],
+          ["^I", "in-place"],
+          ["^O", ":tree"],
+          ["Esc", "cancel"],
+        ],
+        { maxWidth: getFzfPaneWidth(52) },
+      )}`,
       "--expect=ctrl-i,ctrl-o",
       `--preview=${previewCmd}`,
-      "--preview-window=right:52%:wrap",
+      `--preview-window=${getFzfPreviewWindow(52)}`,
     ];
     if (initialQuery) fzfArgs.push("--query", initialQuery);
     const res = spawnSync("fzf", fzfArgs, {
@@ -1262,10 +1283,18 @@ function pickBtwWithFzf(
         "--delimiter=\t",
         "--with-nth=2",
         "--prompt=btw> ",
-        "--header=Enter: select & view  ·  Ctrl-F: select & follow up  ·  Ctrl-N: clear active",
+        `--header=${formatFzfHeader(
+          null,
+          [
+            ["Enter", "view"],
+            ["^F", "follow up"],
+            ["^N", "clear"],
+          ],
+          { maxWidth: getFzfPaneWidth(55) },
+        )}`,
         "--expect=ctrl-f,ctrl-n",
         `--preview=${previewCmd}`,
-        "--preview-window=right:55%:wrap",
+        `--preview-window=${getFzfPreviewWindow(55)}`,
       ],
       {
         input: `${lines.join("\n")}\n`,
@@ -2064,10 +2093,18 @@ function pickLoginProviderWithFzf(
       "--delimiter=\t",
       "--with-nth=2",
       "--prompt=login> ",
-      `--header=${providers.length} providers (${authedCount} logged in)  |  Enter: log in  ·  Ctrl-X: log out  ·  Esc: cancel`,
+      `--header=${formatFzfHeader(
+        `${providers.length} providers (${authedCount} logged in)`,
+        [
+          ["Enter", "log in"],
+          ["^X", "log out"],
+          ["Esc", "cancel"],
+        ],
+        { maxWidth: getFzfPaneWidth(44) },
+      )}`,
       "--expect=ctrl-x",
       `--preview=${previewCmd}`,
-      "--preview-window=right:44%:wrap",
+      `--preview-window=${getFzfPreviewWindow(44)}`,
     ];
     if (query) {
       fzfArgs.push(`--query=${query}`, "--select-1");
@@ -2727,7 +2764,7 @@ async function main(): Promise<number> {
     if (!dataFile) return 1;
     try {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as TreePickerState;
-      process.stdout.write(formatTreePrompt(state.mode, state.model.sessionOrder.length));
+      process.stdout.write(formatTreePrompt(state.mode, state.model.sessionOrder.length, state.model.showAll));
       return 0;
     } catch {
       return 1;
@@ -3114,11 +3151,13 @@ async function main(): Promise<number> {
         let model = await fetchUnifiedModel();
         if (!model) return 1;
 
-        let mode: TreeViewMode = currentOnlyFlag || showAll
+        let mode: TreeViewMode = currentOnlyFlag
           ? "current-full"
-          : expandedFlag
+          : expandedFlag || (showAll && model.sessionOrder.length > 1)
             ? "family-expanded"
-            : "family-compact";
+            : showAll
+              ? "current-full"
+              : "family-compact";
         let expandedRuns: string[] = [];
 
         const initialRows = renderUnifiedTreeRows(model, { mode, expandedRuns });

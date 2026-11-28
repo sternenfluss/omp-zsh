@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
+const RESET = "\x1b[0m";
+const BOLD = "\x1b[1m";
+const DIM = "\x1b[2m";
+const CYAN = "\x1b[36m";
 
 export const FZF_BASE_ARGS = ["--ansi", "--layout=reverse", "--border=rounded"] as const;
-
 export function shQuote(val: string): string {
   return `'${val.replace(/'/g, "'\\''")}'`;
 }
@@ -51,4 +54,81 @@ export function runFzf(
     code: res.status ?? (res.signal === "SIGINT" ? 130 : 1),
     stdout: res.stdout ?? "",
   };
+}
+
+export function getTerminalColumns(): number {
+  const cols = process.stdout.columns || process.stderr.columns || Number(process.env.COLUMNS) || 100;
+  return Number.isFinite(cols) && cols > 20 ? cols : 100;
+}
+
+/**
+ * Chooses a responsive `--preview-window` spec: side-by-side `right:<pct>%:wrap` on
+ * terminals >= 100 columns, or stacked `down:45%:wrap` on narrow terminals so the
+ * list pane and header never get crushed into <45 columns.
+ */
+export function getFzfPreviewWindow(rightPercent = 52, cols = getTerminalColumns()): string {
+  if (cols < 100) {
+    return "down:45%:wrap";
+  }
+  return `right:${rightPercent}%:wrap`;
+}
+
+/**
+ * Computes the effective printable width of the `fzf` header/list pane, accounting
+ * for side-by-side preview split (when `rightPercent > 0` and terminal >= 100 cols)
+ * and rounded border chrome.
+ */
+export function getFzfPaneWidth(rightPercent = 0, cols = getTerminalColumns()): number {
+  const effectiveCols =
+    rightPercent > 0 && cols >= 100
+      ? Math.floor(cols * (1 - rightPercent / 100))
+      : cols;
+  return Math.max(36, effectiveCols - 6);
+}
+
+/**
+ * Formats a compact, auto-wrapping multi-line `fzf` `--header` string so keybinding
+ * hints never clip off the right edge of narrow panes (including side-by-side preview
+ * splits). Each hint is `[key, label]`, e.g. `["^G", "mode"]`.
+ */
+export function formatFzfHeader(
+  statusLine: string | null,
+  hints: ReadonlyArray<readonly [string, string]>,
+  opts: { maxWidth?: number; useColor?: boolean } = {},
+): string {
+  const maxWidth = Math.max(30, opts.maxWidth ?? getFzfPaneWidth());
+  const useColor = opts.useColor ?? true;
+  const lines: string[] = [];
+  if (statusLine && statusLine.trim()) {
+    lines.push(statusLine.trim());
+  }
+
+  let curPlain = "";
+  let curRendered = "";
+  const sepPlain = " · ";
+  const sepRendered = useColor ? `${DIM} · ${RESET}` : sepPlain;
+
+  for (const [key, label] of hints) {
+    const itemPlain = label ? `${key} ${label}` : key;
+    const itemRendered = useColor
+      ? label
+        ? `${BOLD}${CYAN}${key}${RESET} ${DIM}${label}${RESET}`
+        : `${BOLD}${CYAN}${key}${RESET}`
+      : itemPlain;
+    if (!curPlain) {
+      curPlain = itemPlain;
+      curRendered = itemRendered;
+    } else if (curPlain.length + sepPlain.length + itemPlain.length <= maxWidth) {
+      curPlain += sepPlain + itemPlain;
+      curRendered += sepRendered + itemRendered;
+    } else {
+      lines.push(curRendered);
+      curPlain = itemPlain;
+      curRendered = itemRendered;
+    }
+  }
+  if (curRendered) {
+    lines.push(curRendered);
+  }
+  return lines.join("\n");
 }

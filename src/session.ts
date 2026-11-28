@@ -415,8 +415,10 @@ export interface SessionHeaderInfo {
   mtimeMs: number;
   parentSessionId?: string;
   parentSessionKind?: ParentSessionKind;
+  cacheKeySessionId?: string;
+  firstEntryId?: string;
+  firstMessageId?: string;
 }
-
 /**
  * Normalizes `parentSession` from an omp session JSONL header.
  * - `fork` writes a bare parent session UUID -> kind: `"fork"`.
@@ -441,32 +443,27 @@ export function normalizeParentSessionId(
   return { id: trimmed, kind: "fork" };
 }
 
-function readFirstLineFast(filePath: string): string | null {
+function readHeadChunkFast(filePath: string, maxBytes = 16384): string {
   let fd: number | null = null;
   try {
     fd = openSync(filePath, "r");
     const chunkSize = 4096;
     let acc = "";
     const buf = Buffer.allocUnsafe(chunkSize);
-    // Read up to 64 KiB looking for first non-empty line
-    for (let total = 0; total < 65536; total += chunkSize) {
+    for (let total = 0; total < maxBytes; total += chunkSize) {
       const bytes = readSync(fd, buf, 0, chunkSize, total);
       if (bytes <= 0) break;
       acc += buf.toString("utf8", 0, bytes);
-      const nl = acc.indexOf("\n");
-      if (nl !== -1) {
-        const lines = acc.split("\n");
-        for (const l of lines) {
-          if (l.trim()) return l.trim();
-        }
+      if (bytes < chunkSize) break;
+      // Once we have seen both `"type":"session"` and at least one `"type":"message"`, stop early
+      if (acc.includes('"type":"session"') && acc.includes('"type":"message"')) {
+        const lastNl = acc.lastIndexOf("\n");
+        if (lastNl !== -1) break;
       }
     }
-    for (const l of acc.split("\n")) {
-      if (l.trim()) return l.trim();
-    }
-    return null;
+    return acc;
   } catch {
-    return null;
+    return "";
   } finally {
     if (fd !== null) {
       try {
@@ -491,29 +488,60 @@ export function readSessionHeader(
       return null;
     }
   }
-  const firstLine = readFirstLineFast(sessionFile);
+  // Scan early lines (omp v19 writes `{"type":"title",...}` on line 1 and `{"type":"session",...}` on line 2)
+  const head = readHeadChunkFast(sessionFile, 32768);
   let id: string | null = null;
   let cwd = "";
   let timestamp: string | undefined;
   let parentSessionId: string | undefined;
   let parentSessionKind: ParentSessionKind | undefined;
+  let cacheKeySessionId: string | undefined;
+  let firstEntryId: string | undefined;
+  let firstMessageId: string | undefined;
+  let sawSession = false;
 
-  if (firstLine) {
+  const lines = head.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let obj: Record<string, unknown>;
     try {
-      const obj = JSON.parse(firstLine) as Record<string, unknown>;
-      if (obj && obj.type === "session") {
-        if (typeof obj.id === "string" && obj.id) id = obj.id;
-        if (typeof obj.cwd === "string") cwd = obj.cwd;
-        if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
-        const parent = normalizeParentSessionId(obj.parentSession);
-        if (parent) {
-          parentSessionId = parent.id;
-          parentSessionKind = parent.kind;
-        }
-      }
+      obj = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      // fall through to filename extraction
+      // Last line in fixed chunk may be truncated mid-JSON; stop scanning
+      continue;
     }
+    const type = typeof obj.type === "string" ? obj.type : "";
+    if (type === "session" && !sawSession) {
+      sawSession = true;
+      if (typeof obj.id === "string" && obj.id) id = obj.id;
+      if (typeof obj.cwd === "string") cwd = obj.cwd;
+      if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
+      const parent = normalizeParentSessionId(obj.parentSession);
+      if (parent) {
+        parentSessionId = parent.id;
+        parentSessionKind = parent.kind;
+      }
+      const cacheParent = normalizeParentSessionId(obj.providerPromptCacheKey);
+      if (cacheParent && cacheParent.id !== id) {
+        cacheKeySessionId = cacheParent.id;
+      }
+      continue;
+    }
+    if (
+      type &&
+      type !== "title" &&
+      type !== "title_change" &&
+      type !== "label" &&
+      typeof obj.id === "string" &&
+      obj.id
+    ) {
+      if (!firstEntryId) firstEntryId = obj.id;
+      if (type === "message" && !firstMessageId) {
+        firstMessageId = obj.id;
+      }
+    }
+    if (sawSession && firstMessageId) break;
   }
 
   if (!id) {
@@ -532,6 +560,9 @@ export function readSessionHeader(
     ...(timestamp ? { timestamp } : {}),
     mtimeMs: resolvedMtime,
     ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    ...(cacheKeySessionId ? { cacheKeySessionId } : {}),
+    ...(firstEntryId ? { firstEntryId } : {}),
+    ...(firstMessageId ? { firstMessageId } : {}),
   };
 }
 
@@ -592,13 +623,58 @@ export function discoverSessionFamily(
   }
   if (!seedId) return [];
 
-  // Build undirected adjacency across parentSessionId links
-  const childrenByParent = new Map<string, string[]>();
+  // Build undirected adjacency across:
+  // 1. Explicit `parentSessionId` links
+  // 2. Shared `cacheKeySessionId` (providerPromptCacheKey from fork)
+  // 3. Shared `firstMessageId` (or `firstEntryId`) — stitches `aa -> (deleted bb) -> cc`!
+  const neighbors = new Map<string, Set<string>>();
+  const link = (a: string, b: string): void => {
+    if (!a || !b || a === b) return;
+    if (!byId.has(a) || !byId.has(b)) return;
+    let sa = neighbors.get(a);
+    if (!sa) {
+      sa = new Set<string>();
+      neighbors.set(a, sa);
+    }
+    sa.add(b);
+    let sb = neighbors.get(b);
+    if (!sb) {
+      sb = new Set<string>();
+      neighbors.set(b, sb);
+    }
+    sb.add(a);
+  };
+
+  const bySharedRootKey = new Map<string, string[]>();
+  const registerSharedKey = (key: string | undefined, sessId: string): void => {
+    if (!key) return;
+    const list = bySharedRootKey.get(key) ?? [];
+    list.push(sessId);
+    bySharedRootKey.set(key, list);
+  };
+
   for (const hdr of byId.values()) {
     if (hdr.parentSessionId) {
-      const list = childrenByParent.get(hdr.parentSessionId) ?? [];
-      list.push(hdr.id);
-      childrenByParent.set(hdr.parentSessionId, list);
+      link(hdr.id, hdr.parentSessionId);
+      // Two orphaned children of the same deleted parent still belong to the same family
+      registerSharedKey(`parent:${hdr.parentSessionId}`, hdr.id);
+    }
+    if (hdr.cacheKeySessionId) {
+      link(hdr.id, hdr.cacheKeySessionId);
+      registerSharedKey(`cache:${hdr.cacheKeySessionId}`, hdr.id);
+    }
+    if (hdr.firstMessageId) {
+      registerSharedKey(`msg:${hdr.firstMessageId}`, hdr.id);
+    } else if (hdr.firstEntryId) {
+      registerSharedKey(`entry:${hdr.firstEntryId}`, hdr.id);
+    }
+  }
+
+  for (const group of bySharedRootKey.values()) {
+    if (group.length < 2) continue;
+    const anchor = group[0]!;
+    for (let i = 1; i < group.length; i++) {
+      link(anchor, group[i]!);
     }
   }
 
@@ -608,19 +684,13 @@ export function discoverSessionFamily(
   visited.add(seedId);
   while (queue.length > 0) {
     const curId = queue.shift()!;
-    const cur = byId.get(curId);
-    if (cur?.parentSessionId && byId.has(cur.parentSessionId) && !visited.has(cur.parentSessionId)) {
-      visited.add(cur.parentSessionId);
-      queue.push(cur.parentSessionId);
-    }
-    for (const childId of childrenByParent.get(curId) ?? []) {
-      if (!visited.has(childId)) {
-        visited.add(childId);
-        queue.push(childId);
+    for (const nextId of neighbors.get(curId) ?? []) {
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
       }
     }
   }
-
   const family = [...visited].map((id) => byId.get(id)!).filter(Boolean);
   // Stable chronological order (creation timestamp if available, else mtime ascending)
   family.sort((a, b) => {

@@ -92,7 +92,7 @@ _omp_zsh_print_help() {
   print -r -- "  :shake [mode]         Prune heavy history (elide|images|thinking)"
   print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
-  print -r -- "  :tree [--all|-e|-c] [id] Interactive git-graph session family tree (Enter switch/attach/expand, Tab expand, Ctrl-G mode, Ctrl-F rewind, Ctrl-B summarize, Ctrl-L label)"
+  print -r -- "  :tree [-a|-e|-c] [id] Interactive git-graph family tree (-a raw tools/meta, -e expanded, -c current; ^G mode, Tab expand)"
   print -r -- "  :branch [-i] [id|#N]  Rewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)"
   print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"

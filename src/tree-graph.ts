@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { formatFzfHeader, getFzfPaneWidth } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import {
   normalizeParentSessionId,
@@ -7,7 +8,6 @@ import {
   type ParentSessionKind,
   type SessionHeaderInfo,
 } from "./session.ts";
-
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const DIM = "\x1b[2m";
@@ -67,6 +67,8 @@ export interface ForkEdgeMeta {
   toSessionId: string;
   kind: ParentSessionKind;
   branchPointEntryId?: string;
+  /** Set when the direct parent session was deleted and lineage was stitched to an earlier shared-prefix ancestor. */
+  viaMissingParentId?: string;
 }
 
 export interface UnifiedNode {
@@ -359,19 +361,19 @@ export function parseSessionFileTree(
       }
       continue;
     }
-    if ((type === "title" || type === "title_change") && typeof obj.title === "string" && obj.title.trim()) {
-      title = obj.title.trim();
+    if (type === "title") {
+      if (typeof obj.title === "string" && obj.title.trim()) title = obj.title.trim();
       continue;
     }
-    if (type === "label") {
+    if (type === "title_change") {
+      if (typeof obj.title === "string" && obj.title.trim()) title = obj.title.trim();
+    } else if (type === "label") {
       const targetId = typeof obj.targetId === "string" ? obj.targetId : "";
       if (targetId) {
         const lbl = typeof obj.label === "string" ? obj.label.trim() : "";
         if (lbl) labels[targetId] = lbl;
         else delete labels[targetId];
       }
-      // Label entries also carry id/parentId in some versions; do not move leafId to a label entry
-      continue;
     }
     if (type === "model_change" && typeof obj.model === "string" && obj.model) {
       model = obj.model;
@@ -664,6 +666,10 @@ function topologicalSortSessions(sessions: ParsedSessionTree[]): ParsedSessionTr
     const da = getDepth(a.id);
     const db = getDepth(b.id);
     if (da !== db) return da - db;
+    // True roots (no parentSessionId) sort before orphaned children whose direct parent was deleted
+    const aOrphan = a.parentSessionId && !byId.has(a.parentSessionId) ? 1 : 0;
+    const bOrphan = b.parentSessionId && !byId.has(b.parentSessionId) ? 1 : 0;
+    if (aOrphan !== bOrphan) return aOrphan - bOrphan;
     const ta = a.timestamp ? Date.parse(a.timestamp) : a.mtimeMs;
     const tb = b.timestamp ? Date.parse(b.timestamp) : b.mtimeMs;
     if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
@@ -699,7 +705,7 @@ export function buildUnifiedTreeModel(
     sessionsById[s.id] = {
       id: s.id,
       shortId: s.shortId,
-      tagId: s.id.slice(0, 4),
+      tagId: s.shortId,
       file: s.file,
       cwd: s.cwd,
       title: s.title,
@@ -720,10 +726,36 @@ export function buildUnifiedTreeModel(
     const curMap = new Map<string, string>();
     sessionEntryToNodeKey.set(s.id, curMap);
 
-    const parentSessionId =
+    let parentSessionId: string | undefined =
       s.parentSessionId && sessionEntryToNodeKey.has(s.parentSessionId)
         ? s.parentSessionId
         : undefined;
+    let viaMissingParentId: string | undefined;
+
+    // If direct parent was deleted (or absent), stitch to the already-loaded ancestor with
+    // the longest shared entry-ID prefix (handles `aa -> (deleted bb) -> cc`).
+    if (!parentSessionId && view.visibleEntries.length > 0) {
+      let bestCandidateId: string | undefined;
+      let bestSharedCount = 0;
+      for (const [candId, candMap] of sessionEntryToNodeKey.entries()) {
+        if (candId === s.id) continue;
+        let shared = 0;
+        for (const e of view.visibleEntries) {
+          if (candMap.has(e.id)) shared++;
+        }
+        if (shared > bestSharedCount) {
+          bestSharedCount = shared;
+          bestCandidateId = candId;
+        }
+      }
+      if (bestCandidateId && bestSharedCount > 0) {
+        parentSessionId = bestCandidateId;
+        if (s.parentSessionId && s.parentSessionId !== bestCandidateId) {
+          viaMissingParentId = s.parentSessionId;
+        }
+      }
+    }
+
     const parentEntryMap = parentSessionId ? sessionEntryToNodeKey.get(parentSessionId)! : null;
 
     let lastSharedKey: string | null = null;
@@ -734,7 +766,11 @@ export function buildUnifiedTreeModel(
       const visParentId = view.visibleParentById.get(entry.id) ?? null;
       const parentIsSharedOrRoot =
         visParentId === null ||
-        Boolean(parentEntryMap && parentEntryMap.has(visParentId) && curMap.get(visParentId) === parentEntryMap.get(visParentId));
+        Boolean(
+          parentEntryMap &&
+            parentEntryMap.has(visParentId) &&
+            curMap.get(visParentId) === parentEntryMap.get(visParentId),
+        );
 
       if (parentEntryMap && parentEntryMap.has(entry.id) && parentIsSharedOrRoot) {
         const canonicalKey = parentEntryMap.get(entry.id)!;
@@ -766,9 +802,9 @@ export function buildUnifiedTreeModel(
             toSessionId: s.id,
             kind: s.parentSessionKind ?? "fork",
             ...(lastSharedEntryId ? { branchPointEntryId: lastSharedEntryId } : {}),
+            ...(viaMissingParentId ? { viaMissingParentId } : {}),
           }
         : undefined;
-
       const node: UnifiedNode = {
         key,
         entryId: entry.id,
@@ -829,6 +865,7 @@ export function buildUnifiedTreeModel(
           toSessionId: s.id,
           kind: s.parentSessionKind ?? "fork",
           ...(lastSharedEntryId ? { branchPointEntryId: lastSharedEntryId } : {}),
+          ...(viaMissingParentId ? { viaMissingParentId } : {}),
         },
         leafForSessionIds: [s.id],
       };
@@ -926,9 +963,10 @@ interface DisplayTreeNode {
  */
 export function renderUnifiedTreeRows(
   model: UnifiedTreeModel,
-  opts: { mode?: TreeViewMode; expandedRuns?: Set<string> | string[] } = {},
+  opts: { mode?: TreeViewMode; expandedRuns?: Set<string> | string[]; maxLanes?: number } = {},
 ): GraphRow[] {
   const mode: TreeViewMode = opts.mode ?? "family-compact";
+  const maxLanes = Math.max(2, opts.maxLanes ?? 4);
   const expandedRuns =
     opts.expandedRuns instanceof Set
       ? opts.expandedRuns
@@ -936,7 +974,6 @@ export function renderUnifiedTreeRows(
   const activePathSet = new Set(model.activePathKeys);
   const currentOnly = mode === "current-full";
   const compact = mode === "family-compact";
-
   // Helper to get effective roots & children for the selected scope
   const inScope = (node: UnifiedNode): boolean =>
     !currentOnly || node.memberSessionIds.includes(model.activeSessionId);
@@ -1125,7 +1162,7 @@ export function renderUnifiedTreeRows(
     const colAnsi = laneColor(colorIdx);
     const isBranchPoint = node.children.length > 1;
 
-    // Choose glyph (all width-1 monospace Unicode)
+    // High-visibility solid/ASCII width-1 glyphs (avoids faint hollow ○/◦/◇ on non-HiDPI/WSL terminals)
     let glyphPlain: string;
     let glyphAnsi: string;
     if (node.isActive && isBranchPoint) {
@@ -1135,44 +1172,60 @@ export function renderUnifiedTreeRows(
       glyphPlain = "●";
       glyphAnsi = `${BOLD}${GREEN}●${RESET}`;
     } else if (isBranchPoint) {
-      glyphPlain = "◇";
-      glyphAnsi = `${BOLD}${YELLOW}◇${RESET}`;
+      glyphPlain = "◆";
+      glyphAnsi = `${BOLD}${YELLOW}◆${RESET}`;
     } else if (node.kind === "run") {
       glyphPlain = "┆";
       glyphAnsi = `${colAnsi}┆${RESET}`;
     } else if (node.isSessionTip || node.isSessionStart || node.isUserMessage) {
-      glyphPlain = "○";
-      glyphAnsi = `${colAnsi}○${RESET}`;
+      glyphPlain = "*";
+      glyphAnsi = `${BOLD}${colAnsi}*${RESET}`;
     } else {
-      glyphPlain = "◦";
-      glyphAnsi = `${DIM}${colAnsi}◦${RESET}`;
+      glyphPlain = "•";
+      glyphAnsi = `${colAnsi}•${RESET}`;
     }
 
-    // Build prefix rails for lanes 0..lane-1
+    // Build prefix rails capped to `maxLanes` so deeply nested forks stay compact horizontally.
+    // When `lane >= maxLanes`, outer lanes collapse into a 2-col `» ` fold marker.
     let graphPlain = "";
     let graphAnsi = "";
-    for (let k = 0; k < lane; k++) {
-      const kColor = laneColor(activeLaneColors[k] ?? 0);
-      graphPlain += "│ ";
-      graphAnsi += `${kColor}│${RESET} `;
+    let visualLane = lane;
+    if (lane < maxLanes) {
+      for (let k = 0; k < lane; k++) {
+        const kColor = laneColor(activeLaneColors[k] ?? 0);
+        graphPlain += "│ ";
+        graphAnsi += `${kColor}│${RESET} `;
+      }
+    } else {
+      visualLane = maxLanes - 1;
+      graphPlain += "» ";
+      graphAnsi += `${DIM}»${RESET} `;
+      const startLane = lane - (maxLanes - 2);
+      for (let k = startLane; k < lane; k++) {
+        const kColor = laneColor(activeLaneColors[k] ?? 0);
+        graphPlain += "│ ";
+        graphAnsi += `${kColor}│${RESET} `;
+      }
     }
     graphPlain += glyphPlain;
     graphAnsi += glyphAnsi;
 
-    // Prepare secondary lane colors & branch-out connectors on this row
+    // Prepare secondary lane colors & capped branch-out connectors on this row
     const secondaries = node.children.slice(1);
     const secondaryColors: number[] = [];
     if (secondaries.length > 0) {
       for (let j = 0; j < secondaries.length; j++) {
-        const sc = chooseColorForChild(secondaries[j]!, colorIdx, j);
-        secondaryColors.push(sc);
-        const scAnsi = laneColor(sc);
-        const seg = j === secondaries.length - 1 ? "─╮" : "─┬";
+        secondaryColors.push(chooseColorForChild(secondaries[j]!, colorIdx, j));
+      }
+      const maxConnectors = Math.max(1, maxLanes - visualLane);
+      const drawnCount = Math.min(secondaries.length, maxConnectors);
+      for (let j = 0; j < drawnCount; j++) {
+        const scAnsi = laneColor(secondaryColors[j]!);
+        const seg = j === drawnCount - 1 ? "─╮" : "─┬";
         graphPlain += seg;
         graphAnsi += `${scAnsi}${seg}${RESET}`;
       }
     }
-
     const sessMeta = model.sessionsById[node.sessionId];
     rows.push({
       key: node.key,
@@ -1235,18 +1288,22 @@ export function renderUnifiedTreeRows(
   return rows;
 }
 
-export function getTreeViewModeLabel(mode: TreeViewMode, sessionCount: number): string {
-  if (sessionCount <= 1) {
-    return mode === "family-compact" ? "Compact" : "Full";
-  }
-  switch (mode) {
-    case "family-compact":
-      return "Family · Compact";
-    case "family-expanded":
-      return "Family · Expanded";
-    case "current-full":
-      return "Session · Full";
-  }
+export function getTreeViewModeLabel(
+  mode: TreeViewMode,
+  sessionCount: number,
+  showAll = false,
+): string {
+  const base =
+    sessionCount <= 1
+      ? mode === "family-compact"
+        ? "Compact"
+        : "Full"
+      : mode === "family-compact"
+        ? "Family · Compact"
+        : mode === "family-expanded"
+          ? "Family · Expanded"
+          : "Session · Full";
+  return showAll ? `${base} +raw` : base;
 }
 
 export function nextTreeViewMode(mode: TreeViewMode, sessionCount: number): TreeViewMode {
@@ -1263,16 +1320,45 @@ export function nextTreeViewMode(mode: TreeViewMode, sessionCount: number): Tree
   }
 }
 
-export function formatTreePrompt(mode: TreeViewMode, sessionCount: number): string {
-  return `tree [${getTreeViewModeLabel(mode, sessionCount)}]> `;
+export function formatTreePrompt(
+  mode: TreeViewMode,
+  sessionCount: number,
+  showAll = false,
+): string {
+  return `tree [${getTreeViewModeLabel(mode, sessionCount, showAll)}]> `;
 }
 
-export function formatTreeHeader(sessionCount: number): string {
-  const familyHint =
-    sessionCount > 1
-      ? `● HEAD · ${sessionCount} sessions in family`
-      : "● HEAD";
-  return `${familyHint}  |  Enter: switch/expand  ·  Tab: expand run  ·  Ctrl-G: view mode  ·  Ctrl-F: rewind new  ·  Ctrl-B: summarize  ·  Ctrl-L: label  ·  Ctrl-O: :tui`;
+export function formatTreeHeader(
+  sessionCount: number,
+  opts: { showAll?: boolean; maxWidth?: number; useColor?: boolean } = {},
+): string {
+  const useColor = opts.useColor ?? true;
+  const statusParts: string[] = [
+    useColor ? `${BOLD}${GREEN}●${RESET} HEAD` : "● HEAD",
+  ];
+  if (sessionCount > 1) {
+    statusParts.push(`${sessionCount} sessions`);
+  }
+  if (opts.showAll) {
+    statusParts.push(useColor ? `${YELLOW}+raw tools/meta${RESET}` : "+raw tools/meta");
+  }
+  const statusLine = statusParts.join(useColor ? ` ${DIM}·${RESET} ` : " · ");
+  return formatFzfHeader(
+    statusLine,
+    [
+      ["Enter", "switch/attach"],
+      ["Tab", "expand"],
+      ["^G", "mode"],
+      ["^F", "rewind"],
+      ["^B", "sum"],
+      ["^L", "label"],
+      ["^O", "tui"],
+    ],
+    {
+      maxWidth: opts.maxWidth ?? getFzfPaneWidth(52),
+      useColor,
+    },
+  );
 }
 
 export function formatGraphRow(
@@ -1304,7 +1390,9 @@ export function formatGraphRow(
   }
 
   if (row.forkMeta) {
-    const tag = `[${row.forkMeta.kind}]`;
+    const tag = row.forkMeta.viaMissingParentId
+      ? `[${row.forkMeta.kind}*]`
+      : `[${row.forkMeta.kind}]`;
     parts.push(useColor ? `${DIM}${sessColor}${tag}${RESET}` : tag);
   }
 
@@ -1414,7 +1502,7 @@ export function formatGraphPreview(
   if (row.isBranchPoint) {
     meta.push(
       useColor
-        ? `${YELLOW}◇ branch point (${row.childKeys.length})${RESET}`
+        ? `${YELLOW}◆ branch point (${row.childKeys.length})${RESET}`
         : `branch point (${row.childKeys.length})`,
     );
   }
@@ -1426,7 +1514,15 @@ export function formatGraphPreview(
 
   if (multiSession && sess) {
     const lineage: string[] = [];
-    if (sess.parentSessionId) {
+    if (row.forkMeta?.viaMissingParentId) {
+      const rel = sess.parentSessionKind === "rewind" ? "Rewound" : "Forked";
+      const bp = row.forkMeta.branchPointEntryId
+        ? ` @ ${row.forkMeta.branchPointEntryId.slice(0, 8)}`
+        : "";
+      lineage.push(
+        `${rel} via deleted ${row.forkMeta.viaMissingParentId.slice(0, 8)} → ${row.forkMeta.fromSessionId.slice(0, 8)}${bp}`,
+      );
+    } else if (sess.parentSessionId) {
       const rel = sess.parentSessionKind === "rewind" ? "Rewound" : "Forked";
       const bp = row.forkMeta?.branchPointEntryId
         ? ` @ ${row.forkMeta.branchPointEntryId.slice(0, 8)}`

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "../src/fzf.ts";
 import {
   discoverSessionFamily,
   normalizeParentSessionId,
@@ -13,6 +14,7 @@ import {
   formatGraphFzfLines,
   formatGraphPreview,
   formatGraphRow,
+  formatTreeHeader,
   formatTreePrompt,
   nextTreeViewMode,
   overlayRpcTree,
@@ -281,24 +283,23 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(rootRun.entryCount).toBe(3); // u1, a1, u2
     expect(rootRun.graphPlain).toContain("┆");
 
-    // Branch point a2 shows ◇─╮ connector; a3 has 3 children (u4, u4alt, u4f) so shows ◇─┬─╮!
+    // Branch point a2 shows ◆─╮ connector; a3 has 3 children (u4, u4alt, u4f) so shows ◆─┬─╮!
     const a2Row = compactRows.find((r) => r.key === `${fx.rootId}:a2`)!;
     expect(a2Row.isBranchPoint).toBe(true);
-    expect(a2Row.graphPlain).toBe("◇─╮");
+    expect(a2Row.graphPlain).toBe("◆─╮");
 
     const a3Row = compactRows.find((r) => r.key === `${fx.rootId}:a3`)!;
     expect(a3Row.isBranchPoint).toBe(true);
-    expect(a3Row.graphPlain).toBe("◇─┬─╮");
+    expect(a3Row.graphPlain).toBe("◆─┬─╮");
 
     // Active HEAD a4r has ● glyph on lane 1 (with trunk │ on lane 0)
     const headRow = compactRows.find((r) => r.isActive)!;
     expect(headRow.key).toBe(`${fx.rewindId}:a4r`);
     expect(headRow.graphPlain).toBe("│ ●");
 
-    // Grandchild synthetic tip sits on lane 2 while lanes 0 and 1 continue vertically
+    // Grandchild synthetic tip uses high-visibility * on lane 2 while lanes 0 and 1 continue vertically
     const grandRow = compactRows.find((r) => r.key === `${fx.grandEmptyId}:__tip__`)!;
-    expect(grandRow.graphPlain).toBe("│ │ ○");
-
+    expect(grandRow.graphPlain).toBe("│ │ *");
     // Expanding rootRun reveals u1, a1, u2 tagged with sourceRunId
     const expandedRunRows = renderUnifiedTreeRows(model, {
       mode: "family-compact",
@@ -416,5 +417,152 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(overlaid.labels["u1"]).toBe("live-root");
     expect(overlaid.parentSessionId).toBe(fx.rootId);
     expect(overlaid.parentSessionKind).toBe("rewind");
+  });
+
+  test("line-1 title + line-2 session header (omp v19 format) and deleted middle session (aa -> deleted bb -> cc) stitch cleanly", () => {
+    const agentDir = makeTempDir("omp-zsh-tree-deleted-mid-");
+    const projDir = join(agentDir, "sessions", "--workspace--");
+    mkdirSync(projDir, { recursive: true });
+
+    const aaId = "aaaa1111-0000-4000-8000-000000000001";
+    const deletedBbId = "bbbb2222-0000-4000-8000-000000000002";
+    const ccId = "cccc3333-0000-4000-8000-000000000003";
+    const ddId = "dddd4444-0000-4000-8000-000000000004";
+
+    const aaFile = join(projDir, `2026-11-29T01-00-00-000Z_${aaId}.jsonl`);
+    const ccFile = join(projDir, `2026-11-29T03-00-00-000Z_${ccId}.jsonl`);
+    const ddFile = join(projDir, `2026-11-29T04-00-00-000Z_${ddId}.jsonl`);
+
+    // Real omp v19 format: line 1 is {"type":"title",...}, line 2 is {"type":"session",...}
+    writeJsonl(aaFile, [
+      { type: "title", title: "Root Session AA" },
+      { type: "session", version: 3, id: aaId, cwd: "/workspace", timestamp: "2026-11-29T01:00:00.000Z" },
+      userMsg("e1", null, "root prompt", "2026-11-29T01:01:00.000Z"),
+      asstMsg("e2", "e1", "root reply", "2026-11-29T01:02:00.000Z"),
+      userMsg("e3a", "e2", "continue on AA", "2026-11-29T01:03:00.000Z"),
+    ]);
+
+    // cc forked from deletedBbId (NOT on disk), retaining copied prefix e1 -> e2
+    writeJsonl(ccFile, [
+      { type: "title", title: "Grandchild CC" },
+      {
+        type: "session",
+        version: 3,
+        id: ccId,
+        cwd: "/workspace",
+        timestamp: "2026-11-29T03:00:00.000Z",
+        parentSession: deletedBbId,
+        providerPromptCacheKey: deletedBbId,
+      },
+      userMsg("e1", null, "root prompt", "2026-11-29T01:01:00.000Z"),
+      asstMsg("e2", "e1", "root reply", "2026-11-29T01:02:00.000Z"),
+      userMsg("e3c", "e2", "diverged in CC after BB deleted", "2026-11-29T03:01:00.000Z"),
+    ]);
+
+    // dd rewound directly from cc via absolute path (line 2 session header)
+    writeJsonl(ddFile, [
+      { type: "title", title: "Great-grandchild DD" },
+      {
+        type: "session",
+        version: 3,
+        id: ddId,
+        cwd: "/workspace",
+        timestamp: "2026-11-29T04:00:00.000Z",
+        parentSession: ccFile,
+      },
+      userMsg("e1", null, "root prompt", "2026-11-29T01:01:00.000Z"),
+      asstMsg("e2", "e1", "root reply", "2026-11-29T01:02:00.000Z"),
+      userMsg("e3c", "e2", "diverged in CC after BB deleted", "2026-11-29T03:01:00.000Z"),
+      userMsg("e4d", "e3c", "branch DD", "2026-11-29T04:01:00.000Z"),
+    ]);
+
+    const hdrCc = readSessionHeader(ccFile);
+    expect(hdrCc?.id).toBe(ccId);
+    expect(hdrCc?.parentSessionId).toBe(deletedBbId);
+    expect(hdrCc?.firstMessageId).toBe("e1");
+
+    // Discovering from AA, CC, or DD reunites all 3 despite BB being deleted
+    for (const seed of [aaId, ccId, ddId]) {
+      const fam = discoverSessionFamily(seed, { agentDir });
+      expect(fam.map((s) => s.id)).toEqual([aaId, ccId, ddId]);
+    }
+
+    const fam = discoverSessionFamily(ccId, { agentDir });
+    const parsed = fam.map((h) => parseSessionFileTree(h.file, h)!);
+    const model = buildUnifiedTreeModel(parsed, ccId);
+
+    // CC stitched cleanly onto AA at e2 with viaMissingParentId recorded
+    const e3cNode = model.nodesByKey[`${ccId}:e3c`];
+    expect(e3cNode?.parentKey).toBe(`${aaId}:e2`);
+    expect(e3cNode?.forkMeta).toEqual({
+      fromSessionId: aaId,
+      toSessionId: ccId,
+      kind: "fork",
+      branchPointEntryId: "e2",
+      viaMissingParentId: deletedBbId,
+    });
+
+    const rows = renderUnifiedTreeRows(model, { mode: "family-compact" });
+    const ccRow = rows.find((r) => r.key === `${ccId}:e3c`)!;
+    expect(formatGraphRow(ccRow, 6, { useColor: false, multiSession: true })).toContain("[fork*]");
+    expect(formatGraphPreview(ccRow, model, false)).toContain("via deleted bbbb2222");
+  });
+
+  test("deeply nested forks and wide branch hubs cap horizontal rail width gracefully", () => {
+    const agentDir = makeTempDir("omp-zsh-tree-wide-");
+    const projDir = join(agentDir, "sessions", "--wide--");
+    mkdirSync(projDir, { recursive: true });
+
+    const rootId = "0000root-0000-4000-8000-000000000000";
+    const rootFile = join(projDir, `2026-11-29T00-00-00-000Z_${rootId}.jsonl`);
+    // Root with 6 sibling branches off u1, plus nested depth-6 forks
+    const entries: Array<Record<string, unknown>> = [
+      { type: "title", title: "Wide hub" },
+      { type: "session", version: 3, id: rootId, cwd: "/wide", timestamp: "2026-11-29T00:00:00.000Z" },
+      userMsg("u1", null, "hub root", "2026-11-29T00:01:00.000Z"),
+      userMsg("t0", "u1", "trunk continuation", "2026-11-29T00:02:00.000Z"),
+    ];
+    for (let i = 1; i <= 6; i++) {
+      entries.push(userMsg(`b${i}`, "u1", `hub branch ${i}`, `2026-11-29T00:0${i + 2}:00.000Z`));
+    }
+    // Add nested chain of 6 forks off b6
+    let parent = "b6";
+    for (let d = 1; d <= 6; d++) {
+      entries.push(userMsg(`d${d}a`, parent, `depth ${d} trunk`, `2026-11-29T01:0${d}:00.000Z`));
+      entries.push(userMsg(`d${d}b`, parent, `depth ${d} side`, `2026-11-29T01:1${d}:00.000Z`));
+      parent = `d${d}b`;
+    }
+    writeJsonl(rootFile, entries);
+
+    const parsed = parseSessionFileTree(rootFile)!;
+    const model = buildUnifiedTreeModel([parsed], rootId);
+    const rows = renderUnifiedTreeRows(model, { mode: "family-expanded", maxLanes: 4 });
+
+    // Max rail width stays strictly bounded even with 6-way hub + depth-6 nested forks
+    const maxWidth = Math.max(...rows.map((r) => r.graphWidth));
+    expect(maxWidth).toBeLessThanOrEqual(11);
+    expect(rows.some((r) => r.graphPlain.startsWith("» "))).toBe(true);
+  });
+
+  test("formatFzfHeader wraps key hints to narrow pane widths and formatTreePrompt shows +raw", () => {
+    const hdr = formatTreeHeader(5, { showAll: true, maxWidth: 46, useColor: false });
+    const lines = hdr.split("\n");
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    expect(lines[0]).toContain("5 sessions");
+    expect(lines[0]).toContain("+raw tools/meta");
+    for (const hintLine of lines.slice(1)) {
+      expect(hintLine.length).toBeLessThanOrEqual(46);
+    }
+    expect(hdr).toContain("^G mode");
+    expect(hdr).toContain("^F rewind");
+    expect(hdr).toContain("^B sum");
+    expect(hdr).toContain("^L label");
+    expect(hdr).toContain("^O tui");
+
+    expect(formatTreePrompt("family-compact", 3, true)).toBe("tree [Family · Compact +raw]> ");
+    expect(formatFzfHeader(null, [["Enter", "select"], ["^G", "mode"], ["^F", "rewind"], ["^O", "tui"]], { maxWidth: 30, useColor: false }).split("\n").length).toBeGreaterThan(1);
+    expect(getFzfPreviewWindow(52, 85)).toBe("down:45%:wrap");
+    expect(getFzfPreviewWindow(52, 120)).toBe("right:52%:wrap");
+    expect(getFzfPaneWidth(52, 120)).toBeLessThan(60);
   });
 });
