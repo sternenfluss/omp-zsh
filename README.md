@@ -6,7 +6,7 @@ Zsh inline `:` command integration and session-aware Starship prompt indicator f
 - **Shell-scoped sessions:** Every new Zsh shell starts clean; the first `: <prompt>` creates a fresh `omp` session and subsequent `:` prompts in that shell continue only that session (`--resume <session-id>`).
 - **Interactive model switching:** Fuzzy-search configured and recently used models via `fzf` (`:model`), with live thinking-effort selection (`Ctrl-T`), full catalog toggle (`Ctrl-A`), and `:effort` shorthand (`:model :medium`).
 - **Interactive session management:** Browse, search, preview, attach, continue, or open sessions in TUI directly from the shell (`:sessions`, `:resume`, `:continue`).
-- **Rich Starship prompt indicator:** Inverted `OMP` pill badge with live context tokens, cumulative session cost, active model, and a height-stepped solid-block thinking-effort meter (`▁▂▃▄▅▆▇█`) when in a session, plus a muted default badge when idle.
+- **Rich Starship prompt indicator:** Bright magenta-violet `π` icon with live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped solid-block thinking-effort meter (`▁▂▃▄▅▆▇█`) when in a session, plus a muted default indicator when idle.
 - **Dedicated Zsh syntax highlighting:** Overrides `zsh-syntax-highlighting` on lines starting with `:` so natural-language prompts (`: ...`) are not marked as shell syntax errors, `@file` mentions and `` `inline code` `` are highlighted, and valid `:<cmd>` / `:/<cmd>` commands highlight cleanly (unknown commands show in red).
 - **Clean prompt line & styled streaming output:** Keeps `: <prompt>` intact on screen and in Zsh history; streams dim-grey `Working...` / `Thinking...` spinner, dim tool traces, Markdown formatting, and `bat`-backed code highlighting.
 
@@ -108,6 +108,7 @@ All `omp-zsh` highlight rules can be customized via `ZSH_HIGHLIGHT_STYLES`:
 - `OMP_ZSH_SHOW_THINKING=1` — stream full dimmed italic thinking blocks instead of a compact single-line `Thinking...` preview.
 - `OMP_ZSH_ALLOW_HOME=1` — pass `--allow-home` to `omp`.
 - `OMP_ZSH_PROMPT_EFFORT_LABEL=1` — show the uppercase effort label next to the solid block in Starship (e.g. `▆ HIGH`).
+- `OMP_ZSH_PROMPT_BADGE` — override the leading badge icon/text (default: `π`).
 
 ## Development
 ```sh

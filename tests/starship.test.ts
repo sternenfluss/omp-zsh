@@ -41,8 +41,8 @@ describe("omp-starship-model", () => {
         "modelRoles:\n  default: anthropic/claude-sonnet-4-5:high\n",
       );
       const out = runIndicator({ PI_CODING_AGENT_DIR: dir, TMPDIR: dir });
-      expect(out).toContain("\x1b[30;48;5;240m OMP \x1b[0m");
-      expect(stripAnsi(out)).toBe(" OMP  anthropic/claude-sonnet-4-5 ▆");
+      expect(out).toContain("\x1b[2;38;5;141mπ\x1b[0m");
+      expect(stripAnsi(out)).toBe("π anthropic/claude-sonnet-4-5 ▆");
 
       const plain = runIndicator({ PI_CODING_AGENT_DIR: dir, TMPDIR: dir }, ["--plain"]);
       expect(plain).toBe("anthropic/claude-sonnet-4-5:high");
@@ -97,16 +97,15 @@ describe("omp-starship-model", () => {
         OMP_ZSH_SESSION_FILE: sessFile,
       };
       const out = runIndicator(env);
-      expect(out).toContain("\x1b[1;30;46m OMP \x1b[0m");
-      expect(stripAnsi(out)).toBe(" OMP  11.4k $0.03  google/gemini-2.5-pro ▅");
+      expect(out).toContain("\x1b[1;38;5;171mπ\x1b[0m");
+      expect(stripAnsi(out)).toBe("π 11.4k $0.03 google/gemini-2.5-pro ▅");
 
       // Mid-session override swaps model+effort while keeping live tokens & cost
       const overridden = runIndicator({
         ...env,
         OMP_ZSH_MODEL_OVERRIDE: "openai/gpt-5:xhigh",
       });
-      expect(stripAnsi(overridden)).toBe(" OMP  11.4k $0.03  openai/gpt-5 ▇");
-
+      expect(stripAnsi(overridden)).toBe("π 11.4k $0.03 openai/gpt-5 ▇");
       // --plain mode stays backward-compatible for internal plugin callers
       expect(runIndicator(env, ["--plain"])).toBe("● google/gemini-2.5-pro:medium");
 
@@ -126,7 +125,7 @@ describe("omp-starship-model", () => {
         { flag: "a" },
       );
       const updated = runIndicator(env);
-      expect(stripAnsi(updated)).toBe(" OMP  120k $0.25  google/gemini-2.5-pro ▅");
+      expect(stripAnsi(updated)).toBe("π 120k $0.25 google/gemini-2.5-pro ▅");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -148,14 +147,35 @@ describe("omp-starship-model", () => {
         OMP_ZSH_SESSION_ID: "s1",
         OMP_ZSH_MODEL_OVERRIDE: `anthropic/claude-sonnet-4-5:${level}`,
       });
-      expect(stripAnsi(out)).toBe(` OMP  anthropic/claude-sonnet-4-5 ${glyph}`);
+      expect(stripAnsi(out)).toBe(`π anthropic/claude-sonnet-4-5 ${glyph}`);
 
       const labeled = runIndicator({
         OMP_ZSH_SESSION_ID: "s1",
         OMP_ZSH_MODEL_OVERRIDE: `anthropic/claude-sonnet-4-5:${level}`,
         OMP_ZSH_PROMPT_EFFORT_LABEL: "1",
       });
-      expect(stripAnsi(labeled)).toBe(` OMP  anthropic/claude-sonnet-4-5 ${glyph} ${label}`);
+      expect(stripAnsi(labeled)).toBe(`π anthropic/claude-sonnet-4-5 ${glyph} ${label}`);
     }
+  });
+
+  test("assigns deterministic provider-keyed palette colors to active models", () => {
+    const a1 = runIndicator({
+      OMP_ZSH_SESSION_ID: "s1",
+      OMP_ZSH_MODEL_OVERRIDE: "anthropic/claude-sonnet-4-5:high",
+    });
+    const a2 = runIndicator({
+      OMP_ZSH_SESSION_ID: "s1",
+      OMP_ZSH_MODEL_OVERRIDE: "anthropic/claude-opus-4-5:high",
+    });
+    const g1 = runIndicator({
+      OMP_ZSH_SESSION_ID: "s1",
+      OMP_ZSH_MODEL_OVERRIDE: "google/gemini-2.5-pro:high",
+    });
+    const colorOf = (s: string) => s.match(/\x1b\[2;38;5;(\d+)m/)?.[1];
+    expect(colorOf(a1)).toBeDefined();
+    // Same provider gets identical color across different models
+    expect(colorOf(a1)).toBe(colorOf(a2));
+    // Different provider gets a different palette color
+    expect(colorOf(a1)).not.toBe(colorOf(g1));
   });
 });
