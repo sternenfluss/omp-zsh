@@ -1,0 +1,813 @@
+#!/usr/bin/env bun
+import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { getAgentDir } from "./session.ts";
+
+type Dict = Record<string, unknown>;
+
+function record(value: unknown): Dict | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Dict)
+    : undefined;
+}
+
+function text(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+}
+
+function parseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+const BOLD = "\x1b[1m";
+const CYAN = "\x1b[36m";
+const DIM = "\x1b[2;38;5;245m";
+const GREEN = "\x1b[32m";
+const RESET = "\x1b[0m";
+
+function paint(value: string, style: string, useColor: boolean): string {
+  return useColor ? `${style}${value}${RESET}` : value;
+}
+
+function display(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
+}
+
+function row(name: string, width: number, details: string, useColor: boolean): string {
+  return `${paint(display(name).padEnd(width), BOLD, useColor)}  ${paint(display(details), DIM, useColor)}`;
+}
+
+function detailPreview(
+  title: string,
+  fields: [string, string | number | undefined][],
+  useColor: boolean,
+): string {
+  const lines = [paint(display(title), BOLD + CYAN, useColor), ""];
+  for (const [label, value] of fields) {
+    if (value !== undefined) {
+      lines.push(`${paint(display(label) + ":", BOLD, useColor)} ${display(String(value))}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export interface ModelPresetEntry {
+  name: string;
+  scope: "project" | "global";
+  modelRoles: Record<string, string>;
+  defaultThinkingLevel?: string;
+  active: boolean;
+}
+
+function readConfig(dir: string): Dict {
+  for (const filename of ["config.yml", "config.yaml"]) {
+    try {
+      const parsed = record(Bun.YAML.parse(readFileSync(join(dir, filename), "utf8")));
+      if (parsed) return parsed;
+    } catch {
+      // A missing or malformed config does not prevent the other scope from loading.
+    }
+  }
+  return {};
+}
+
+function modelRoles(value: unknown): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(record(value) ?? {}).filter((pair): pair is [string, string] =>
+      typeof pair[1] === "string" && pair[1].trim().length > 0,
+    ),
+  );
+}
+
+export function loadModelPresets(cwd: string, agentDir = getAgentDir()): {
+  presets: ModelPresetEntry[];
+  currentRoles: Record<string, string>;
+  currentThinking?: string;
+} {
+  const global = readConfig(agentDir);
+  const project = readConfig(join(cwd, ".omp"));
+  const currentRoles = modelRoles({ ...record(global.modelRoles), ...record(project.modelRoles) });
+  const currentThinking = text(project.defaultThinkingLevel, global.defaultThinkingLevel);
+  const currentRoleCount = Object.keys(currentRoles).length;
+  const byName = new Map<string, ModelPresetEntry>();
+  for (const [scope, config] of [["global", global], ["project", project]] as const) {
+    for (const [name, raw] of Object.entries(record(config.modelPresets) ?? {})) {
+      const preset = record(raw);
+      const roleConfig = record(preset?.modelRoles);
+      if (!preset || !roleConfig) continue;
+      const roles = modelRoles(roleConfig);
+      if (Object.keys(roles).length !== Object.keys(roleConfig).length) continue;
+      const defaultThinkingLevel = text(preset.defaultThinkingLevel);
+      const entries = Object.entries(roles);
+      byName.set(name, {
+        name,
+        scope,
+        modelRoles: roles,
+        defaultThinkingLevel,
+        active: defaultThinkingLevel === currentThinking && entries.length === currentRoleCount
+          && entries.every(([role, model]) => Object.hasOwn(currentRoles, role) && currentRoles[role] === model),
+      });
+    }
+  }
+  return {
+    presets: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    currentRoles,
+    currentThinking,
+  };
+}
+
+export function formatPresetRow(entry: ModelPresetEntry, nameWidth: number, useColor = true): string {
+  const marker = entry.active ? paint("*", GREEN, useColor) : " ";
+  const details = [entry.scope, entry.modelRoles.default, entry.defaultThinkingLevel].filter(Boolean).join(" · ");
+  return `${marker} ${row(entry.name, nameWidth, details, useColor)}`;
+}
+
+export function formatPresetPreview(entry: ModelPresetEntry, useColor = true): string {
+  return detailPreview(entry.name, [
+    ["Scope", entry.scope],
+    ["Active", entry.active ? "yes" : "no"],
+    ["Default thinking", entry.defaultThinkingLevel],
+    ...Object.entries(entry.modelRoles),
+  ], useColor);
+}
+
+export interface SshHostEntry {
+  name: string;
+  scope: "project" | "user";
+  host: string;
+  user?: string;
+  port?: number;
+  identityFile?: string;
+  description?: string;
+  compat?: boolean;
+}
+
+export function parseSshListJson(raw: string): SshHostEntry[] {
+  const doc = parseJson(raw);
+  const entries: SshHostEntry[] = [];
+  function add(value: unknown, nameHint?: string, scopeHint?: SshHostEntry["scope"]): void {
+    const host = record(value);
+    if (!host) return;
+    const name = text(nameHint, host.name, host.id, host.alias);
+    const address = text(host.host, host.hostname, host.address);
+    if (!name || !address) return;
+    const port = typeof host.port === "number" ? host.port : Number(text(host.port));
+    entries.push({
+      name,
+      scope: scopeHint ?? (host.scope === "project" ? "project" : "user"),
+      host: address,
+      user: text(host.user, host.username),
+      port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : undefined,
+      identityFile: text(host.identityFile, host.identityKey, host.keyPath, host.key),
+      description: text(host.description, host.desc),
+      compat: typeof host.compat === "boolean" ? host.compat : undefined,
+    });
+  }
+  if (Array.isArray(doc)) {
+    for (const value of doc) add(value);
+  } else {
+    const grouped = record(doc);
+    for (const scope of ["project", "user"] as const) {
+      for (const [name, value] of Object.entries(record(grouped?.[scope]) ?? {})) add(value, name, scope);
+    }
+  }
+  return entries;
+}
+
+export function formatSshHostRow(entry: SshHostEntry, nameWidth: number, useColor = true): string {
+  const host = entry.port && entry.host.includes(":") ? `[${entry.host}]` : entry.host;
+  const address = `${entry.user ? `${entry.user}@` : ""}${host}${entry.port ? `:${entry.port}` : ""}`;
+  return row(entry.name, nameWidth, [entry.scope, address, entry.description].filter(Boolean).join(" · "), useColor);
+}
+
+export function formatSshHostPreview(entry: SshHostEntry, useColor = true): string {
+  return detailPreview(entry.name, [
+    ["Scope", entry.scope], ["Host", entry.host], ["User", entry.user], ["Port", entry.port],
+    ["Identity file", entry.identityFile], ["Description", entry.description],
+    ["Compatibility mode", entry.compat === undefined ? undefined : entry.compat ? "yes" : "no"],
+  ], useColor);
+}
+
+export interface PluginEntry {
+  id: string;
+  name: string;
+  version?: string;
+  enabled?: boolean;
+  scope?: string;
+  source?: string;
+  features: string[];
+  description?: string;
+  path?: string;
+}
+
+function featureNames(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.flatMap((value) => {
+      const obj = record(value);
+      const name = text(value, obj?.name, obj?.id);
+      return name ? [name] : [];
+    });
+  }
+  const features = record(raw);
+  if (features) return Object.keys(features);
+  return typeof raw === "string" ? [raw] : [];
+}
+
+export function parsePluginListJson(raw: string): PluginEntry[] {
+  const doc = parseJson(raw);
+  const entries: PluginEntry[] = [];
+  function add(list: unknown, sourceHint?: string): void {
+    if (!Array.isArray(list)) return;
+    for (const value of list) {
+      const plugin = record(value);
+      if (!plugin) continue;
+      const id = text(plugin.id, plugin.name, plugin.package);
+      if (!id) continue;
+      const manifest = record(plugin.manifest);
+      const installation = Array.isArray(plugin.entries) ? record(plugin.entries[0]) : undefined;
+      const enabled = plugin.enabled ?? installation?.enabled;
+      entries.push({
+        id,
+        name: text(plugin.name) ?? id,
+        version: text(plugin.version, installation?.version),
+        enabled: typeof enabled === "boolean" ? enabled
+          : typeof plugin.disabled === "boolean" ? !plugin.disabled : undefined,
+        scope: text(plugin.scope),
+        source: text(plugin.source, sourceHint),
+        features: featureNames(plugin.features ?? manifest?.features ?? plugin.enabledFeatures),
+        description: text(plugin.description, manifest?.description, installation?.description),
+        path: text(plugin.path, plugin.installPath, installation?.installPath, installation?.path),
+      });
+    }
+  }
+  if (Array.isArray(doc)) {
+    add(doc);
+  } else {
+    const grouped = record(doc);
+    add(grouped?.npm, "npm");
+    add(grouped?.marketplace, "marketplace");
+  }
+  return entries;
+}
+
+export function formatPluginRow(entry: PluginEntry, nameWidth: number, useColor = true): string {
+  const status = entry.enabled === undefined ? undefined : entry.enabled ? "enabled" : "disabled";
+  return row(entry.name, nameWidth, [entry.version, status, entry.scope, entry.source]
+    .filter(Boolean).join(" · "), useColor);
+}
+
+export function formatPluginPreview(entry: PluginEntry, useColor = true): string {
+  const status = entry.enabled === undefined ? undefined : entry.enabled ? "enabled" : "disabled";
+  return detailPreview(entry.name, [
+    ["ID", entry.id === entry.name ? undefined : entry.id],
+    ["Version", entry.version], ["Status", status], ["Scope", entry.scope],
+    ["Source", entry.source], ["Features", entry.features.length ? entry.features.join(", ") : undefined],
+    ["Path", entry.path], ["Description", entry.description],
+  ], useColor);
+}
+
+export interface SkillEntry {
+  id: string;
+  name: string;
+  spec: string;
+  version?: string;
+  scope?: string;
+  source?: string;
+  description?: string;
+  path?: string;
+}
+
+export function parseSkillListJson(raw: string): SkillEntry[] {
+  const doc = parseJson(raw);
+  const grouped = record(doc);
+  const list = Array.isArray(doc) ? doc : [grouped?.skills, grouped?.results, grouped?.items, grouped?.hits].find(Array.isArray);
+  if (!list) return [];
+  const entries: SkillEntry[] = [];
+  for (const value of list) {
+    const skill = record(value);
+    if (!skill) continue;
+    const name = text(skill.name, skill.slug);
+    const source = text(skill.source);
+    const path = text(skill.path, skill.filePath, skill.installPath);
+    // Native discovery reports the Skillshare store path, not the registry ID.
+    const [, owner, pkg, storedVersion] = source?.startsWith("skillshare:")
+      ? path?.match(/(?:^|\/)(@[^/]+)\/([^/@]+)\/([^/]+)\/SKILL\.md$/) ?? [] : [];
+    const scope = text(skill.scope);
+    const installScope = source?.match(/:(project|user)$/)?.[1];
+    const scopedName = name && scope && scope !== "project" && scope !== "user" && scope !== "global"
+      && !name.startsWith("@") ? `@${scope.replace(/^@/, "")}/${name}` : name;
+    const packageId = owner ? `${owner}/${pkg}` : text(skill.package, skill.packageName, scopedName);
+    const id = text(skill.id, packageId, skill.spec);
+    if (!id) continue;
+    entries.push({
+      id,
+      name: name ?? id,
+      spec: text(skill.spec, skill.package, skill.packageName) ?? (packageId?.startsWith("@") ? packageId : id),
+      version: text(skill.version, skill.latestVersion, skill.installedVersion, storedVersion),
+      scope: text(skill.installScope, installScope, scope),
+      source,
+      description: text(skill.description, skill.summary),
+      path,
+    });
+  }
+  return entries;
+}
+
+export function formatSkillRow(entry: SkillEntry, nameWidth: number, useColor = true): string {
+  return row(entry.name, nameWidth, [entry.version, entry.scope, entry.description].filter(Boolean).join(" · "), useColor);
+}
+
+export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
+  return detailPreview(entry.name, [
+    ["Spec", entry.spec], ["Version", entry.version], ["Scope", entry.scope],
+    ["Source", entry.source], ["Path", entry.path], ["Description", entry.description],
+  ], useColor);
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function normalizeDirList(dirs: string[], cwd = process.cwd()): string[] {
+  const unique = new Set<string>();
+  for (const dir of dirs) {
+    if (dir.trim()) unique.add(resolve(cwd, dir));
+  }
+  return [...unique];
+}
+
+export function formatDirShellArray(dirs: string[]): string {
+  return `OMP_ZSH_EXTRA_DIRS=( ${dirs.map((dir) => `${shellQuote(dir)} `).join("")})`;
+}
+
+const USE_COLOR = process.env.NO_COLOR === undefined;
+const SELF = import.meta.path;
+const RPC = join(import.meta.dir, "rpc-cmd.ts");
+
+function fail(message: string): number {
+  console.error(message);
+  return 1;
+}
+
+function run(command: string, args: string[], cwd?: string): number {
+  const result = spawnSync(command, args, { cwd, stdio: "inherit" });
+  if (result.error) return fail(`${command}: ${result.error.message}`);
+  return result.status ?? (result.signal === "SIGINT" ? 130 : 1);
+}
+
+function omp(...args: string[]): number {
+  return run("omp", args);
+}
+
+function hasPicker(): boolean {
+  return Boolean(process.stderr.isTTY && Bun.which("fzf"));
+}
+
+function ompJson(args: string[]): string | number {
+  const result = spawnSync("omp", [...args, "--json"], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+  });
+  if (result.error) return fail(`omp: ${result.error.message}`);
+  return result.status === 0 ? result.stdout : (result.status ?? 1);
+}
+
+function ask(question: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync("/dev/tty", "r+");
+  } catch {
+    fail("No controlling terminal available.");
+    return;
+  }
+  try {
+    writeSync(fd, question);
+    const buffer = Buffer.allocUnsafe(4096);
+    const length = readSync(fd, buffer, 0, buffer.length, null);
+    return length ? buffer.toString("utf8", 0, length).trim() : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function confirm(question: string): boolean {
+  return /^y(?:es)?$/i.test(ask(`${question} [y/N] `) ?? "");
+}
+
+interface PickerOptions {
+  prompt: string;
+  header?: string;
+  expect?: string;
+  preview: string;
+  query?: string;
+  cwd?: string;
+}
+
+function pick<T>(
+  items: T[],
+  format: (entry: T) => string,
+  { prompt, header, expect, preview, query, cwd }: PickerOptions,
+): { action: string; entry?: T } | undefined {
+  const dir = mkdtempSync(join(tmpdir(), "omp-zsh-pickers-"));
+  const dataFile = join(dir, "items.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(items));
+    const args = [
+      "--ansi", "--layout=reverse", "--height=75%", "--border=rounded", "--no-multi",
+      "--delimiter=\t", "--with-nth=2..", `--prompt=${prompt}`,
+      `--preview=bun ${shellQuote(SELF)} ${preview} ${shellQuote(dataFile)} {1} --index`,
+      "--preview-window=right:52%:wrap",
+    ];
+    if (header) args.push(`--header=${header}`);
+    if (expect) args.push(`--expect=${expect}`);
+    if (query) args.push(`--query=${query}`);
+    const input = items.map((entry, index) => `${index}\t${format(entry)}\n`).join("");
+    const result = spawnSync("fzf", args, { cwd, input, encoding: "utf8", stdio: ["pipe", "pipe", "inherit"] });
+    if (result.error) {
+      fail(`fzf: ${result.error.message}`);
+      return;
+    }
+    if (result.status !== 0 && result.status !== 1) return;
+    const lines = result.stdout.split("\n");
+    const action = expect ? lines.shift() ?? "" : "";
+    const index = lines[0]?.split("\t", 1)[0];
+    const entry = index && /^\d+$/.test(index) ? items[Number(index)] : undefined;
+    return { action, entry };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function width<T>(items: T[], name: (entry: T) => string): number {
+  return items.reduce((max, entry) => Math.min(26, Math.max(max, name(entry).length)), 8);
+}
+
+const NO_PRESETS = "No model presets saved. Use ':modelpreset save <name>' to create one.";
+const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
+
+function modelpreset({ args, cwd, session, stateFile }: LocalOptions): number {
+  const rpc = (args: string[]): number => run("bun", [
+    RPC, "modelpreset", ...(session ? ["--session", session] : []),
+    ...(stateFile ? ["--state-file", stateFile] : []), "--", ...args,
+  ], cwd);
+  const op = args[0];
+  if (op === "save" || op === "switch" || op === "delete") return rpc(args);
+
+  const { presets } = loadModelPresets(cwd);
+  const nameWidth = width(presets, (entry) => entry.name);
+  const format = (entry: ModelPresetEntry) => formatPresetRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY));
+  const save = (prompt: string): number => {
+    const name = ask(prompt);
+    if (!name) return 0;
+    if (!NAME.test(name)) return fail("Preset names must match [A-Za-z][A-Za-z0-9_-]*.");
+    return rpc(["save", name]);
+  };
+  if (op === "list" || !process.stderr.isTTY || (presets.length > 0 && !hasPicker())) {
+    console.log(presets.length ? presets.map(format).join("\n") : NO_PRESETS);
+    return 0;
+  }
+  if (!presets.length) return save("No saved presets yet. Enter name to save current config (or empty to cancel): ");
+
+  const choice = pick(presets, (entry) => formatPresetRow(entry, nameWidth, USE_COLOR), {
+    prompt: "preset> ",
+    header: "Enter: switch & persist  ·  Ctrl-S: save current as preset  ·  Ctrl-D: delete  ·  Esc: cancel",
+    expect: "ctrl-s,ctrl-d", preview: "preset-preview", query: args.join(" "), cwd,
+  });
+  if (choice?.action === "ctrl-s") return save("Preset name (empty to cancel): ");
+  if (!choice?.entry) return 0;
+  const { name } = choice.entry;
+  if (choice.action === "ctrl-d") {
+    return confirm(`Delete preset ${display(name)}?`) ? rpc(["delete", name]) : 0;
+  }
+  return rpc(["switch", name]);
+}
+
+const NO_SSH = "No SSH hosts configured. Use ':ssh add <name> --host <addr>' or press Ctrl-A.";
+
+function addSshHost(): number {
+  const name = ask("SSH host name (empty to cancel): ");
+  if (!name) return 0;
+  const host = ask("Host address (empty to cancel): ");
+  if (!host) return 0;
+  const user = ask("Username (optional): ");
+  if (user === undefined) return 0;
+  const port = ask("Port (optional): ");
+  if (port === undefined) return 0;
+  if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
+    return fail("SSH port must be an integer from 1 to 65535.");
+  }
+  const selectedScope = ask("Scope (project/user, default project): ");
+  if (selectedScope === undefined) return 0;
+  const scope = selectedScope || "project";
+  if (scope !== "project" && scope !== "user") return fail("SSH scope must be user or project.");
+  return omp("ssh", "add", name, `--host=${host}`, ...(user ? [`--user=${user}`] : []),
+    ...(port ? [`--port=${port}`] : []), `--scope=${scope}`);
+}
+
+function ssh(args: string[]): number {
+  if (args.length && (args[0] !== "list" || args.length > 1)) return omp("ssh", ...args);
+  const raw = ompJson(["ssh", "list"]);
+  if (typeof raw === "number") return raw;
+  const hosts = parseSshListJson(raw);
+  const nameWidth = width(hosts, (entry) => entry.name);
+  const interactive = hasPicker();
+  if (!hosts.length) {
+    console.log(paint(NO_SSH, DIM, USE_COLOR && Boolean(process.stdout.isTTY)));
+    if (!interactive) return 0;
+  }
+  if (!interactive) {
+    console.log(hosts.map((entry) => formatSshHostRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY))).join("\n"));
+    return 0;
+  }
+  const header = "Enter: show details  ·  Ctrl-A: add host  ·  Ctrl-D: remove host  ·  Esc: cancel";
+  const choice = pick(hosts, (entry) => formatSshHostRow(entry, nameWidth, USE_COLOR), {
+    prompt: "ssh> ", header: hosts.length ? header : `${paint(NO_SSH, DIM, USE_COLOR)}\n${header}`,
+    expect: "ctrl-a,ctrl-d", preview: "ssh-preview",
+  });
+  if (choice?.action === "ctrl-a") return addSshHost();
+  if (!choice?.entry) return 0;
+  const entry = choice.entry;
+  if (choice.action === "ctrl-d") {
+    return confirm(`Remove ${entry.scope} SSH host ${display(entry.name)}?`)
+      ? omp("ssh", "remove", entry.name, `--scope=${entry.scope}`) : 0;
+  }
+  console.log(formatSshHostPreview(entry, USE_COLOR && Boolean(process.stdout.isTTY)));
+  return 0;
+}
+
+function plugins(args: string[]): number {
+  if (args.length) return omp("plugin", ...args);
+  const raw = ompJson(["plugin", "list"]);
+  if (typeof raw === "number") return raw;
+  const entries = parsePluginListJson(raw);
+  if (!entries.length) {
+    console.log(paint("No plugins installed. Try ':plugins install <pkg>', ':plugins discover', or ':marketplace'.",
+      DIM, USE_COLOR && Boolean(process.stdout.isTTY)));
+    return 0;
+  }
+  const nameWidth = width(entries, (entry) => entry.name);
+  if (!hasPicker()) {
+    console.log(entries.map((entry) => formatPluginRow(entry, nameWidth, USE_COLOR && Boolean(process.stdout.isTTY))).join("\n"));
+    return 0;
+  }
+  const choice = pick(entries, (entry) => formatPluginRow(entry, nameWidth, USE_COLOR), {
+    prompt: "plugins> ",
+    header: "Enter: details  ·  Ctrl-E: enable  ·  Ctrl-D: disable  ·  Ctrl-U: upgrade  ·  Ctrl-X: uninstall  ·  Esc: cancel",
+    expect: "ctrl-e,ctrl-d,ctrl-u,ctrl-x", preview: "plugin-preview",
+  });
+  if (!choice?.entry) return 0;
+  const { entry, action } = choice;
+  const target = [entry.id];
+  if (entry.scope === "user" || entry.scope === "project") target.push(`--scope=${entry.scope}`);
+  switch (action) {
+    case "ctrl-e": return omp("plugin", "enable", ...target);
+    case "ctrl-d": return omp("plugin", "disable", ...target);
+    case "ctrl-u": return omp("plugin", "upgrade", ...target);
+    case "ctrl-x": return confirm(`Uninstall plugin ${display(entry.id)}?`)
+      ? omp("plugin", "uninstall", ...target) : 0;
+    default:
+      console.log(formatPluginPreview(entry, USE_COLOR && Boolean(process.stdout.isTTY)));
+      return 0;
+  }
+}
+
+function searchSkills(query?: string): number {
+  const term = query || ask("Search the skill registry (empty to cancel): ");
+  if (!term) return 0;
+  const raw = ompJson(["skill", "search", term]);
+  if (typeof raw === "number") return raw;
+  const entries = parseSkillListJson(raw);
+  if (!entries.length) {
+    console.log(`No skills found for ${display(JSON.stringify(term))}.`);
+    return 0;
+  }
+  const nameWidth = width(entries, (entry) => entry.name);
+  const choice = pick(entries, (entry) => formatSkillRow(entry, nameWidth, USE_COLOR), {
+    prompt: "skill search> ", header: "Enter: install  ·  Ctrl-I: info  ·  Esc: cancel",
+    expect: "ctrl-i", preview: "skill-preview",
+  });
+  if (!choice?.entry) return 0;
+  return omp("skill", choice.action === "ctrl-i" || choice.action === "tab" ? "info" : "install", choice.entry.spec);
+}
+
+function skills(args: string[]): number {
+  const op = args[0];
+  if (op === "search") {
+    const terms = args.slice(1);
+    // Explicit native flags (including --json) must not be consumed as a picker query.
+    return hasPicker() && !terms.some((arg) => arg.startsWith("-"))
+      ? searchSkills(terms.join(" ")) : omp("skill", ...args);
+  }
+  if ((op && op !== "installed") || args.length > 1 || !hasPicker()) {
+    return omp("skill", ...(!op || op === "installed" ? ["list", ...args.slice(1)] : args));
+  }
+  const raw = ompJson(["skill", "list"]);
+  if (typeof raw === "number") return raw;
+  const entries = parseSkillListJson(raw);
+  const nameWidth = width(entries, (entry) => entry.name);
+  const header = "Enter: info  ·  Ctrl-U: update  ·  Ctrl-X: uninstall  ·  Ctrl-S: search registry  ·  Esc: cancel";
+  const choice = pick(entries, (entry) => formatSkillRow(entry, nameWidth, USE_COLOR), {
+    prompt: "skills> ", header: entries.length ? header : `No installed skills.\n${header}`,
+    expect: "ctrl-u,ctrl-x,ctrl-s", preview: "skill-preview",
+  });
+  if (choice?.action === "ctrl-s") return searchSkills();
+  if (!choice?.entry) return 0;
+  const { entry, action } = choice;
+  const packageId = entry.spec.match(/^@[^/]+\/[^/@]+/)?.[0];
+  if (entry.source && entry.path && !packageId) {
+    if (action) return fail(`${display(entry.name)} is a local skill; manage it at ${display(entry.path)}.`);
+    console.log(formatSkillPreview(entry, USE_COLOR && Boolean(process.stdout.isTTY)));
+    return 0;
+  }
+  const id = packageId ?? entry.id;
+  const scopeFlag = entry.scope === "global" || entry.scope === "user" ? ["--global"] : [];
+  if (action === "ctrl-u") return omp("skill", "update", id, ...scopeFlag);
+  if (action === "ctrl-x") {
+    return confirm(`Uninstall skill ${display(id)}?`) ? omp("skill", "uninstall", id, ...scopeFlag) : 0;
+  }
+  return omp("skill", "info", entry.spec);
+}
+
+interface DirEntry {
+  path: string;
+  primary?: boolean;
+}
+
+function pickDir(entries: DirEntry[], cwd: string, options: Omit<PickerOptions, "cwd" | "preview">) {
+  return pick(entries, (entry) => display(entry.path) + (entry.primary ? "  [primary]" : ""), {
+    ...options, cwd, preview: "dir-preview",
+  });
+}
+
+function findDirs(cwd: string): string[] {
+  const fd = Bun.which("fd");
+  const result = fd
+    ? spawnSync(fd, ["--type", "d", "--max-depth", "4", "--hidden", "--exclude", ".git", "--print0"], {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    })
+    : spawnSync("find", [".", "-maxdepth", "4", "-type", "d", "-name", ".git", "-prune", "-o", "-type", "d", "-print0"], {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error("Unable to list workspace directories.");
+  return normalizeDirList(result.stdout.split("\0"), cwd).filter((dir) => dir !== cwd);
+}
+
+interface LocalOptions {
+  args: string[];
+  cwd: string;
+  session?: string;
+  stateFile?: string;
+  extraDirs: string[];
+}
+
+function parseLocalArgs(argv: string[]): LocalOptions {
+  const options: LocalOptions = { args: [], cwd: process.cwd(), extraDirs: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (flag === "--" || !flag.startsWith("-")) {
+      options.args = argv.slice(flag === "--" ? i + 1 : i);
+      break;
+    }
+    const value = argv[++i];
+    if (!value) throw new Error(`Missing value for ${flag}.`);
+    switch (flag) {
+      case "--cwd": options.cwd = resolve(value); break;
+      case "--session": options.session = value; break;
+      case "--state-file": options.stateFile = resolve(value); break;
+      case "--extra-dir": options.extraDirs.push(value); break;
+      default: throw new Error(`Unknown option: ${flag}`);
+    }
+  }
+  return options;
+}
+
+function dirs({ args, cwd, session, stateFile, extraDirs }: LocalOptions): number {
+  if (!stateFile) return fail("dirs requires --state-file <path>.");
+  const paths = normalizeDirList(extraDirs, cwd);
+  let [action = "pick", target] = args;
+  let message = "";
+  let cdTarget: string | undefined;
+  const interactive = hasPicker();
+  if (action === "list" || (action === "pick" && !interactive)) {
+    console.log(`${display(cwd)}  [primary]${paths.filter((dir) => dir !== cwd).map((dir) => `\n${display(dir)}  [extra]`).join("")}`);
+  } else if (action === "pick") {
+    const entries = [{ path: cwd, primary: true }, ...paths.filter((dir) => dir !== cwd).map((path) => ({ path }))];
+    const choice = pickDir(entries, cwd, {
+      prompt: "dirs> ",
+      header: "Enter: cd into dir  ·  Ctrl-A: add dir  ·  Ctrl-D: remove extra dir  ·  Esc: close",
+      expect: "ctrl-a,ctrl-d",
+    });
+    if (choice?.action === "ctrl-a") {
+      action = "add";
+    } else if (choice?.action === "ctrl-d" && choice.entry && !choice.entry.primary) {
+      action = "remove";
+      target = choice.entry.path;
+    } else if (choice?.entry && !choice.action) {
+      cdTarget = choice.entry.path;
+    }
+  }
+  if (action === "add" || action === "remove") {
+    if (!target && !interactive) return fail(`Usage: :${action}-dir <path>`);
+    if (!target) {
+      const available = action === "add" ? findDirs(cwd) : paths;
+      if (available.length) {
+        target = pickDir(available.map((path) => ({ path })), cwd, { prompt: `${action}-dir> ` })?.entry?.path;
+      } else {
+        message = action === "add" ? "No subdirectories found." : "No extra directories to remove.";
+      }
+    }
+    if (target) {
+      const path = resolve(cwd, target);
+      const index = paths.indexOf(path);
+      if (action === "add") {
+        let isDirectory = false;
+        try { isDirectory = statSync(path).isDirectory(); } catch { /* Invalid directory. */ }
+        if (!isDirectory) return fail(`Not a directory: ${display(path)}`);
+        if (index === -1) paths.push(path);
+        message = index < 0 ? `Added directory: ${path}` : `Directory already added: ${path}`;
+      } else {
+        if (index < 0) return fail(`Not an extra directory: ${display(path)}`);
+        paths.splice(index, 1);
+        message = `Removed directory: ${path}`;
+      }
+      if (session && (action === "remove" || index < 0)) {
+        // A just-created session may not have reached disk yet; shell state still applies on the next prompt.
+        spawnSync("bun", [RPC, `${action}-dir`, "--session", session, "--", path], { cwd, stdio: "ignore" });
+      }
+    }
+  } else if (action !== "pick" && action !== "list") {
+    return fail(`Unknown directory action: ${display(action)}`);
+  }
+
+  writeFileSync(stateFile, [
+    formatDirShellArray(paths),
+    `OMP_ZSH_DIRS_ACTION=${shellQuote(action)}`,
+    `OMP_ZSH_DIRS_MSG=${shellQuote(message)}`,
+    ...(cdTarget ? [`OMP_ZSH_CD_TARGET=${shellQuote(cdTarget)}`] : []),
+    "",
+  ].join("\n"));
+  return 0;
+}
+
+function preview<T>(
+  args: string[],
+  key: (entry: T) => string,
+  show: (entry: T) => number,
+): number {
+  const [file, id, indexFlag] = args;
+  if (!file || id === undefined) return 1;
+  const data = parseJson(readFileSync(file, "utf8"));
+  if (!Array.isArray(data)) return 1;
+  const entries = data as T[];
+  const entry = indexFlag === "--index" ? entries[Number(id)] : entries.find((entry) => key(entry) === id);
+  return entry === undefined ? 1 : show(entry);
+}
+
+function printPreview<T>(args: string[], key: (entry: T) => string, format: (entry: T, useColor: boolean) => string): number {
+  return preview(args, key, (entry) => {
+    console.log(format(entry, USE_COLOR));
+    return 0;
+  });
+}
+
+function main([sub, ...args]: string[]): number {
+  const passthrough = args[0] === "--" ? args.slice(1) : args;
+  try {
+    switch (sub) {
+      case "modelpreset": return modelpreset(parseLocalArgs(args));
+      case "ssh": return ssh(passthrough);
+      case "plugins": return plugins(passthrough);
+      case "marketplace": return omp("plugin", "marketplace", ...passthrough);
+      case "skills": return skills(passthrough);
+      case "dirs": return dirs(parseLocalArgs(args));
+      case "preset-preview": return printPreview(args, (entry: ModelPresetEntry) => entry.name, formatPresetPreview);
+      case "ssh-preview": return printPreview(args, (entry: SshHostEntry) => `${entry.scope}:${entry.name}`, formatSshHostPreview);
+      case "plugin-preview": return printPreview(args, (entry: PluginEntry) => entry.id, formatPluginPreview);
+      case "skill-preview": return printPreview(args, (entry: SkillEntry) => entry.id, formatSkillPreview);
+      case "dir-preview": return preview(args, (entry: DirEntry) => entry.path, (entry) => run("ls", ["-la", "--", entry.path]));
+      default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|dirs> [options]");
+    }
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+}
+
+if (import.meta.main) process.exit(main(process.argv.slice(2)));

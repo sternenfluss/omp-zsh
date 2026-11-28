@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { extractCopyItems } from "./session.ts";
 
 const RESET = "\x1b[0m";
+const DIM = "\x1b[2m";
 const RED = "\x1b[31m";
 
 export type ExecResult = {
@@ -516,8 +519,332 @@ function writeVars(stateFile: string, vars: Record<string, string>): void {
   writeFileSync(stateFile, `${lines.join("\n")}\n`, "utf8");
 }
 
-function main(argv: string[]): number {
+export interface SessionArtifact {
+  name: string;
+  relPath: string;
+  absPath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export function getSessionArtifactsDir(sessionFile: string): string {
+  return sessionFile.replace(/\.jsonl$/i, "");
+}
+
+export function listSessionArtifacts(sessionFile: string, includeHidden = false): SessionArtifact[] {
+  const artifacts: SessionArtifact[] = [];
+  const root = resolve(getSessionArtifactsDir(sessionFile));
+
+  function walk(dir: string): void {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!includeHidden && entry.name.startsWith(".")) continue;
+      const absPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(absPath);
+      } else if (entry.isFile()) {
+        const stat = statSync(absPath, { throwIfNoEntry: false });
+        if (!stat?.isFile()) continue;
+        const relPath = relative(root, absPath);
+        artifacts.push({
+          name: entry.name,
+          relPath: sep === "/" ? relPath : relPath.replaceAll(sep, "/"),
+          absPath,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+        });
+      }
+    }
+  }
+
+  walk(root);
+  return artifacts.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+}
+
+function artifactQuery(query: string): string {
+  return query.replace(/^local:\/\//i, "");
+}
+
+function namesHiddenArtifact(query: string): boolean {
+  let path = artifactQuery(query);
+  while (path) {
+    const name = basename(path);
+    if (name.startsWith(".") && name !== "." && name !== "..") return true;
+    const parent = dirname(path);
+    if (parent === path || parent === ".") break;
+    path = parent;
+  }
+  return false;
+}
+
+export function resolveArtifactChoice(
+  artifacts: SessionArtifact[],
+  query = "",
+): { artifact?: SessionArtifact; matches?: SessionArtifact[]; error?: string } {
+  if (!query) return { matches: artifacts };
+  const name = artifactQuery(query);
+  const exactPath = artifacts.find((artifact) => artifact.relPath === name);
+  if (exactPath) return { artifact: exactPath };
+
+  const needle = name.toLowerCase();
+  let matches = artifacts.filter((artifact) => artifact.name === name);
+  if (matches.length === 0 && needle) {
+    matches = artifacts.filter((artifact) => artifact.relPath.toLowerCase().includes(needle));
+  }
+  if (matches.length === 1) return { artifact: matches[0] };
+  if (matches.length > 1) return { matches };
+  return { error: `No session artifact matches ${JSON.stringify(query)}.` };
+}
+
+function formatArtifact(artifact: SessionArtifact, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - artifact.mtimeMs) / 1000));
+  const age = seconds < 60 ? `${seconds}s`
+    : seconds < 3600 ? `${Math.floor(seconds / 60)}m`
+    : seconds < 86400 ? `${Math.floor(seconds / 3600)}h`
+    : `${Math.floor(seconds / 86400)}d`;
+  const path = /[\x00-\x1f\x7f]/.test(artifact.relPath) ? JSON.stringify(artifact.relPath) : artifact.relPath;
+  return `${path}  ${formatBytes(artifact.size)}  ${age} ago`;
+}
+
+function pickWithFzf(fzf: string, rows: string[], args: string[], query: string): string | null {
+  const result = spawnSync(fzf, [
+    "--read0",
+    "--print0",
+    "--no-multi",
+    "--layout=reverse",
+    "--height=70%",
+    "--border=rounded",
+    ...args,
+    ...(query ? [`--query=${query}`] : []),
+  ], {
+    input: `${rows.join("\0")}\0`,
+    stdio: ["pipe", "pipe", "inherit"],
+    encoding: "utf8",
+  });
+  if (result.error) throw result.error;
+  if (result.status === 130 || result.status === 1 || result.signal === "SIGINT") return null;
+  if (result.status !== 0) throw new Error(`fzf exited with ${result.signal ?? result.status}.`);
+  return result.stdout.split("\0", 1)[0] || null;
+}
+
+function pickArtifactWithFzf(fzf: string, artifacts: SessionArtifact[], query: string): string | null {
+  const now = Date.now();
+  let delimiter = "\t";
+  while (artifacts.some(({ absPath }) => absPath.includes(delimiter))) delimiter = `\x1f${delimiter}`;
+  const rows = artifacts.map((artifact) => `${artifact.absPath}${delimiter}${formatArtifact(artifact, now)}`);
+  const bat = Bun.which("bat") ?? Bun.which("batcat");
+  const preview = bat
+    ? `${shQuote(bat)} --color=always --style=numbers --line-range=:120 -- {1}`
+    : "head -c 16384 -- {1}";
+  const selected = pickWithFzf(fzf, rows, [
+    `--delimiter=${delimiter}`,
+    "--with-nth=2",
+    "--prompt=local> ",
+    "--header=Enter: edit artifact  ·  Esc: cancel",
+    `--preview=${preview}`,
+    "--preview-window=right:55%:wrap",
+  ], artifactQuery(query));
+  return selected === null ? null : selected.slice(0, selected.lastIndexOf(delimiter));
+}
+
+interface BrowserLaunchOptions {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  isWsl?: boolean;
+  hasCmd?: (name: string) => boolean;
+}
+
+export function buildBrowserLaunchCommand(
+  url: string,
+  opts: BrowserLaunchOptions = {},
+): { cmd: string; args: string[] } | null {
+  const platform = opts.platform ?? process.platform;
+  const hasCmd = opts.hasCmd ?? ((name: string) => Bun.which(name) !== null);
+  if (opts.isWsl ?? detectIsWsl(opts.env ?? process.env, platform)) {
+    if (hasCmd("wslview")) return { cmd: "wslview", args: [url] };
+    if (hasCmd("powershell.exe")) {
+      return { cmd: "powershell.exe", args: ["-NoProfile", "-Command", "Start-Process", url] };
+    }
+    if (hasCmd("cmd.exe")) return { cmd: "cmd.exe", args: ["/c", "start", "", url] };
+  } else if (platform === "darwin") {
+    return { cmd: "open", args: [url] };
+  } else if (platform === "linux") {
+    if (hasCmd("xdg-open")) return { cmd: "xdg-open", args: [url] };
+    if (hasCmd("gio")) return { cmd: "gio", args: ["open", url] };
+    if (hasCmd("sensible-browser")) return { cmd: "sensible-browser", args: [url] };
+  } else if (platform === "win32") {
+    return { cmd: "cmd.exe", args: ["/c", "start", "", url] };
+  }
+  return null;
+}
+
+interface SessionUrl {
+  url: string;
+  label: string;
+}
+
+export function extractSessionUrls(sessionFile: string): SessionUrl[] {
+  // extractCopyItems already deduplicates by URL in newest-first order.
+  return extractCopyItems(sessionFile, "link").map(({ value, label }) => ({ url: value, label }));
+}
+
+export function resolveBrowseUrl(
+  urls: SessionUrl[],
+  query = "",
+): { url?: string; matches?: SessionUrl[]; error?: string } {
+  if (/^https?:\/\//i.test(query)) return { url: query };
+  if (!query) {
+    if (!urls.length) return { error: "No links found in current session." };
+    return urls.length === 1 ? { url: urls[0].url } : { matches: urls };
+  }
+  if (/^\d+$/.test(query)) {
+    const match = urls[Number(query) - 1];
+    if (match) return { url: match.url };
+  }
+  const needle = query.toLowerCase();
+  const matches = urls.filter(({ url, label }) => (
+    url.toLowerCase().includes(needle) || label.toLowerCase().includes(needle)
+  ));
+  if (matches.length === 1) return { url: matches[0].url };
+  if (matches.length > 1) return { matches };
+  return { error: `No session link matches ${JSON.stringify(query)}.` };
+}
+
+function pickUrlWithFzf(fzf: string, urls: SessionUrl[], query: string): string | null {
+  const rows = urls.map(({ url }, index) => `${index + 1}. ${url}`);
+  const selected = pickWithFzf(fzf, rows, [
+    "--prompt=browse> ",
+    "--header=Enter: open in browser  ·  Esc: cancel",
+  ], query);
+  return selected === null ? null : selected.slice(selected.indexOf(" ") + 1);
+}
+
+async function launchBrowser(url: string): Promise<void> {
+  const launch = buildBrowserLaunchCommand(url);
+  if (!launch) throw new Error("No browser launcher is available.");
+
+  let { args } = launch;
+  let env: NodeJS.ProcessEnv | undefined;
+  const isCmd = launch.cmd === "cmd.exe";
+  // Both Windows launchers evaluate commands. Keep the URL out of their command syntax.
+  if (isCmd) {
+    const key = "OMP_ZSH_BROWSER_URL";
+    env = { ...process.env, [key]: url.replaceAll('"', "%22") };
+    if (process.platform !== "win32") {
+      env.WSLENV = [env.WSLENV, `${key}/w`].filter(Boolean).join(":");
+    }
+    args = ["/d", "/v:on", "/c", "start", '""', `"!${key}!"`];
+  } else if (launch.cmd === "powershell.exe") {
+    const encodedUrl = Buffer.from(url).toString("base64");
+    const script = `Start-Process -FilePath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedUrl}')))`;
+    args = ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+  }
+
+  const child = spawn(launch.cmd, args, {
+    env,
+    detached: true,
+    stdio: "ignore",
+    windowsVerbatimArguments: isCmd,
+    windowsHide: true,
+  });
+  await once(child, "spawn");
+  child.unref();
+}
+
+function cmdLocal(sessionFile: string, query: string): number {
+  const artifacts = listSessionArtifacts(sessionFile, namesHiddenArtifact(query));
+  if (!artifacts.length) {
+    process.stderr.write(`${DIM}No artifacts found in current session.${RESET}\n`);
+    return 1;
+  }
+  const choice = resolveArtifactChoice(artifacts, query);
+  if (choice.artifact) {
+    process.stdout.write(`${choice.artifact.absPath}\n`);
+    return 0;
+  }
+  const fzf = process.stderr.isTTY ? Bun.which("fzf") : null;
+  if (choice.matches && fzf) {
+    const path = pickArtifactWithFzf(fzf, choice.matches, query);
+    if (path) process.stdout.write(`${path}\n`);
+    return 0;
+  }
+  if (!query && artifacts.length === 1) {
+    process.stdout.write(`${artifacts[0].absPath}\n`);
+    return 0;
+  }
+  if (choice.error) process.stderr.write(`${choice.error}\n`);
+  const now = Date.now();
+  for (const artifact of choice.matches ?? artifacts) {
+    process.stderr.write(`  ${formatArtifact(artifact, now)}\n`);
+  }
+  return 1;
+}
+
+async function cmdBrowse(sessionFile: string, query: string): Promise<number> {
+  const urls = /^https?:\/\//i.test(query) ? [] : extractSessionUrls(sessionFile);
+  const choice = resolveBrowseUrl(urls, query);
+  let url = choice.url;
+  if (choice.matches) {
+    const fzf = process.stderr.isTTY ? Bun.which("fzf") : null;
+    if (fzf) {
+      url = pickUrlWithFzf(fzf, choice.matches, query) ?? undefined;
+      if (!url) return 0;
+    } else if (!query) {
+      url = choice.matches[0].url;
+    } else {
+      process.stderr.write(`Multiple session links match ${JSON.stringify(query)}:\n`);
+      for (const match of choice.matches) {
+        process.stderr.write(`  ${urls.indexOf(match) + 1}. ${match.url}\n`);
+      }
+      return 1;
+    }
+  }
+  if (!url) {
+    process.stderr.write(`${DIM}${choice.error}${RESET}\n`);
+    return 1;
+  }
+  await launchBrowser(url);
+  process.stdout.write(`Opened ${url}\n`);
+  return 0;
+}
+
+async function cmdSessionLocal(sub: "local" | "browse", argv: string[]): Promise<number> {
+  let sessionFile = "";
+  let query = "";
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--session-file" && i + 1 < argv.length) {
+      sessionFile = argv[++i];
+    } else if (argv[i] === "--") {
+      query = argv.slice(i + 1).join(" ");
+      break;
+    } else {
+      process.stderr.write(`Usage: local-cmd.ts ${sub} --session-file <path> [-- <query>]\n`);
+      return 1;
+    }
+  }
+  if (!sessionFile) {
+    process.stderr.write("No active session.\n");
+    return 1;
+  }
+  try {
+    return sub === "local" ? cmdLocal(sessionFile, query) : await cmdBrowse(sessionFile, query);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+function main(argv: string[]): number | Promise<number> {
   const sub = argv[0] || "";
+  if (sub === "local" || sub === "browse") return cmdSessionLocal(sub, argv.slice(1));
+
   if (sub === "detect-test" || sub === "detect-lint") {
     let cwd = process.cwd();
     for (let i = 1; i < argv.length; i++) {
@@ -608,11 +935,11 @@ function main(argv: string[]): number {
   }
 
   process.stderr.write(
-    `${RED}Usage: local-cmd.ts <detect-test|detect-lint|format-failure|paste> [options]${RESET}\n`,
+    `${RED}Usage: local-cmd.ts <detect-test|detect-lint|format-failure|paste|local|browse> [options]${RESET}\n`,
   );
   return 1;
 }
 
 if (import.meta.main) {
-  process.exit(main(process.argv.slice(2)));
+  process.exit(await main(process.argv.slice(2)));
 }

@@ -158,6 +158,36 @@ describe("omp-starship-model", () => {
     }
   });
 
+  test("renders service tier glyphs in active and idle indicators but leaves plain model specs unchanged", () => {
+    const tiers = [
+      ["priority", "⚡", "1;33"],
+      ["FaSt", "⚡", "1;33"],
+      ["ultrafast", "⚡⚡", "1;31"],
+      ["ULTRA", "⚡⚡", "1;31"],
+      ["flex", "▽", "36"],
+      ["Slow", "▽", "36"],
+      ["", "", ""],
+      ["unknown", "", ""],
+    ] as const;
+    const model = "anthropic/claude-sonnet-4-5";
+    for (const active of [true, false]) {
+      const modelSpec = active ? `${model}:high` : model;
+      for (const [tier, glyph, color] of tiers) {
+        const env = {
+          OMP_ZSH_SESSION_ID: active ? "s1" : undefined,
+          OMP_ZSH_MODEL_OVERRIDE: modelSpec,
+          OMP_ZSH_SERVICE_TIER: tier,
+        };
+        const expected = `π ${model}${active ? " ▆" : ""}${glyph ? ` ${glyph}` : ""}`;
+        const colored = runIndicator(env);
+        expect(stripAnsi(colored)).toBe(expected);
+        if (glyph) expect(colored.endsWith(` \x1b[${color}m${glyph}\x1b[0m`)).toBe(true);
+        expect(runIndicator({ ...env, NO_COLOR: "1" })).toBe(expected);
+        expect(runIndicator(env, ["--plain"])).toBe(`${active ? "● " : ""}${modelSpec}`);
+      }
+    }
+  });
+
   test("assigns deterministic provider-keyed palette colors to active models", () => {
     const a1 = runIndicator({
       OMP_ZSH_SESSION_ID: "s1",

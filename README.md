@@ -44,13 +44,13 @@ omp-zsh uninstall         # clean removal
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
-| `:model` / `:cm [--project]` | Switch shell model (`:model`), persist global/project default (`:changemodel`/`:cm`), or set effort (`:effort`) |
-| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`) |
-| `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell command trace) |
-| `:btw [q\|+ q\|list\|@id]` | Off-transcript side questions, multi-turn follow-ups, and interactive topic browser |
-| `:copy` / `:dump` / `:export` / `:share` | Extract replies/code/cmds/links/artifacts, print Markdown, export HTML, or share |
-| `:tools` / `:login` / `:logout` / `:usage` / `:stats` / `:commit` | Inspect active tools, manage provider auth, view usage/stats, or generate commits |
-| `:tui` / `:doctor` / `:status` / `:help` | Open current session in `omp` TUI, check dependencies, inspect shell state, or show help |
+| `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
+| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
+| `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
+| `:btw` / `:todo` | Off-transcript side questions (`:btw`) and interactive `fzf` session task board (`:todo`) |
+| `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |
+| `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:memory` | Interactive `fzf` browsers for tools, SSH hosts, plugins, and skills; RPC management for MCP, memory, `:forget-approvals`, `:changelog`/`:news` |
+| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` / `:status` | Manage provider auth, view usage/stats, generate commits, open `:tui`, or inspect session/model/tier/dirs status |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 

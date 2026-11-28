@@ -108,6 +108,12 @@ cmd_doctor() {
     printf '  [miss] local-cmd  %s\n' "$ROOT_DIR/src/local-cmd.ts"
     missing=1
   fi
+  if [ -f "$ROOT_DIR/src/omp-pickers.ts" ]; then
+    printf '  [ok]   pickers    %s\n' "$ROOT_DIR/src/omp-pickers.ts"
+  else
+    printf '  [miss] pickers    %s\n' "$ROOT_DIR/src/omp-pickers.ts"
+    missing=1
+  fi
 
   agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}"
   if [ -d "$agent_dir" ]; then
@@ -152,6 +158,7 @@ refresh_exec_perms() {
     "$ROOT_DIR/src/cli.ts" \
     "$ROOT_DIR/src/suggest.ts" \
     "$ROOT_DIR/src/local-cmd.ts" \
+    "$ROOT_DIR/src/omp-pickers.ts" \
     "$ROOT_DIR/install.sh" \
     "$ROOT_DIR/uninstall.sh"; do
     if [ -f "$f" ]; then

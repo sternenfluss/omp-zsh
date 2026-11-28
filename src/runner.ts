@@ -31,13 +31,15 @@ interface CliArgs {
   resolveSession?: string;
   approvalMode?: string;
   tools?: string;
+  serviceTier?: string;
+  addDirs: string[];
   appendSystemPrompt?: string;
   allowHome: boolean;
   prompt: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-  const result: CliArgs = { allowHome: false, prompt: "" };
+  const result: CliArgs = { addDirs: [], allowHome: false, prompt: "" };
   const positional: string[] = [];
   let afterDash = false;
 
@@ -61,6 +63,10 @@ function parseArgs(argv: string[]): CliArgs {
       result.approvalMode = argv[++i];
     } else if (arg === "--tools" && i + 1 < argv.length) {
       result.tools = argv[++i];
+    } else if (arg === "--service-tier" && i + 1 < argv.length) {
+      result.serviceTier = argv[++i];
+    } else if (arg === "--add-dir" && i + 1 < argv.length) {
+      result.addDirs.push(argv[++i]);
     } else if (arg === "--append-system-prompt" && i + 1 < argv.length) {
       result.appendSystemPrompt = argv[++i];
     } else if (arg === "--allow-home") {
@@ -200,6 +206,13 @@ async function run(): Promise<number> {
   const approvalMode = args.approvalMode || process.env.OMP_ZSH_APPROVAL_MODE?.trim();
   if (approvalMode) {
     ompCmd.push("--approval-mode", approvalMode);
+  }
+  const serviceTier = args.serviceTier || process.env.OMP_ZSH_SERVICE_TIER?.trim();
+  if (serviceTier) {
+    ompCmd.push("--service-tier", serviceTier);
+  }
+  for (const dir of args.addDirs) {
+    if (dir.trim()) ompCmd.push("--add-dir", dir);
   }
   if (args.tools) {
     ompCmd.push("--tools", args.tools);

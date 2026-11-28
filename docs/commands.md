@@ -54,9 +54,12 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:model list [query]` | `:model ls`, `:models` | Print configured models (add `--all` / `-a` for full catalog) |
 | `:model reset` | `:model default` | Clear the shell-scoped `OMP_ZSH_MODEL_OVERRIDE` |
 | `:changemodel [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
+| `:modelpreset [list\|save\|switch\|delete] [name]` | `:preset` | Interactive `fzf` browser over saved `config.yml` model presets (showing all `modelRoles` + `defaultThinkingLevel` in preview; `Enter`: switch & persist, `Ctrl-S`: save current config, `Ctrl-D`: delete). Switching updates `config.yml` and clears stale `OMP_ZSH_MODEL_OVERRIDE`. |
 | `:effort` | — | Show current active thinking effort and valid levels |
 | `:effort <level>` | — | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `:effort pick` | — | Open interactive `fzf` picker for thinking levels |
+| `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:status`. |
+| `:slow [on\|off\|status]` | — | Toggle slow/flex (`flex`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`▽`) and `:status`. |
 | `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 
 ### `:model` & `:changemodel` `fzf` Keybindings
@@ -140,6 +143,8 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 | Command | Action |
 |---|---|
+| `:local [name]` | Browse active session `local://` artifacts via `fzf` with live preview and open in `$VISUAL`/`$EDITOR` |
+| `:browse [url\|query]` | Open last or `fzf`-picked URL from the active session in your browser (`xdg-open`, `open`, `wslview`/`powershell.exe` on WSL; alias: `:url`; also accepts a direct `https://` URL) |
 | `:copy` | Copy the latest assistant reply to the system clipboard |
 | `:copy <kind>` | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, or `local` (`local://` artifact) |
 | `:dump` | Print active session Markdown transcript (entries since last `/clear`) |
@@ -147,6 +152,25 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:dump anon [args]` | Run `omp anonymize` on the active session file (alias: `:dump anonymize`) |
 | `:export [--themes] [path]` | Export active session to HTML via `omp --export` (`--themes` runs RPC `/export --themes`) |
 | `:share [--gist]` | Share active session via encrypted link or secret gist (`omp share`) |
+
+---
+
+## Tasks, Workspace & Extensions
+
+| Command | Action |
+|---|---|
+| `:todo [subcmd]` | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
+| `:dirs` / `:add-dir [path]` / `:remove-dir [path]` | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove) |
+| `:move [path]` | Move active session to another directory via RPC `/move` (opens `fzf` dir picker if omitted) and `cd` the current shell there |
+| `:fresh` | Reset provider stream state for the active session without changing the local transcript |
+| `:trace` | Print the active session's trace URL in `omp`'s stats dashboard |
+| `:mcp [subcmd]` | Manage MCP servers via one-shot RPC (`/mcp list\|add\|remove\|test\|enable\|disable\|reload\|resources\|prompts`) |
+| `:ssh [subcmd]` | Bare `:ssh` opens an interactive `fzf` host browser (`omp ssh list --json`; `Ctrl-A` add, `Ctrl-D` remove); subcommands pass through to `omp ssh` |
+| `:plugins [subcmd]` *(alias `:plugin`)* | Bare `:plugins` opens an interactive `fzf` plugin browser (`omp plugin list --json`; `Ctrl-E` enable, `Ctrl-D` disable, `Ctrl-U` upgrade, `Ctrl-X` uninstall); `:marketplace` wraps `omp plugin marketplace`; `:reload-plugins` reloads plugins via RPC |
+| `:skills [subcmd]` *(alias `:skill`)* | Bare `:skills` opens an interactive `fzf` browser over installed skills (`Ctrl-U` update, `Ctrl-X` uninstall, `Ctrl-S` search registry); `:skills search [q]` searches `skills.omp.sh` via `fzf` (`Enter` install) |
+| `:memory [subcmd]` | Long-term memory diagnostics & maintenance via RPC (`/memory view\|stats\|diagnose\|clear\|sync`) |
+| `:forget-approvals` | Clear remembered tool/folder approvals via RPC |
+| `:changelog [full\|last [N]]` *(alias `:news`)* | Show `omp` changelog rendered as terminal Markdown |
 
 ---
 
@@ -161,7 +185,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
 | `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
-| `:status` | Print current shell session ID, file path, resolved model, and active override |
+| `:status` | Print current shell session ID, file path, resolved model, override, active service tier, and extra workspace directories |
 | `:help` | Print inline command summary |
 
 ## ZLE Tab Completion & Terminal Markers

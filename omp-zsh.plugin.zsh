@@ -14,6 +14,11 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_MODEL_OVERRIDE=""
   export OMP_ZSH_BTW_ID=""
+  export OMP_ZSH_SERVICE_TIER=""
+  typeset -ga OMP_ZSH_EXTRA_DIRS=()
+fi
+if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
+  typeset -ga OMP_ZSH_EXTRA_DIRS=()
 fi
 
 # Shell-local terminal command context ring buffer (Tier 1: metadata only).
@@ -67,7 +72,10 @@ _omp_zsh_print_help() {
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
   print -r -- "  :model reset          Clear shell model override"
   print -r -- "  :changemodel [-p] [m] Persist default model globally or per-project (--project; alias: :cm)"
+  print -r -- "  :modelpreset [cmd]    Interactive fzf model presets (list|save|switch|delete; alias: :preset)"
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
+  print -r -- "  :fast [on|ultra|off]  Toggle fast/priority service tier (shown in prompt & :status)"
+  print -r -- "  :slow [on|off|status] Toggle slow/flex service tier (shown in prompt & :status)"
   print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
@@ -82,12 +90,26 @@ _omp_zsh_print_help() {
   print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
   print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
+  print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
+  print -r -- "  :local [name]         Browse session local:// artifacts via fzf and open in \$EDITOR"
+  print -r -- "  :browse [url|query]   Open last or fzf-picked URL from session in browser (alias: :url)"
   print -r -- "  :copy [kind]          Copy last reply, code, cmd, link, or local artifact to clipboard"
   print -r -- "  :export [--themes] [p] Export active session to HTML"
   print -r -- "  :share [--gist]       Share active session via encrypted link"
   print -r -- "  :dump [all|anon]      Print Markdown transcript (all includes pre-/clear) or anonymize"
   print -r -- "  :context              Show context window token usage breakdown for active session"
+  print -r -- "  :dirs / :add-dir / :remove-dir  Manage extra workspace directories via fzf"
+  print -r -- "  :move [path]          Move active session to another directory (fzf picker if omitted)"
+  print -r -- "  :fresh                Reset provider stream state for active session"
+  print -r -- "  :trace                Show session trace dashboard URL"
   print -r -- "  :tools [query]        Interactive fzf tool browser with descriptions & schemas (session or default)"
+  print -r -- "  :mcp [subcmd]         Manage MCP servers via RPC (list|add|remove|test|enable|disable|reload)"
+  print -r -- "  :ssh [subcmd]         Interactive fzf SSH host browser or omp ssh subcommand"
+  print -r -- "  :plugins [subcmd]     Interactive fzf plugin browser (:marketplace, :reload-plugins)"
+  print -r -- "  :skills [subcmd]      Interactive fzf skills browser & registry search (omp skill)"
+  print -r -- "  :memory [subcmd]      Long-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)"
+  print -r -- "  :forget-approvals     Clear remembered tool approvals"
+  print -r -- "  :changelog [args]     Show omp changelog (alias: :news)"
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
   print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
@@ -96,7 +118,7 @@ _omp_zsh_print_help() {
   print -r -- "  :login [provider|q]   Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
   print -r -- "  :logout [provider]    Log out of an LLM provider"
   print -r -- "  :doctor               Check omp-zsh installation and dependencies"
-  print -r -- "  :status               Show current shell session ID, file, and active model"
+  print -r -- "  :status               Show session ID, file, active model, service tier, and extra dirs"
   print -r -- "  :help                 Show this help"
   print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/compact) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
@@ -531,6 +553,13 @@ _omp_zsh_open_tui() {
       omp_args+=(--model "$spec")
     fi
   fi
+  if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]]; then
+    omp_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+  fi
+  local _omp_ed
+  for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
+    [[ -n "$_omp_ed" ]] && omp_args+=(--add-dir "$_omp_ed")
+  done
   _omp_zsh_run_omp_interactive 1 "${omp_args[@]}"
 }
 
@@ -804,6 +833,13 @@ _omp_zsh_run_prompt() {
   if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
     runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
   fi
+  if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]]; then
+    runner_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+  fi
+  local _omp_ed
+  for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
+    [[ -n "$_omp_ed" ]] && runner_args+=(--add-dir "$_omp_ed")
+  done
   if (( ${#extra_args[@]} > 0 )); then
     runner_args+=("${extra_args[@]}")
   fi
@@ -1248,10 +1284,21 @@ _omp_zsh_dispatch() {
       status)
         _omp_zsh_prune_stale_session || true
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
+        local tier_disp="standard"
+        case "${OMP_ZSH_SERVICE_TIER:-}" in
+          priority|fast) tier_disp="fast (priority)" ;;
+          ultrafast|ultra) tier_disp="ultra (ultrafast)" ;;
+          flex|slow) tier_disp="slow (flex)" ;;
+          ?*) tier_disp="${OMP_ZSH_SERVICE_TIER}" ;;
+        esac
         print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
         print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
         print -r -- "model:    ${current:-<default>}"
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
+        print -r -- "tier:     ${tier_disp}"
+        if (( ${#OMP_ZSH_EXTRA_DIRS[@]} > 0 )); then
+          print -r -- "dirs:     ${(j:, :)OMP_ZSH_EXTRA_DIRS}"
+        fi
         return 0
         ;;
       ctx)
@@ -1400,6 +1447,306 @@ _omp_zsh_dispatch() {
         local -a logout_args=(logout)
         [[ -n "$arg" ]] && logout_args+=(-- "$arg")
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${logout_args[@]}"
+        return $?
+        ;;
+      fast)
+        local fmode="${arg:l}"
+        case "$fmode" in
+          "")
+            if [[ "${OMP_ZSH_SERVICE_TIER:-}" == "priority" || "${OMP_ZSH_SERVICE_TIER:-}" == "ultrafast" ]]; then
+              export OMP_ZSH_SERVICE_TIER=""
+              _omp_zsh_dim "Fast mode: off (standard service tier)"
+            else
+              export OMP_ZSH_SERVICE_TIER="priority"
+              _omp_zsh_dim "Fast mode: on (priority service tier ⚡)"
+            fi
+            ;;
+          on|priority)
+            export OMP_ZSH_SERVICE_TIER="priority"
+            _omp_zsh_dim "Fast mode: on (priority service tier ⚡)"
+            ;;
+          ultra|ultrafast)
+            export OMP_ZSH_SERVICE_TIER="ultrafast"
+            _omp_zsh_dim "Fast mode: ultra (ultrafast service tier ⚡⚡)"
+            ;;
+          off|none|standard)
+            export OMP_ZSH_SERVICE_TIER=""
+            _omp_zsh_dim "Fast mode: off (standard service tier)"
+            ;;
+          status)
+            case "${OMP_ZSH_SERVICE_TIER:-}" in
+              priority) print -r -- "Fast mode: on (priority)" ;;
+              ultrafast) print -r -- "Fast mode: ultra (ultrafast)" ;;
+              flex) print -r -- "Fast mode: off (slow/flex tier active)" ;;
+              *) print -r -- "Fast mode: off (standard)" ;;
+            esac
+            ;;
+          *)
+            _omp_zsh_err "Usage: :fast [on|ultra|off|status]"
+            return 1
+            ;;
+        esac
+        return 0
+        ;;
+      slow)
+        local smode="${arg:l}"
+        case "$smode" in
+          "")
+            if [[ "${OMP_ZSH_SERVICE_TIER:-}" == "flex" ]]; then
+              export OMP_ZSH_SERVICE_TIER=""
+              _omp_zsh_dim "Slow mode: off (standard service tier)"
+            else
+              export OMP_ZSH_SERVICE_TIER="flex"
+              _omp_zsh_dim "Slow mode: on (flex service tier ▽)"
+            fi
+            ;;
+          on|flex)
+            export OMP_ZSH_SERVICE_TIER="flex"
+            _omp_zsh_dim "Slow mode: on (flex service tier ▽)"
+            ;;
+          off|none|standard)
+            export OMP_ZSH_SERVICE_TIER=""
+            _omp_zsh_dim "Slow mode: off (standard service tier)"
+            ;;
+          status)
+            case "${OMP_ZSH_SERVICE_TIER:-}" in
+              flex) print -r -- "Slow mode: on (flex)" ;;
+              priority|ultrafast) print -r -- "Slow mode: off (fast/${OMP_ZSH_SERVICE_TIER} tier active)" ;;
+              *) print -r -- "Slow mode: off (standard)" ;;
+            esac
+            ;;
+          *)
+            _omp_zsh_err "Usage: :slow [on|off|status]"
+            return 1
+            ;;
+        esac
+        return 0
+        ;;
+      modelpreset|preset)
+        _omp_zsh_prune_stale_session || true
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-preset.XXXXXX") || return 1
+        local -a mp_args=(modelpreset --cwd "$PWD" --state-file "$state_file")
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && mp_args+=(--session "$OMP_ZSH_SESSION_ID")
+        if [[ -n "$arg" ]]; then
+          local -a mp_parts=("${(Q)${(z)arg}[@]}")
+          mp_args+=(-- "${mp_parts[@]}")
+        fi
+        rc=0
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${mp_args[@]}" || rc=$?
+        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
+          local OMP_ZSH_PRESET_ACTION="" OMP_ZSH_PRESET_NAME="" OMP_ZSH_CLEAR_OVERRIDE=""
+          source "$state_file"
+          if [[ "$OMP_ZSH_CLEAR_OVERRIDE" == "1" ]]; then
+            export OMP_ZSH_MODEL_OVERRIDE=""
+          fi
+          [[ -n "$OMP_ZSH_MODEL" ]] && export OMP_ZSH_MODEL
+        fi
+        rm -f -- "$state_file"
+        return $rc
+        ;;
+      todo)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
+          return 1
+        fi
+        local -a todo_args=(todo --session "$OMP_ZSH_SESSION_ID")
+        if [[ -n "$arg" ]]; then
+          local -a todo_parts=("${(Q)${(z)arg}[@]}")
+          todo_args+=(-- "${todo_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${todo_args[@]}"
+        return $?
+        ;;
+      mcp)
+        _omp_zsh_prune_stale_session || true
+        local -a mcp_args=(mcp)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && mcp_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$arg" ]] && mcp_args+=(-- "$arg")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mcp_args[@]}"
+        return $?
+        ;;
+      ssh)
+        local -a ssh_args=(ssh)
+        if [[ -n "$arg" ]]; then
+          local -a ssh_parts=("${(Q)${(z)arg}[@]}")
+          ssh_args+=(-- "${ssh_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${ssh_args[@]}"
+        return $?
+        ;;
+      plugins|plugin)
+        local -a pl_args=(plugins)
+        if [[ -n "$arg" ]]; then
+          local -a pl_parts=("${(Q)${(z)arg}[@]}")
+          pl_args+=(-- "${pl_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${pl_args[@]}"
+        return $?
+        ;;
+      marketplace)
+        local -a mk_args=(marketplace)
+        if [[ -n "$arg" ]]; then
+          local -a mk_parts=("${(Q)${(z)arg}[@]}")
+          mk_args+=(-- "${mk_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${mk_args[@]}"
+        return $?
+        ;;
+      reload-plugins)
+        _omp_zsh_prune_stale_session || true
+        local -a rp_args=(reload-plugins)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && rp_args+=(--session "$OMP_ZSH_SESSION_ID")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rp_args[@]}"
+        return $?
+        ;;
+      skills|skill)
+        local -a sk_args=(skills)
+        if [[ -n "$arg" ]]; then
+          local -a sk_parts=("${(Q)${(z)arg}[@]}")
+          sk_args+=(-- "${sk_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${sk_args[@]}"
+        return $?
+        ;;
+      memory)
+        _omp_zsh_prune_stale_session || true
+        local -a mem_args=(memory)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && mem_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$arg" ]] && mem_args+=(-- "$arg")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mem_args[@]}"
+        return $?
+        ;;
+      move)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
+          return 1
+        fi
+        local move_target="$arg"
+        if [[ -z "$move_target" ]]; then
+          if [[ -t 0 && -t 1 ]] && (( $+commands[fzf] )); then
+            if (( $+commands[fd] )); then
+              move_target=$(fd --type d --max-depth 4 --hidden --exclude .git --strip-cwd-prefix 2>/dev/null | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
+            else
+              move_target=$(find . -maxdepth 4 -type d -not -path '*/.git/*' 2>/dev/null | sed 's|^\./||' | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
+            fi
+            [[ -z "$move_target" ]] && return 0
+          else
+            _omp_zsh_err "Usage: :move <directory>"
+            return 1
+          fi
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move.XXXXXX") || return 1
+        rc=0
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" move --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$move_target" || rc=$?
+        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
+          local OMP_ZSH_MOVED_CWD=""
+          source "$state_file"
+          [[ -n "$OMP_ZSH_SESSION_FILE" ]] && export OMP_ZSH_SESSION_FILE
+          if [[ -n "$OMP_ZSH_MOVED_CWD" && -d "$OMP_ZSH_MOVED_CWD" ]]; then
+            builtin cd -- "$OMP_ZSH_MOVED_CWD" 2>/dev/null && _omp_zsh_dim "Changed directory to ${PWD}"
+          fi
+        fi
+        rm -f -- "$state_file"
+        return $rc
+        ;;
+      add-dir|remove-dir|dirs)
+        _omp_zsh_prune_stale_session || true
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-dirs.XXXXXX") || return 1
+        local -a d_args=(dirs --state-file "$state_file" --cwd "$PWD")
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && d_args+=(--session "$OMP_ZSH_SESSION_ID")
+        local _omp_d
+        for _omp_d in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
+          [[ -n "$_omp_d" ]] && d_args+=(--extra-dir "$_omp_d")
+        done
+        local d_sub="pick"
+        [[ "$cmd" == "add-dir" ]] && d_sub="add"
+        [[ "$cmd" == "remove-dir" ]] && d_sub="remove"
+        d_args+=(-- "$d_sub")
+        [[ -n "$arg" ]] && d_args+=("$arg")
+        rc=0
+        bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${d_args[@]}" || rc=$?
+        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
+          local OMP_ZSH_DIRS_ACTION="" OMP_ZSH_DIRS_MSG="" OMP_ZSH_CD_TARGET=""
+          source "$state_file"
+          [[ -n "$OMP_ZSH_DIRS_MSG" ]] && _omp_zsh_dim "$OMP_ZSH_DIRS_MSG"
+          if [[ -n "$OMP_ZSH_CD_TARGET" && -d "$OMP_ZSH_CD_TARGET" ]]; then
+            builtin cd -- "$OMP_ZSH_CD_TARGET" 2>/dev/null && _omp_zsh_dim "Changed directory to ${PWD}"
+          fi
+        fi
+        rm -f -- "$state_file"
+        return $rc
+        ;;
+      forget-approvals)
+        _omp_zsh_prune_stale_session || true
+        local -a fa_args=(forget-approvals)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && fa_args+=(--session "$OMP_ZSH_SESSION_ID")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${fa_args[@]}"
+        return $?
+        ;;
+      changelog|news)
+        _omp_zsh_prune_stale_session || true
+        local -a ch_args=(changelog)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && ch_args+=(--session "$OMP_ZSH_SESSION_ID")
+        if [[ -n "$arg" ]]; then
+          local -a ch_parts=("${(Q)${(z)arg}[@]}")
+          ch_args+=(-- "${ch_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ch_args[@]}"
+        return $?
+        ;;
+      trace)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
+          return 1
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" trace --session "$OMP_ZSH_SESSION_ID"
+        return $?
+        ;;
+      local)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_FILE" || ! -f "$OMP_ZSH_SESSION_FILE" ]]; then
+          _omp_zsh_err "No active persisted session in this shell."
+          return 1
+        fi
+        local -a loc_args=(local --session-file "$OMP_ZSH_SESSION_FILE")
+        [[ -n "$arg" ]] && loc_args+=(-- "$arg")
+        local chosen_artifact
+        rc=0
+        chosen_artifact=$(bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" "${loc_args[@]}") || rc=$?
+        if (( rc == 0 )) && [[ -n "$chosen_artifact" ]]; then
+          local ed="${VISUAL:-${EDITOR:-vi}}"
+          if [[ -o interactive ]]; then
+            ${=ed} "$chosen_artifact" </dev/tty >/dev/tty
+          else
+            ${=ed} "$chosen_artifact"
+          fi
+          return $?
+        fi
+        return $rc
+        ;;
+      browse|url)
+        _omp_zsh_prune_stale_session || true
+        local -a br_args=(browse)
+        if [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
+          br_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
+        elif [[ "$arg" != http://* && "$arg" != https://* ]]; then
+          _omp_zsh_err "No active persisted session in this shell (or pass a direct https:// URL)."
+          return 1
+        fi
+        [[ -n "$arg" ]] && br_args+=(-- "$arg")
+        bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" "${br_args[@]}"
+        return $?
+        ;;
+      fresh)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
+          return 1
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fresh --session "$OMP_ZSH_SESSION_ID"
         return $?
         ;;
       help)
@@ -1565,7 +1912,10 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'model\tSwitch model or open interactive model picker'
   print -r -- $'models\tList configured models (add --all for full catalog)'
   print -r -- $'changemodel\tPersist default model globally or per-project (alias: :cm)'
+  print -r -- $'modelpreset\tInteractive fzf model presets (list|save|switch|delete; alias: :preset)'
   print -r -- $'effort\tShow or set thinking effort level'
+  print -r -- $'fast\tToggle fast/priority service tier (on|ultra|off|status)'
+  print -r -- $'slow\tToggle slow/flex service tier (on|off|status)'
   print -r -- $'sessions\tInteractive session picker or list sessions (aliases: :session, :s)'
   print -r -- $'resume\tAttach to session by ID prefix, search, or picker'
   print -r -- $'continue\tAttach to most recent session in cwd (alias: :c)'
@@ -1580,12 +1930,30 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'rename\tRename current session'
   print -r -- $'fork\tFork current session into a new session'
   print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker'
+  print -r -- $'todo\tInteractive fzf task board or /todo subcommands'
+  print -r -- $'local\tBrowse session local:// artifacts via fzf and open in $EDITOR'
+  print -r -- $'browse\tOpen last or fzf-picked URL from session in browser (alias: :url)'
   print -r -- $'copy\tCopy last reply, code, cmd, link, or local artifact'
   print -r -- $'export\tExport active session to HTML'
   print -r -- $'share\tShare active session via encrypted link'
   print -r -- $'dump\tPrint Markdown transcript (all|anon)'
   print -r -- $'context\tShow context window token usage breakdown'
+  print -r -- $'dirs\tInteractive fzf workspace directory manager (:add-dir, :remove-dir)'
+  print -r -- $'add-dir\tAdd an extra workspace directory (fzf picker when omitted)'
+  print -r -- $'remove-dir\tRemove an extra workspace directory (fzf picker when omitted)'
+  print -r -- $'move\tMove active session to another directory (fzf picker when omitted)'
+  print -r -- $'fresh\tReset provider stream state for active session'
+  print -r -- $'trace\tShow session trace dashboard URL'
   print -r -- $'tools\tInteractive fzf browser of active tools, commands, and parameter schemas'
+  print -r -- $'mcp\tManage MCP servers via RPC (list|add|remove|test|enable|disable|reload)'
+  print -r -- $'ssh\tInteractive fzf SSH host browser or omp ssh subcommand'
+  print -r -- $'plugins\tInteractive fzf plugin browser (:marketplace, :reload-plugins)'
+  print -r -- $'marketplace\tManage plugin marketplaces (omp plugin marketplace)'
+  print -r -- $'reload-plugins\tReload all omp plugins, skills, hooks, tools, and MCP'
+  print -r -- $'skills\tInteractive fzf skills browser & registry search (omp skill)'
+  print -r -- $'memory\tLong-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)'
+  print -r -- $'forget-approvals\tClear remembered tool approvals'
+  print -r -- $'changelog\tShow omp changelog (alias: :news)'
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
   print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
@@ -1594,7 +1962,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
   print -r -- $'login\tInteractive fzf provider login picker (Enter: log in, Ctrl-X: log out)'
   print -r -- $'logout\tLog out of an LLM provider'
-  print -r -- $'status\tShow current shell session ID, file, and active model'
+  print -r -- $'status\tShow session ID, file, active model, service tier, and extra dirs'
   print -r -- $'help\tShow omp-zsh inline commands help'
 }
 
@@ -1816,7 +2184,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|tools|login|logout|ok|test|lint|run|'!'|paste)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|status|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|test|lint|run|'!'|paste)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -1890,6 +2258,32 @@ _omp_zsh_highlight_paint() {
         fi
       elif [[ "$norm_cmd" == (delete|del|rm) ]]; then
         if [[ "$token" == (--force|-f|--yes|-y) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (fast|slow) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (on|ultra|ultrafast|priority|flex|off|none|standard|status) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (modelpreset|preset) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|save|switch|delete|rm) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == todo ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|append|start|done|drop|rm|copy|export|import|edit) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (mcp|ssh|plugins|plugin|marketplace|skills|skill|memory|changelog|news) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" != -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg

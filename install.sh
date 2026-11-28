@@ -328,6 +328,7 @@ chmod +x \
   "$INSTALL_DIR/src/cli.ts" \
   "$INSTALL_DIR/src/suggest.ts"
 [ -f "$INSTALL_DIR/src/local-cmd.ts" ] && chmod +x "$INSTALL_DIR/src/local-cmd.ts"
+[ -f "$INSTALL_DIR/src/omp-pickers.ts" ] && chmod +x "$INSTALL_DIR/src/omp-pickers.ts"
 [ -f "$INSTALL_DIR/uninstall.sh" ] && chmod +x "$INSTALL_DIR/uninstall.sh"
 
 if [ "$EDIT_BIN" -eq 1 ]; then

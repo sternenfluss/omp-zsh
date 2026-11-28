@@ -1,18 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildBrowserLaunchCommand,
   buildLintFixPrompt,
   buildPastePrompt,
   buildTestFixPrompt,
   detectLintCommand,
   detectTestCommand,
+  extractSessionUrls,
+  getSessionArtifactsDir,
+  listSessionArtifacts,
   readClipboard,
+  resolveArtifactChoice,
+  resolveBrowseUrl,
   stripAnsi,
   truncateCommandOutput,
   type ExecFn,
+  type SessionArtifact,
 } from "../src/local-cmd.ts";
 
 describe("Local inline command helpers (src/local-cmd.ts)", () => {
@@ -343,4 +350,198 @@ describe("Local inline command helpers (src/local-cmd.ts)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("Session artifact commands", () => {
+  test("getSessionArtifactsDir removes only a trailing .jsonl suffix, case-insensitively", () => {
+    expect(getSessionArtifactsDir("sessions/2026-04-10T12-30-00_id.jsonl")).toBe("sessions/2026-04-10T12-30-00_id");
+    expect(getSessionArtifactsDir("sessions/chat.JSONL")).toBe("sessions/chat");
+    expect(getSessionArtifactsDir("sessions.jsonl/chat.other")).toBe("sessions.jsonl/chat.other");
+  });
+
+  test("listSessionArtifacts returns recursive file metadata sorted by mtime and path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-artifacts-"));
+    try {
+      const root = join(dir, "chat");
+      const sessionFile = `${root}.jsonl`;
+      expect(listSessionArtifacts(sessionFile)).toEqual([]);
+      mkdirSync(join(root, "notes"), { recursive: true });
+      mkdirSync(join(root, ".private"));
+      const newest = join(root, "notes", "PLAN.md");
+      const date = new Date("2026-04-10T12:00:00.000Z");
+      for (const path of [join(root, "a.txt"), join(root, "z.txt"), newest]) {
+        writeFileSync(path, "plan");
+        utimesSync(path, date, path === newest ? new Date(date.getTime() + 1000) : date);
+      }
+      writeFileSync(join(root, ".secret"), "hidden");
+      writeFileSync(join(root, ".private", "notes.txt"), "hidden directory");
+
+      const artifacts = listSessionArtifacts(sessionFile);
+      expect(artifacts.map(({ relPath }) => relPath)).toEqual(["notes/PLAN.md", "a.txt", "z.txt"]);
+      expect(artifacts[0]).toEqual({
+        name: "PLAN.md",
+        relPath: "notes/PLAN.md",
+        absPath: newest,
+        size: 4,
+        mtimeMs: date.getTime() + 1000,
+      });
+      expect(listSessionArtifacts(sessionFile, true).map(({ relPath }) => relPath)).toContain(".private/notes.txt");
+      expect(listSessionArtifacts(sessionFile, true).map(({ relPath }) => relPath)).toContain(".secret");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveArtifactChoice handles local refs, exact paths/names, and ambiguous fuzzy matches", () => {
+    const artifacts: SessionArtifact[] = ["notes/PLAN.md", "notes/plan-summary.md", "older/PLAN.md", "README.md"]
+      .map((relPath, index) => ({
+        name: relPath.split("/").at(-1)!,
+        relPath,
+        absPath: `/session/${relPath}`,
+        size: 12,
+        mtimeMs: 1000 - index,
+      }));
+    expect(resolveArtifactChoice(artifacts)).toEqual({ matches: artifacts });
+    expect(resolveArtifactChoice(artifacts, "local://notes/PLAN.md")).toEqual({ artifact: artifacts[0] });
+    expect(resolveArtifactChoice(artifacts.slice(0, 2), "local://PLAN.md")).toEqual({ artifact: artifacts[0] });
+    expect(resolveArtifactChoice(artifacts, "PLAN.md")).toEqual({ matches: [artifacts[0], artifacts[2]] });
+    expect(resolveArtifactChoice(artifacts, "SUMMary")).toEqual({ artifact: artifacts[1] });
+    expect(resolveArtifactChoice(artifacts, "NoTeS/")).toEqual({ matches: artifacts.slice(0, 2) });
+    expect(resolveArtifactChoice(artifacts, "missing").error).toContain("missing");
+  });
+
+  test(":local prints single choices, lists ambiguous artifacts on stderr, and accepts hidden paths", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-artifact-cli-"));
+    try {
+      const root = join(dir, "chat");
+      const run = (...query: string[]) => spawnSync(process.execPath, [
+        "src/local-cmd.ts", "local", "--session-file", `${root}.jsonl`, "--", ...query,
+      ], { encoding: "utf8" });
+      expect(run().stderr).toContain("No artifacts");
+
+      mkdirSync(join(root, ".hidden"), { recursive: true });
+      const plan = join(root, "PLAN draft.md");
+      const secret = join(root, ".hidden", "notes.md");
+      writeFileSync(plan, "draft");
+      writeFileSync(secret, "hidden notes");
+      expect(run()).toMatchObject({ status: 0, stdout: `${plan}\n`, stderr: "" });
+      expect(run("local://.hidden/notes.md")).toMatchObject({ status: 0, stdout: `${secret}\n`, stderr: "" });
+
+      writeFileSync(join(root, "PLAN.md"), "final");
+      expect(run("local://PLAN", "draft.md")).toMatchObject({ status: 0, stdout: `${plan}\n`, stderr: "" });
+      const ambiguous = run("plan");
+      expect(ambiguous).toMatchObject({ status: 1, stdout: "" });
+      expect(ambiguous.stderr).toContain("PLAN draft.md  5 B");
+      expect(ambiguous.stderr).toContain("PLAN.md");
+      expect(ambiguous.stderr).not.toContain(".hidden");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Session browser commands", () => {
+  const latest = "https://docs.example.test/latest?foo=1&bar=2";
+  const shared = "https://docs.example.test/shared";
+  const older = "http://news.example.test/older";
+
+  test("extractSessionUrls deduplicates newest-first, ignoring old branches and user messages", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-session-links-"));
+    try {
+      const sessionFile = join(dir, "chat.jsonl");
+      expect(extractSessionUrls(sessionFile)).toEqual([]);
+      writeFileSync(sessionFile, [
+        { type: "message", message: { role: "assistant", content: "https://example.test/pre-reset" } },
+        { type: "reset_boundary" },
+        { type: "message", message: { role: "assistant", content: `Older ${older}, also ${shared}.` } },
+        { type: "message", message: { role: "user", content: "https://example.test/user-link" } },
+        { type: "message", message: { role: "assistant", content: [{ type: "text", text: `[Shared](${shared}) and [Latest](${latest})` }] } },
+      ].map((entry) => JSON.stringify(entry)).join("\n"));
+      expect(extractSessionUrls(sessionFile)).toEqual([latest, shared, older].map((url) => ({ url, label: url })));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveBrowseUrl handles direct URLs, newest-first indexes, labels, and substring matches", () => {
+    const urls = [
+      { url: latest, label: "Reference" },
+      { url: shared, label: "Manual" },
+      { url: older, label: "News Archives" },
+    ];
+    expect(resolveBrowseUrl([], latest)).toEqual({ url: latest });
+    expect(resolveBrowseUrl([], "http://other.example.test/")).toEqual({ url: "http://other.example.test/" });
+    expect(resolveBrowseUrl([]).error).toContain("No links");
+    expect(resolveBrowseUrl(urls.slice(0, 1))).toEqual({ url: latest });
+    expect(resolveBrowseUrl(urls)).toEqual({ matches: urls });
+    expect(resolveBrowseUrl(urls, "1")).toEqual({ url: latest });
+    expect(resolveBrowseUrl(urls, "3")).toEqual({ url: older });
+    expect(resolveBrowseUrl(urls, "0").error).toBeDefined();
+    expect(resolveBrowseUrl(urls, "4").error).toBeDefined();
+    expect(resolveBrowseUrl(urls, "ARCHIVES")).toEqual({ url: older });
+    expect(resolveBrowseUrl(urls, "SHARED")).toEqual({ url: shared });
+    expect(resolveBrowseUrl(urls, "docs.example")).toEqual({ matches: urls.slice(0, 2) });
+    expect(resolveBrowseUrl(urls, "missing").error).toContain("missing");
+  });
+
+  test("buildBrowserLaunchCommand uses the available WSL and Linux fallbacks", () => {
+    const wsl = { platform: "linux", env: { WSL_DISTRO_NAME: "Ubuntu" } } as const;
+    const linux = { platform: "linux", isWsl: false } as const;
+    expect(buildBrowserLaunchCommand(latest, { ...wsl, hasCmd: () => true })).toEqual({ cmd: "wslview", args: [latest] });
+    expect(buildBrowserLaunchCommand(latest, { ...wsl, hasCmd: (name) => name !== "wslview" })).toEqual({
+      cmd: "powershell.exe", args: ["-NoProfile", "-Command", "Start-Process", latest],
+    });
+    expect(buildBrowserLaunchCommand(latest, { ...wsl, hasCmd: (name) => name === "cmd.exe" })).toEqual({
+      cmd: "cmd.exe", args: ["/c", "start", "", latest],
+    });
+    expect(buildBrowserLaunchCommand(latest, { ...linux, hasCmd: () => true })).toEqual({ cmd: "xdg-open", args: [latest] });
+    expect(buildBrowserLaunchCommand(latest, { ...linux, hasCmd: (name) => name === "gio" })).toEqual({ cmd: "gio", args: ["open", latest] });
+    expect(buildBrowserLaunchCommand(latest, { ...linux, hasCmd: (name) => name === "sensible-browser" })).toEqual({
+      cmd: "sensible-browser", args: [latest],
+    });
+    expect(buildBrowserLaunchCommand(latest, { ...linux, hasCmd: () => false })).toBeNull();
+  });
+
+  test("buildBrowserLaunchCommand uses macOS open and Windows start", () => {
+    expect(buildBrowserLaunchCommand(latest, { platform: "darwin" })).toEqual({ cmd: "open", args: [latest] });
+    expect(buildBrowserLaunchCommand(latest, { platform: "win32" })).toEqual({ cmd: "cmd.exe", args: ["/c", "start", "", latest] });
+  });
+
+  test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+    ":browse launches the latest link without a TTY and displays the URL",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "omp-zsh-browse-cli-"));
+      const watcher = watch(dir, { persistent: false });
+      try {
+        const sessionFile = join(dir, "chat.jsonl");
+        const launched = join(dir, "opened.txt");
+        writeFileSync(sessionFile, [older, latest].map((url) => JSON.stringify({
+          type: "message", message: { role: "assistant", content: url },
+        })).join("\n"));
+        for (const opener of ["open", "xdg-open", "wslview"]) {
+          writeFileSync(join(dir, opener), [
+            "#!/bin/sh",
+            'printf "%s\\n" "$1" > "$BROWSER_ARG_FILE.tmp"',
+            '/bin/mv "$BROWSER_ARG_FILE.tmp" "$BROWSER_ARG_FILE"',
+            "",
+          ].join("\n"), { mode: 0o700 });
+        }
+        const { promise: opened, resolve, reject } = Promise.withResolvers<void>();
+        watcher.once("error", reject);
+        watcher.on("change", (_, filename) => {
+          if (filename === "opened.txt") resolve();
+        });
+        const result = spawnSync(process.execPath, ["src/local-cmd.ts", "browse", "--session-file", sessionFile], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: dir, BROWSER_ARG_FILE: launched },
+        });
+        expect(result).toMatchObject({ status: 0, stdout: `Opened ${latest}\n`, stderr: "" });
+        await opened;
+        expect(readFileSync(launched, "utf8")).toBe(`${latest}\n`);
+      } finally {
+        watcher.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -82,9 +82,8 @@ format = '$output'
 ```
 
 ### Indicator Format
-- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, and height-stepped thinking-effort block.
-- **Idle (no session):** muted `π` and configured default (or active `OMP_ZSH_MODEL_OVERRIDE`).
-
+- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
+- **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
 ### Thinking Effort Glyph Scale
 | Level | Glyph |
 |---|---|
@@ -134,9 +133,10 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 ### Execution & Approvals
 | Variable | Default | Description |
 |---|---|---|
+| `OMP_ZSH_SERVICE_TIER` | unset | Active service tier (`priority`, `ultrafast`, `flex`) managed by `:fast` / `:slow` and forwarded via `--service-tier` |
 | `OMP_ZSH_APPROVAL_MODE` | unset | Override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts |
 | `OMP_ZSH_ALLOW_HOME` | `0` | Set to `1` to pass `--allow-home` to `omp` |
-
+| `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` | unset | Override auto-detected project commands for `:test` and `:lint` |
 ### TUI & Shell Command Context
 | Variable | Default | Description |
 |---|---|---|

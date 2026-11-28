@@ -7,6 +7,7 @@ import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
   extractToolParameters,
+  flattenTodoItems,
   formatBashExecutionFooter,
   formatBtwHistory,
   formatBtwList,
@@ -15,6 +16,8 @@ import {
   formatLoginProviderPreview,
   formatLoginProviderRow,
   formatLogoutAccountDisplay,
+  formatTodoPreview,
+  formatTodoRow,
   formatToolDetail,
   formatToolsList,
   formatToolsTable,
@@ -22,11 +25,13 @@ import {
   mergeToolDetails,
   normalizeLoginProviders,
   normalizeLogoutAccounts,
+  normalizeTodoPhases,
   parseBtwInvocation,
   parseMountedCommandDocs,
   parseRunArgs,
   parseToolsCommandOutput,
   resolveBtwRecord,
+  serializeTodosMarkdown,
   sortLoginProviders,
 } from "../src/rpc-cmd.ts";
 import {
@@ -83,6 +88,89 @@ describe("Bash RPC helpers", () => {
       .toBe("✗ Command cancelled — output added to session context");
     expect(formatBashExecutionFooter({ timedOut: true, exitCode: 1 }, false, false))
       .toBe("✗ Command timed out — output not added to context");
+  });
+});
+
+describe("Todo RPC helpers", () => {
+  const phases = normalizeTodoPhases([
+    {
+      id: "build",
+      name: "Build",
+      tasks: [
+        { id: "active", content: "Wire the editor", status: "in_progress", notes: "Use the controlling TTY." },
+        { id: "default", content: "Run checks", status: "unknown" },
+        { content: "Replace old path", status: "dropped" },
+        { content: "Skip migration", status: "abandoned", notes: false },
+      ],
+    },
+    { name: "Ship", tasks: [{ id: "active", content: "Draft release", status: "completed" }] },
+  ]);
+
+  test("normalizes OMP phases with no IDs and skips malformed entries", () => {
+    expect(normalizeTodoPhases(null)).toEqual([]);
+    expect(normalizeTodoPhases([
+      null, 42, { name: "Bad", tasks: {} },
+      { name: "Good", tasks: [null, {}, { content: " " }, { content: "One", status: "pending" }] },
+    ])).toEqual([{ id: "phase-1", name: "Good", tasks: [{ id: "task-1", content: "One", status: "pending" }] }]);
+    expect(phases[0].id).toBe("build");
+    expect(phases[0].tasks).toEqual([
+      { id: "active", content: "Wire the editor", status: "in_progress", notes: "Use the controlling TTY." },
+      { id: "default", content: "Run checks", status: "pending" },
+      { id: "task-3", content: "Replace old path", status: "abandoned" },
+      { id: "task-4", content: "Skip migration", status: "abandoned" },
+    ]);
+    expect(phases[1].tasks[0].status).toBe("completed");
+  });
+
+  test("flattens phases in order with unique keys even when IDs repeat", () => {
+    const rows = flattenTodoItems(phases);
+    expect(flattenTodoItems([])).toEqual([]);
+    expect(rows.map((r) => [r.index, r.phaseId, r.phaseName, r.task.content])).toEqual([
+      [0, "build", "Build", "Wire the editor"],
+      [1, "build", "Build", "Run checks"],
+      [2, "build", "Build", "Replace old path"],
+      [3, "build", "Build", "Skip migration"],
+      [4, "phase-2", "Ship", "Draft release"],
+    ]);
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+  });
+
+  test("formats todo rows with the requested icons and optional ANSI color", () => {
+    const rows = flattenTodoItems(phases);
+    expect(rows.map((row) => formatTodoRow(row, false))).toEqual([
+      "● [Build] Wire the editor",
+      "○ [Build] Run checks",
+      "✕ [Build] Replace old path",
+      "✕ [Build] Skip migration",
+      "✓ [Ship] Draft release",
+    ]);
+    expect(formatTodoRow(rows[0])).toContain("\x1b[33m●\x1b[0m");
+    expect(formatTodoRow(rows[4])).toContain("\x1b[32m✓\x1b[0m");
+  });
+
+  test("previews the selected task, its notes, and only its phase checklist", () => {
+    const preview = formatTodoPreview(phases, flattenTodoItems(phases)[0].key, false);
+    expect(preview).toStartWith("● Wire the editor\n");
+    expect(preview).toContain("Use the controlling TTY.\n\nBuild\n");
+    expect(preview).toContain("> ● Wire the editor\n  ○ Run checks\n  ✕ Replace old path\n  ✕ Skip migration\n");
+    expect(preview).not.toContain("Draft release");
+    expect(preview).not.toContain("\x1b[");
+    expect(formatTodoPreview(phases, "missing", false)).toBe("Task not found.\n");
+  });
+
+  test("serializes all statuses and separates phases with a blank line", () => {
+    expect(serializeTodosMarkdown([])).toBe("");
+    expect(serializeTodosMarkdown(phases)).toBe([
+      "## Build",
+      "- [-] Wire the editor",
+      "- [ ] Run checks",
+      "- [~] Replace old path",
+      "- [~] Skip migration",
+      "",
+      "## Ship",
+      "- [x] Draft release",
+      "",
+    ].join("\n"));
   });
 });
 
