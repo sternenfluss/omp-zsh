@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { closeSync, existsSync, openSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   THINKING_LEVELS,
@@ -23,11 +23,13 @@ import {
   readConfigDefaultModel,
   readSessionModel,
   readSessionSummary,
+  reconcileTuiExitState,
   renderSessionPreview,
   setSessionPinned,
   type CopyKind,
   type SessionSummary,
 } from "./session.ts";
+import type { TuiExitState } from "./term-context-ext.ts";
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2;38;5;245m";
@@ -64,7 +66,9 @@ function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; 
       a === "--force" ||
       a === "-f" ||
       a === "--yes" ||
-      a === "-y"
+      a === "-y" ||
+      a === "--bc-fresh" ||
+      a === "--was-tui"
     ) {
       const norm = a === "-a" ? "--all" : a === "-f" ? "--force" : a === "-y" ? "--yes" : a;
       flags[norm] = true;
@@ -73,6 +77,9 @@ function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; 
         a === "--active-file" ||
         a === "--query" ||
         a === "--state-file" ||
+        a === "--tui-exit-file" ||
+        a === "--bc-file" ||
+        a === "--override" ||
         a === "--cwd" ||
         a === "--limit") &&
       i + 1 < argv.length
@@ -720,6 +727,66 @@ function cmdSessionInspect(argv: string[]): number {
   return 0;
 }
 
+function cmdTuiSync(argv: string[]): number {
+  const { flags } = parseFlags(argv);
+  const tuiExitFile = strFlag(flags, "--tui-exit-file");
+  const activeSessionId = strFlag(flags, "--active") || "";
+  const activeSessionFile = strFlag(flags, "--active-file") || "";
+  const beforeOverride = strFlag(flags, "--override") || "";
+  const changedBreadcrumbFile = strFlag(flags, "--bc-file");
+  const changedBreadcrumbFresh = Boolean(flags["--bc-fresh"]);
+  const wasTui = Boolean(flags["--was-tui"]);
+  const stateFile = strFlag(flags, "--state-file");
+
+  let exitState: TuiExitState | null = null;
+  if (tuiExitFile && existsSync(tuiExitFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(tuiExitFile, "utf8")) as Partial<TuiExitState>;
+      if (parsed && typeof parsed === "object") {
+        exitState = {
+          sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : "",
+          sessionFile: typeof parsed.sessionFile === "string" ? parsed.sessionFile : "",
+          model: typeof parsed.model === "string" ? parsed.model : "",
+          thinking: typeof parsed.thinking === "string" ? parsed.thinking : "",
+          modelSpec: typeof parsed.modelSpec === "string" ? parsed.modelSpec : "",
+          startModel: typeof parsed.startModel === "string" ? parsed.startModel : "",
+          startThinking: typeof parsed.startThinking === "string" ? parsed.startThinking : "",
+          startModelSpec: typeof parsed.startModelSpec === "string" ? parsed.startModelSpec : "",
+          startCaptured: Boolean(parsed.startCaptured),
+          modelChanged: Boolean(parsed.modelChanged),
+        };
+      }
+    } catch {
+      exitState = null;
+    }
+  }
+
+  const result = reconcileTuiExitState({
+    exitState,
+    activeSessionId,
+    activeSessionFile,
+    beforeOverride,
+    changedBreadcrumbFile,
+    changedBreadcrumbFresh,
+    wasTui,
+  });
+
+  if (result.action === "noop") {
+    return 0;
+  }
+
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: result.action,
+    OMP_ZSH_SESSION_ID: result.sessionId,
+    OMP_ZSH_SESSION_FILE: result.sessionFile,
+    OMP_ZSH_MODEL: result.model,
+    OMP_ZSH_SESSION_TITLE: result.title,
+    OMP_ZSH_SET_OVERRIDE: result.setOverride ? "1" : undefined,
+    OMP_ZSH_NEXT_OVERRIDE: result.setOverride ? (result.nextOverride ?? "") : undefined,
+  });
+  return 0;
+}
+
 function cmdSessionPreview(argv: string[]): number {
   const file = argv[0];
   if (!file) return 1;
@@ -964,6 +1031,8 @@ function main(): number {
       return cmdSessionDelete(rest);
     case "session-inspect":
       return cmdSessionInspect(rest);
+    case "tui-sync":
+      return cmdTuiSync(rest);
     case "session-preview":
       return cmdSessionPreview(rest);
     case "effort":

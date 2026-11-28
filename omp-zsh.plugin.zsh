@@ -167,7 +167,8 @@ _omp_zsh_breadcrumb_sig() {
 
 _omp_zsh_sync_from_tui() {
   local was_tui="$1"
-  shift
+  local tui_exit_file="$2"
+  shift 2
   local -A before_sigs=("$@")
 
   local -a paths=("${(@f)$(_omp_zsh_breadcrumb_paths)}")
@@ -182,43 +183,42 @@ _omp_zsh_sync_from_tui() {
     fi
   done
 
+  local bc_file=""
+  local is_fresh=0
   if [[ -n "$changed_path" ]]; then
     local -a lines=("${(@f)$(<"$changed_path")}")
-    local bc_file="${lines[2]:-}"
-    local is_fresh=0
+    bc_file="${lines[2]:-}"
     local l
     for l in "${lines[@]:2}"; do
       [[ "$l" == "fresh" ]] && is_fresh=1
     done
+  fi
 
-    if (( is_fresh )) || [[ -z "$bc_file" || ! -f "$bc_file" ]]; then
-      if [[ -n "$OMP_ZSH_SESSION_ID" || -n "$OMP_ZSH_SESSION_FILE" ]]; then
-        export OMP_ZSH_SESSION_ID=""
-        export OMP_ZSH_SESSION_FILE=""
-        export OMP_ZSH_MODEL=""
-        export OMP_ZSH_MODEL_OVERRIDE=""
-        export OMP_ZSH_BTW_ID=""
-        _omp_zsh_dim "Cleared shell session (fresh session in omp TUI)."
-      fi
-      return 0
-    fi
+  local state_file
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 0
+  local -a sync_args=(
+    tui-sync
+    --active "$OMP_ZSH_SESSION_ID"
+    --active-file "$OMP_ZSH_SESSION_FILE"
+    --override "$OMP_ZSH_MODEL_OVERRIDE"
+    --state-file "$state_file"
+  )
+  [[ -n "$tui_exit_file" && -s "$tui_exit_file" ]] && sync_args+=(--tui-exit-file "$tui_exit_file")
+  [[ -n "$bc_file" ]] && sync_args+=(--bc-file "$bc_file")
+  (( is_fresh )) && sync_args+=(--bc-fresh)
+  (( was_tui )) && sync_args+=(--was-tui)
 
-    local state_file
-    state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 0
-    if bun "${_OMP_ZSH_DIR}/src/cli.ts" session-inspect "$bc_file" --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file" 2>/dev/null; then
+  if bun "${_OMP_ZSH_DIR}/src/cli.ts" "${sync_args[@]}" 2>/dev/null; then
+    if [[ -s "$state_file" ]]; then
       _omp_zsh_apply_session_state "$state_file"
+    else
+      _omp_zsh_prune_stale_session || true
     fi
-    rm -f "$state_file"
-    return 0
+  else
+    _omp_zsh_prune_stale_session || true
   fi
-
-  # No breadcrumb change: still catch externally deleted session and clear override on :tui exit
-  if _omp_zsh_prune_stale_session; then
-    return 0
-  fi
-  if (( was_tui )) && [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
-    export OMP_ZSH_MODEL_OVERRIDE=""
-  fi
+  rm -f "$state_file"
+  return 0
 }
 
 _omp_zsh_now_epoch() {
@@ -465,28 +465,36 @@ _omp_zsh_run_omp_interactive() {
     esac
   done
 
-  local ack_file="" rc
-  if (( ! skip_ext )) && [[ "${OMP_ZSH_TERM_CONTEXT:-1}" == "1" && "${OMP_ZSH_TERM_CONTEXT_TUI:-1}" == "1" ]] \
-    && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
-    ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
-    local ext_path="${_OMP_ZSH_DIR}/src/term-context-ext.ts"
-    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
-    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
-    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
-    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
-    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
-    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
-    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
-    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
-    local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
-    command omp -e "$ext_path" "$@"
-    rc=$?
+  local ack_file="" tui_exit_file="" rc
+  local ext_path="${_OMP_ZSH_DIR}/src/term-context-ext.ts"
+  if (( ! skip_ext )); then
+    tui_exit_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-tui-exit.XXXXXX") || tui_exit_file=""
+    local -x _OMP_ZSH_TUI_EXIT_STATE_FILE="$tui_exit_file"
+    if [[ "${OMP_ZSH_TERM_CONTEXT:-1}" == "1" && "${OMP_ZSH_TERM_CONTEXT_TUI:-1}" == "1" ]] \
+      && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+      ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
+      local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+      local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+      local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+      local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+      local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+      local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+      local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+      local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+      local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
+      command omp -e "$ext_path" "$@"
+      rc=$?
+    else
+      command omp -e "$ext_path" "$@"
+      rc=$?
+    fi
   else
     command omp "$@"
     rc=$?
   fi
 
-  _omp_zsh_sync_from_tui "$was_tui" "${(@kv)before_sigs}"
+  _omp_zsh_sync_from_tui "$was_tui" "$tui_exit_file" "${(@kv)before_sigs}"
+  [[ -n "$tui_exit_file" ]] && rm -f "$tui_exit_file"
   if [[ -n "$ack_file" ]]; then
     _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
     rm -f "$ack_file"
@@ -588,6 +596,7 @@ _omp_zsh_apply_session_state() {
   [[ -s "$state_file" ]] || return 0
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
   local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE=""
+  local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
   source "$state_file"
   case "$OMP_ZSH_ACTION" in
     new)
@@ -622,7 +631,11 @@ _omp_zsh_apply_session_state() {
       ;;
     inherit)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-      export OMP_ZSH_MODEL_OVERRIDE=""
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+      else
+        export OMP_ZSH_MODEL_OVERRIDE=""
+      fi
       export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
@@ -633,7 +646,37 @@ _omp_zsh_apply_session_state() {
       ;;
     inherit_same)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-      export OMP_ZSH_MODEL_OVERRIDE=""
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+      else
+        export OMP_ZSH_MODEL_OVERRIDE=""
+      fi
+      ;;
+    fresh)
+      export OMP_ZSH_SESSION_ID=""
+      export OMP_ZSH_SESSION_FILE=""
+      export OMP_ZSH_MODEL=""
+      export OMP_ZSH_BTW_ID=""
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+      else
+        export OMP_ZSH_MODEL_OVERRIDE=""
+      fi
+      if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+        _omp_zsh_dim "Cleared shell session (fresh session in omp TUI); model set to: ${OMP_ZSH_MODEL_OVERRIDE}"
+      else
+        _omp_zsh_dim "Cleared shell session (fresh session in omp TUI)."
+      fi
+      ;;
+    model_only)
+      if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
+        export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
+        if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+          _omp_zsh_dim "Model set to: ${OMP_ZSH_MODEL_OVERRIDE} (from omp TUI)"
+        else
+          _omp_zsh_dim "Cleared model override (using updated omp default)."
+        fi
+      fi
       ;;
     deleted_active)
       export OMP_ZSH_SESSION_ID=""

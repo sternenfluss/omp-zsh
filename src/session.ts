@@ -13,6 +13,8 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { splitModelSpec } from "./models.ts";
+import type { TuiExitState } from "./term-context-ext.ts";
 
 export interface SessionState {
   sessionId?: string;
@@ -1028,4 +1030,141 @@ export function dumpSessionTranscript(sessionFile: string, includeAll = false): 
   }
 
   return lines.join("\n").trimEnd() + "\n";
+}
+
+// ---------------------------------------------------------------------------
+// TUI exit reconciliation (shell -> TUI -> model/session change -> shell)
+// ---------------------------------------------------------------------------
+
+export interface ReconcileTuiExitOptions {
+  exitState: TuiExitState | null;
+  activeSessionId: string;
+  activeSessionFile: string;
+  beforeOverride: string;
+  changedBreadcrumbFile?: string;
+  changedBreadcrumbFresh?: boolean;
+  wasTui: boolean;
+  cwd?: string;
+  agentDir?: string;
+}
+
+export interface ReconcileTuiExitResult {
+  action: "inherit" | "inherit_same" | "fresh" | "model_only" | "noop";
+  sessionId?: string;
+  sessionFile?: string;
+  model?: string;
+  title?: string;
+  setOverride: boolean;
+  nextOverride?: string;
+}
+
+export function reconcileTuiExitState(opts: ReconcileTuiExitOptions): ReconcileTuiExitResult {
+  const {
+    exitState,
+    activeSessionId,
+    activeSessionFile,
+    beforeOverride,
+    changedBreadcrumbFile,
+    changedBreadcrumbFresh,
+    wasTui,
+    cwd,
+    agentDir,
+  } = opts;
+
+  // Determine whether a persisted session JSONL exists on disk for the TUI exit
+  let persistedFile: string | null = null;
+  if (exitState?.sessionFile && existsSync(exitState.sessionFile)) {
+    persistedFile = exitState.sessionFile;
+  } else if (changedBreadcrumbFile && !changedBreadcrumbFresh && existsSync(changedBreadcrumbFile)) {
+    persistedFile = changedBreadcrumbFile;
+  } else if (!exitState && !changedBreadcrumbFresh && activeSessionFile && existsSync(activeSessionFile)) {
+    persistedFile = activeSessionFile;
+  }
+
+  if (persistedFile) {
+    const summary = readSessionSummary(persistedFile);
+    const id = summary?.id || exitState?.sessionId || extractSessionIdFromFile(persistedFile) || "";
+    if (!id) {
+      return { action: "noop", setOverride: false };
+    }
+    const fileModel = summary?.model || readSessionModel(persistedFile) || "";
+    const fileParts = splitModelSpec(fileModel);
+
+    const exitModel = exitState?.model || "";
+    const exitThinking = exitState?.thinking || "";
+    const exitSpec = exitState?.modelSpec || exitModel;
+
+    const baseDiffers = Boolean(exitModel && exitModel !== fileParts.model);
+    const thinkingDiffers = Boolean(
+      exitState?.modelChanged && exitThinking && exitThinking !== (fileParts.thinking || ""),
+    );
+    const needsOverride = baseDiffers || thinkingDiffers;
+
+    const action = id === activeSessionId ? "inherit_same" : "inherit";
+    const shouldTouchOverride = Boolean(exitState || changedBreadcrumbFile || wasTui || beforeOverride);
+    return {
+      action,
+      sessionId: id,
+      sessionFile: persistedFile,
+      model: needsOverride ? exitSpec : fileModel || exitSpec,
+      title: summary?.title || "",
+      setOverride: needsOverride || shouldTouchOverride,
+      nextOverride: needsOverride ? exitSpec : "",
+    };
+  }
+
+  // No persisted session file on disk (fresh lazy TUI session or /new without a turn)
+  const hadActive = Boolean(activeSessionId || activeSessionFile);
+  const sessionCleared =
+    hadActive &&
+    Boolean(
+      changedBreadcrumbFresh ||
+        (exitState?.sessionId && exitState.sessionId !== activeSessionId) ||
+        (activeSessionFile && !existsSync(activeSessionFile)),
+    );
+
+  const cfgDefault = readConfigDefaultModel(cwd, agentDir) || "";
+  const cfgParts = splitModelSpec(cfgDefault);
+  const beforeBase = splitModelSpec(beforeOverride || cfgDefault).model;
+
+  const modelChanged = Boolean(
+    exitState?.model &&
+      (exitState.startCaptured
+        ? exitState.modelChanged
+        : beforeBase
+          ? exitState.model !== beforeBase
+          : false),
+  );
+
+  if (modelChanged && exitState) {
+    const matchesConfigDefault = Boolean(
+      cfgParts.model &&
+        cfgParts.model === exitState.model &&
+        (!cfgParts.thinking || cfgParts.thinking === exitState.thinking) &&
+        (!exitState.startCaptured || exitState.thinking === exitState.startThinking),
+    );
+    const nextOverride = matchesConfigDefault ? "" : exitState.modelSpec || exitState.model;
+    if (sessionCleared) {
+      return {
+        action: "fresh",
+        setOverride: true,
+        nextOverride,
+      };
+    }
+    return {
+      action: "model_only",
+      setOverride: true,
+      nextOverride,
+    };
+  }
+
+  if (sessionCleared) {
+    return {
+      action: "fresh",
+      setOverride: true,
+      nextOverride: "",
+    };
+  }
+
+  return { action: "noop", setOverride: false };
 }

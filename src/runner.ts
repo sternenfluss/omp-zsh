@@ -270,7 +270,7 @@ async function run(): Promise<number> {
     writeStateFile(args.stateFile, {
       sessionId: capturedSessionId,
       sessionFile,
-      model: modelFromFile || capturedModel,
+      model: capturedModel || modelFromFile || undefined,
     });
   };
 
