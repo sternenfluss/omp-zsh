@@ -3,7 +3,7 @@ set -eu
 
 REPO_URL="${OMP_ZSH_REPO:-https://github.com/sternenfluss/omp-zsh.git}"
 REPO_REF="${OMP_ZSH_REF:-}"
-
+REPO_VERSION="${OMP_ZSH_VERSION:-}"
 INSTALL_DIR=""
 BIN_DIR="${OMP_ZSH_BIN_DIR:-$HOME/.local/bin}"
 ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
@@ -25,9 +25,10 @@ Install omp-zsh into your Zsh environment.
 Usage:
   ./install.sh [options]
   curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- [options]
+  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.2.0
 
 Options:
+  -v, --version <ver>     Install a specific version tag (e.g. 0.2.0 or v0.2.0)
   --dir <path>            Installation directory
                           (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh)
   --link                  Use the local checkout in-place instead of copying/cloning
@@ -40,7 +41,7 @@ Options:
   --starship-config <p>   Starship config path (default: ~/.config/starship.toml)
   --no-starship           Do not modify Starship config
   --repo <url>            Git repository URL when cloning
-  --ref <branch>          Git branch or tag when cloning (default: repository HEAD)
+  --ref <ref>             Git branch, tag, or commit SHA when cloning (default: repository HEAD)
   -h, --help              Show this help
 EOF
 }
@@ -150,6 +151,11 @@ while [ $# -gt 0 ]; do
       REPO_URL="$2"
       shift 2
       ;;
+    -v|--version)
+      [ $# -ge 2 ] || { printf 'Missing value for --version\n' >&2; exit 1; }
+      REPO_VERSION="$2"
+      shift 2
+      ;;
     --ref)
       [ $# -ge 2 ] || { printf 'Missing value for --ref\n' >&2; exit 1; }
       REPO_REF="$2"
@@ -189,11 +195,72 @@ if [ -z "$INSTALL_DIR" ]; then
   fi
 fi
 
+TARGET_REF=""
+ALT_REF=""
+if [ -n "$REPO_VERSION" ]; then
+  case "$REPO_VERSION" in
+    [0-9]*)
+      TARGET_REF="v${REPO_VERSION}"
+      ALT_REF="$REPO_VERSION"
+      ;;
+    *)
+      TARGET_REF="$REPO_VERSION"
+      ;;
+  esac
+elif [ -n "$REPO_REF" ]; then
+  TARGET_REF="$REPO_REF"
+fi
+
+if [ "$MODE_LINK" -eq 1 ] && [ -n "$TARGET_REF" ]; then
+  printf 'Error: --link cannot be combined with --version or --ref.\n' >&2
+  exit 1
+fi
+
+git_fetch_ref() {
+  repo_dir="$1"
+  ref="$2"
+  git -C "$repo_dir" fetch --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
+    || git -C "$repo_dir" fetch --depth 1 origin "$ref" 2>/dev/null
+}
+
+git_clone_ref() {
+  dest="$1"
+  mkdir -p "$(dirname -- "$dest")"
+  if [ -z "$TARGET_REF" ]; then
+    printf '  Cloning %s -> %s\n' "$REPO_URL" "$dest"
+    git clone --depth 1 "$REPO_URL" "$dest"
+    return 0
+  fi
+  printf '  Cloning %s (%s) -> %s\n' "$REPO_URL" "$TARGET_REF" "$dest"
+  if git clone --depth 1 --branch "$TARGET_REF" "$REPO_URL" "$dest" 2>/dev/null; then
+    return 0
+  fi
+  if [ -n "$ALT_REF" ] && git clone --depth 1 --branch "$ALT_REF" "$REPO_URL" "$dest" 2>/dev/null; then
+    return 0
+  fi
+  # Fallback for commit SHAs or non-branch refs
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  git -C "$dest" init -q
+  git -C "$dest" remote add origin "$REPO_URL"
+  if git_fetch_ref "$dest" "$TARGET_REF"; then
+    git -C "$dest" checkout -q --detach FETCH_HEAD
+    return 0
+  fi
+  if [ -n "$ALT_REF" ] && git_fetch_ref "$dest" "$ALT_REF"; then
+    git -C "$dest" checkout -q --detach FETCH_HEAD
+    return 0
+  fi
+  rm -rf "$dest"
+  printf 'Error: Could not fetch version/ref "%s" from %s\n' "${REPO_VERSION:-$TARGET_REF}" "$REPO_URL" >&2
+  return 1
+}
+
 printf 'Installing omp-zsh...\n'
 
 if [ "$MODE_LINK" -eq 1 ]; then
   printf '  Using local checkout: %s\n' "$INSTALL_DIR"
-elif [ -n "$LOCAL_CHECKOUT" ]; then
+elif [ -n "$LOCAL_CHECKOUT" ] && [ -z "$TARGET_REF" ]; then
   src_real=$(CDPATH= cd -- "$LOCAL_CHECKOUT" && pwd)
   mkdir -p "$INSTALL_DIR"
   dst_real=$(CDPATH= cd -- "$INSTALL_DIR" && pwd)
@@ -217,24 +284,38 @@ else
     exit 1
   fi
   if [ -d "$INSTALL_DIR/.git" ]; then
-    printf '  Updating existing checkout in %s\n' "$INSTALL_DIR"
-    if [ -n "$REPO_REF" ]; then
-      git -C "$INSTALL_DIR" pull --ff-only origin "$REPO_REF"
+    if [ -n "$TARGET_REF" ]; then
+      printf '  Switching checkout in %s -> %s\n' "$INSTALL_DIR" "$TARGET_REF"
+      if git_fetch_ref "$INSTALL_DIR" "$TARGET_REF"; then
+        git -C "$INSTALL_DIR" checkout -q --detach FETCH_HEAD
+      elif [ -n "$ALT_REF" ] && git_fetch_ref "$INSTALL_DIR" "$ALT_REF"; then
+        git -C "$INSTALL_DIR" checkout -q --detach FETCH_HEAD
+      else
+        printf 'Error: Could not fetch version/ref "%s" from %s\n' "${REPO_VERSION:-$TARGET_REF}" "$REPO_URL" >&2
+        exit 1
+      fi
     else
-      git -C "$INSTALL_DIR" pull --ff-only
+      printf '  Updating existing checkout in %s\n' "$INSTALL_DIR"
+      cur_branch=$(git -C "$INSTALL_DIR" symbolic-ref --short -q HEAD || true)
+      if [ -n "$cur_branch" ]; then
+        git -C "$INSTALL_DIR" pull --ff-only
+      else
+        git -C "$INSTALL_DIR" fetch --depth 1 origin HEAD
+        git -C "$INSTALL_DIR" checkout -q --detach FETCH_HEAD
+      fi
     fi
+  elif [ -f "$INSTALL_DIR/omp-zsh.plugin.zsh" ] && [ -n "$TARGET_REF" ]; then
+    # Safely replace a non-git copy install with a versioned git checkout
+    tmp_clone=$(mktemp -d "${TMPDIR:-/tmp}/omp-zsh-ver.XXXXXX")
+    rmdir "$tmp_clone"
+    git_clone_ref "$tmp_clone"
+    rm -rf "$INSTALL_DIR"
+    mv "$tmp_clone" "$INSTALL_DIR"
   elif [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
     printf 'Error: %s already exists and is not a git repo. Pass --dir or remove it first.\n' "$INSTALL_DIR" >&2
     exit 1
   else
-    mkdir -p "$(dirname -- "$INSTALL_DIR")"
-    if [ -n "$REPO_REF" ]; then
-      printf '  Cloning %s (%s) -> %s\n' "$REPO_URL" "$REPO_REF" "$INSTALL_DIR"
-      git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR"
-    else
-      printf '  Cloning %s -> %s\n' "$REPO_URL" "$INSTALL_DIR"
-      git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
-    fi
+    git_clone_ref "$INSTALL_DIR"
   fi
   INSTALL_DIR=$(CDPATH= cd -- "$INSTALL_DIR" && pwd)
 fi

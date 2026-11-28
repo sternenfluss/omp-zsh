@@ -178,4 +178,28 @@ describe("omp-starship-model", () => {
     // Different provider gets a different palette color
     expect(colorOf(a1)).not.toBe(colorOf(g1));
   });
+
+  test("falls back to muted idle state when OMP_ZSH_SESSION_FILE was deleted on disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-stale-"));
+    try {
+      writeFileSync(
+        join(dir, "config.yml"),
+        "modelRoles:\n  default: anthropic/claude-sonnet-4-5:high\n",
+      );
+      const missingFile = join(dir, "2026-11-28_deleted01.jsonl");
+      const env = {
+        PI_CODING_AGENT_DIR: dir,
+        TMPDIR: dir,
+        OMP_ZSH_SESSION_ID: "deleted01",
+        OMP_ZSH_SESSION_FILE: missingFile,
+        OMP_ZSH_MODEL: "google/gemini-2.5-pro:medium",
+      };
+      const out = runIndicator(env);
+      expect(out).toContain("\x1b[2;38;5;141mπ\x1b[0m");
+      expect(stripAnsi(out)).toBe("π anthropic/claude-sonnet-4-5 ▆");
+      expect(runIndicator(env, ["--plain"])).toBe("anthropic/claude-sonnet-4-5:high");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

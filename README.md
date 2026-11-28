@@ -23,9 +23,22 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
 
+### Install a specific version
+Pass `--version <ver>` (accepts `0.2.0` or `v0.2.0`) or `--ref <branch|tag|sha>`:
+```sh
+# Fresh install of a pinned release
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.2.0
+
+# Or switch an existing installation to any release tag (upgrade or downgrade)
+omp-zsh install --version 0.2.0
+```
+You can also set `OMP_ZSH_VERSION=0.2.0` (or `OMP_ZSH_REF=<ref>`).
+
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
+# Or pin a specific release tag:
+bun add -g github:sternenfluss/omp-zsh#v0.2.0
 ```
 Then add to `~/.zshrc`:
 ```zsh
@@ -40,12 +53,13 @@ The repository root contains `omp-zsh.plugin.zsh` and automatically adds `bin/` 
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh`
-- **Zap:** `plug "sternenfluss/omp-zsh"`
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.2.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.2.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
+  # tag = "v0.2.0"
   ```
 - **Manual / local development checkout:**
   ```sh
@@ -83,10 +97,11 @@ omp-zsh uninstall
 | `:model <spec\|query>` | Switch directly (`provider/model[:effort]`, `:effort` shorthand, unique match, or pre-filtered `fzf` picker) |
 | `:model list [query]` | List configured models (add `--all` for full catalog; alias: `:models`) |
 | `:model reset` | Clear shell model override |
-| `:sessions [query]` | Open interactive `fzf` session picker with live conversation preview (`Enter` attach, `Ctrl-O` open TUI, `Ctrl-L` this dir, `Ctrl-A` all dirs, `Ctrl-N` new; aliases: `:session`, `:s`) |
+| `:sessions [query]` | Open interactive `fzf` session picker with live conversation preview (`Enter` attach, `Ctrl-O` open TUI, `Ctrl-D` delete, `Ctrl-L` this dir, `Ctrl-A` all dirs, `Ctrl-N` new; aliases: `:session`, `:s`) |
 | `:sessions list [q]` | Print recent sessions (add `--cwd` to filter to current directory) |
 | `:resume [id\|query]` | Attach by session ID prefix, search query, or interactive picker (no arg) |
 | `:continue [--any]` | Attach to the most recent session in current directory (falls back to latest global; alias: `:c`) |
+| `:delete [-f] [id\|query]` | Delete the active session (or a matching/picked session) plus its artifacts & lockfile; refuses sessions held by a running `omp` unless `-f`/`--force` (aliases: `:del`, `:rm`, `:sessions delete`) |
 | `:new` | Clear current shell session so the next `:` starts fresh |
 | `:tui` | Open current shell session in full interactive `omp` TUI |
 | `:status` | Show current shell session ID, file, model, and override |

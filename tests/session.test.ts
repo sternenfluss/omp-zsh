@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
+  deleteSessionFiles,
   extractSessionIdFromFile,
   findSessionFile,
   formatRelativeTime,
@@ -93,7 +95,8 @@ describe("session helpers", () => {
       writeFileSync(
         file1,
         [
-          JSON.stringify({ type: "title", title: "Fix auth bug" }),
+          JSON.stringify({ type: "title", title: "Initial title" }),
+          JSON.stringify({ type: "title_change", title: "Fix auth bug" }),
           JSON.stringify({ type: "session", version: 3, id: "aaa11111-0000", cwd: "/proj/a" }),
           JSON.stringify({ type: "model_change", model: "anthropic/claude-sonnet-4-5" }),
           JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
@@ -141,6 +144,158 @@ describe("session helpers", () => {
       expect(formatRelativeTime(100_000, 130_000)).toBe("now");
       expect(formatRelativeTime(100_000, 400_000)).toBe("5m");
       expect(formatRelativeTime(100_000, 100_000 + 7_200_000)).toBe("2h");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("deletes session jsonl, sibling artifact dir, lockfile, and starship cache while honoring lease check", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-delete-test-"));
+    try {
+      const sessDir = join(dir, "sessions", "-workspace");
+      mkdirSync(sessDir, { recursive: true });
+      const stem = "2026-11-28T01-00-00-000Z_ddd44444-1111";
+      const jsonl = join(sessDir, `${stem}.jsonl`);
+      const artifactsDir = join(sessDir, stem);
+      const lockFile = join(sessDir, `.${stem}.jsonl.lock.os`);
+      const cacheDir = join(dir, "cache");
+      const cacheFile = join(cacheDir, `${stem}.jsonl.cache`);
+
+      writeFileSync(
+        jsonl,
+        JSON.stringify({ type: "session", version: 3, id: "ddd44444-1111", cwd: "/proj" }) + "\n",
+      );
+      mkdirSync(join(artifactsDir, "btw-history"), { recursive: true });
+      writeFileSync(join(artifactsDir, "btw-history", "entry.json"), "{}");
+      writeFileSync(lockFile, "");
+      mkdirSync(cacheDir, { recursive: true });
+      writeFileSync(cacheFile, "sig\nmodel\n\n0\n0\n");
+
+      // Held lease refuses deletion without force
+      const heldRes = deleteSessionFiles(jsonl, {
+        leaseChecker: () => "held",
+        cacheDir,
+      });
+      expect(heldRes.deleted).toBe(false);
+      expect(heldRes.reason).toBe("held");
+      expect(existsSync(jsonl)).toBe(true);
+      expect(existsSync(artifactsDir)).toBe(true);
+
+      // Free lease deletes jsonl, artifacts, lockfile, and starship cache
+      const okRes = deleteSessionFiles(jsonl, {
+        leaseChecker: () => "free",
+        cacheDir,
+      });
+      expect(okRes.deleted).toBe(true);
+      expect(okRes.id).toBe("ddd44444-1111");
+      expect(existsSync(jsonl)).toBe(false);
+      expect(existsSync(artifactsDir)).toBe(false);
+      expect(existsSync(lockFile)).toBe(false);
+      expect(existsSync(cacheFile)).toBe(false);
+
+      // Second call reports not_found cleanly
+      const missingRes = deleteSessionFiles(jsonl, { leaseChecker: () => "free", cacheDir });
+      expect(missingRes.deleted).toBe(false);
+      expect(missingRes.reason).toBe("not_found");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cli session-delete handles active delete, non-active delete, stale clear, and non-TTY guard", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-cli-del-"));
+    const cliPath = resolve(import.meta.dir, "..", "src", "cli.ts");
+    try {
+      const sessDir = join(dir, "sessions", "-workspace");
+      mkdirSync(sessDir, { recursive: true });
+      const f1 = join(sessDir, "2026-11-28T01-00-00-000Z_eee55555-0001.jsonl");
+      const f2 = join(sessDir, "2026-11-28T01-05-00-000Z_fff66666-0002.jsonl");
+      writeFileSync(
+        f1,
+        [
+          JSON.stringify({ type: "title", title: "Active task" }),
+          JSON.stringify({ type: "session", version: 3, id: "eee55555-0001", cwd: "/proj" }),
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        f2,
+        [
+          JSON.stringify({ type: "title", title: "Other task" }),
+          JSON.stringify({ type: "session", version: 3, id: "fff66666-0002", cwd: "/proj" }),
+        ].join("\n") + "\n",
+      );
+      const stateFile = join(dir, "state.sh");
+      const env = { ...process.env, PI_CODING_AGENT_DIR: dir, TMPDIR: dir };
+
+      // 1. Non-TTY without --force refuses
+      const refused = spawnSync(
+        "bun",
+        [cliPath, "session-delete", "--active", "eee55555-0001", "--active-file", f1, "--state-file", stateFile],
+        { env, encoding: "utf8" },
+      );
+      expect(refused.status).toBe(1);
+      expect(existsSync(f1)).toBe(true);
+
+      // 2. Delete non-active session by ID prefix with --force
+      const delOther = spawnSync(
+        "bun",
+        [
+          cliPath,
+          "session-delete",
+          "--active",
+          "eee55555-0001",
+          "--active-file",
+          f1,
+          "--state-file",
+          stateFile,
+          "--force",
+          "--",
+          "fff66666",
+        ],
+        { env, encoding: "utf8" },
+      );
+      expect(delOther.status).toBe(0);
+      expect(existsSync(f2)).toBe(false);
+      expect(existsSync(f1)).toBe(true);
+      expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_ACTION='deleted'");
+
+      // 3. Delete active session with --force -> deleted_active
+      const delActive = spawnSync(
+        "bun",
+        [
+          cliPath,
+          "session-delete",
+          "--active",
+          "eee55555-0001",
+          "--active-file",
+          f1,
+          "--state-file",
+          stateFile,
+          "--force",
+        ],
+        { env, encoding: "utf8" },
+      );
+      expect(delActive.status).toBe(0);
+      expect(existsSync(f1)).toBe(false);
+      expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_ACTION='deleted_active'");
+
+      // 4. Stale active session already missing on disk -> cleared
+      const delStale = spawnSync(
+        "bun",
+        [
+          cliPath,
+          "session-delete",
+          "--active",
+          "eee55555-0001",
+          "--active-file",
+          f1,
+          "--state-file",
+          stateFile,
+        ],
+        { env, encoding: "utf8" },
+      );
+      expect(delStale.status).toBe(0);
+      expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_ACTION='cleared'");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

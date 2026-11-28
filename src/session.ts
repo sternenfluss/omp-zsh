@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 
 export interface SessionState {
   sessionId?: string;
@@ -249,7 +250,7 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
       continue;
     }
     const type = obj.type;
-    if (type === "title" && typeof obj.title === "string" && obj.title.trim()) {
+    if ((type === "title" || type === "title_change") && typeof obj.title === "string" && obj.title.trim()) {
       title = obj.title.trim();
     } else if (type === "session") {
       if (typeof obj.id === "string" && obj.id) id = obj.id;
@@ -482,4 +483,157 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
   }
 
   return lines.join("\n") + "\n";
+}
+
+export type LeaseStatus = "free" | "held" | "unknown";
+export type LeaseChecker = (sessionId: string) => LeaseStatus;
+
+export function checkSessionLease(sessionId: string): LeaseStatus {
+  const id = sessionId.trim();
+  if (!id) return "free";
+  try {
+    const res = spawnSync("omp", ["session", "lease", "--json", "--", id], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (res.status !== 0 || typeof res.stdout !== "string" || !res.stdout.trim()) {
+      return "unknown";
+    }
+    const parsed = JSON.parse(res.stdout) as { held?: unknown; unknown?: unknown };
+    const held = Array.isArray(parsed.held) ? parsed.held : [];
+    const unknown = Array.isArray(parsed.unknown) ? parsed.unknown : [];
+    if (held.includes(id)) return "held";
+    if (unknown.includes(id)) return "unknown";
+    return "free";
+  } catch {
+    return "unknown";
+  }
+}
+
+export interface SessionRelatedPaths {
+  jsonl: string;
+  artifactsDir: string;
+  lockFile: string;
+}
+
+export function getSessionRelatedPaths(sessionFile: string): SessionRelatedPaths {
+  const artifactsDir = sessionFile.endsWith(".jsonl")
+    ? sessionFile.slice(0, -".jsonl".length)
+    : "";
+  const lockFile = join(dirname(sessionFile), `.${basename(sessionFile)}.lock.os`);
+  return { jsonl: sessionFile, artifactsDir, lockFile };
+}
+
+export interface DeleteSessionOptions {
+  force?: boolean;
+  leaseChecker?: LeaseChecker;
+  cacheDir?: string;
+}
+
+export interface DeleteSessionResult {
+  deleted: boolean;
+  reason?: "not_found" | "held" | "invalid_path" | "error";
+  id: string;
+  file: string;
+  removedPaths: string[];
+  error?: string;
+}
+
+export function deleteSessionFiles(
+  sessionFile: string,
+  opts: DeleteSessionOptions = {},
+): DeleteSessionResult {
+  const id = extractSessionIdFromFile(sessionFile) || "";
+  if (!sessionFile || !sessionFile.endsWith(".jsonl")) {
+    return {
+      deleted: false,
+      reason: "invalid_path",
+      id,
+      file: sessionFile,
+      removedPaths: [],
+      error: "Not a valid .jsonl session file.",
+    };
+  }
+  if (!existsSync(sessionFile)) {
+    return {
+      deleted: false,
+      reason: "not_found",
+      id,
+      file: sessionFile,
+      removedPaths: [],
+      error: "Session file does not exist.",
+    };
+  }
+
+  const { jsonl, artifactsDir, lockFile } = getSessionRelatedPaths(sessionFile);
+  const home = homedir();
+  if (!artifactsDir || artifactsDir === "/" || artifactsDir === home) {
+    return {
+      deleted: false,
+      reason: "invalid_path",
+      id,
+      file: sessionFile,
+      removedPaths: [],
+      error: "Refusing to remove unsafe session artifact path.",
+    };
+  }
+
+  if (!opts.force && id) {
+    const lease = (opts.leaseChecker ?? checkSessionLease)(id);
+    if (lease === "held") {
+      return {
+        deleted: false,
+        reason: "held",
+        id,
+        file: sessionFile,
+        removedPaths: [],
+        error: `Session ${id.slice(0, 8)} is currently open in a running omp process.`,
+      };
+    }
+  }
+
+  const removedPaths: string[] = [];
+  try {
+    rmSync(jsonl, { force: true });
+    removedPaths.push(jsonl);
+
+    if (existsSync(artifactsDir)) {
+      try {
+        if (statSync(artifactsDir).isDirectory()) {
+          rmSync(artifactsDir, { recursive: true, force: true });
+          removedPaths.push(artifactsDir);
+        }
+      } catch {
+        // ignore unreadable artifact dir
+      }
+    }
+
+    if (existsSync(lockFile)) {
+      rmSync(lockFile, { force: true });
+      removedPaths.push(lockFile);
+    }
+
+    // Clean up matching omp-starship-model cache file if present
+    const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+    const cacheDir = opts.cacheDir ?? join(process.env.TMPDIR || tmpdir(), `omp-zsh-starship-${uid}`);
+    const cacheKey = basename(jsonl).replace(/[^A-Za-z0-9._-]/g, "");
+    if (cacheKey) {
+      const cacheFile = join(cacheDir, `${cacheKey}.cache`);
+      if (existsSync(cacheFile)) {
+        rmSync(cacheFile, { force: true });
+        removedPaths.push(cacheFile);
+      }
+    }
+  } catch (err) {
+    return {
+      deleted: false,
+      reason: "error",
+      id,
+      file: sessionFile,
+      removedPaths,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  return { deleted: true, id, file: sessionFile, removedPaths };
 }

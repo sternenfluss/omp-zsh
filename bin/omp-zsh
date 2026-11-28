@@ -21,7 +21,7 @@ get_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
     awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
   else
-    printf '0.1.0\n'
+    printf '0.2.0\n'
   fi
 }
 
@@ -35,7 +35,7 @@ omp-zsh — Zsh inline ':' integration and Starship indicator for Oh My Pi (omp)
 
 Usage:
   omp-zsh init                  Print Zsh snippet for `eval "$(omp-zsh init)"`
-  omp-zsh install [options]     Install omp-zsh into your Zsh environment
+  omp-zsh install [--version <ver>] [options]  Install or switch omp-zsh version
   omp-zsh uninstall [options]   Remove omp-zsh hooks and installed files
   omp-zsh starship              Print Starship [custom.omp] configuration block
   omp-zsh doctor                Check required and optional dependencies

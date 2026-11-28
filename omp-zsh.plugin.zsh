@@ -37,10 +37,11 @@ _omp_zsh_print_help() {
   print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
   print -r -- "  :model reset          Clear shell model override"
-  print -r -- "  :sessions [query]     Interactive session picker with preview (aliases: :session, :s)"
+  print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
   print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
+  print -r -- "  :delete [-f] [id|q]   Delete active (or named/picked) session and its artifacts (aliases: :del, :rm)"
   print -r -- "  :new                  Clear current shell session so the next ':' starts fresh"
   print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
   print -r -- "  :status               Show current shell session ID, file, and active model"
@@ -48,7 +49,20 @@ _omp_zsh_print_help() {
   print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/model) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
+_omp_zsh_prune_stale_session() {
+  if [[ -n "$OMP_ZSH_SESSION_FILE" && ! -f "$OMP_ZSH_SESSION_FILE" ]]; then
+    local short_id="${OMP_ZSH_SESSION_ID[1,8]:-session}"
+    export OMP_ZSH_SESSION_ID=""
+    export OMP_ZSH_SESSION_FILE=""
+    export OMP_ZSH_MODEL=""
+    _omp_zsh_dim "Active session (${short_id}) was deleted on disk. Cleared shell session."
+    return 0
+  fi
+  return 1
+}
+
 _omp_zsh_open_tui() {
+  _omp_zsh_prune_stale_session || true
   local -a omp_args=()
   if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
     omp_args+=(--resume "$OMP_ZSH_SESSION_ID")
@@ -64,6 +78,10 @@ _omp_zsh_open_tui() {
   fi
   omp "${omp_args[@]}"
   local rc=$?
+  # Detect if the session was deleted inside TUI (e.g. via /delete)
+  if _omp_zsh_prune_stale_session; then
+    return $rc
+  fi
   # If attached to a session file, clear override after TUI exits so live TUI model switches take effect
   if [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
     export OMP_ZSH_MODEL_OVERRIDE=""
@@ -92,6 +110,7 @@ _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
+  local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE=""
   source "$state_file"
   case "$OMP_ZSH_ACTION" in
     new)
@@ -113,7 +132,69 @@ _omp_zsh_apply_session_state() {
       _omp_zsh_open_tui
       return $?
       ;;
+    deleted_active)
+      export OMP_ZSH_SESSION_ID=""
+      export OMP_ZSH_SESSION_FILE=""
+      export OMP_ZSH_MODEL=""
+      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+        _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}. Next ':' starts a new session."
+      else
+        _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}. Next ':' starts a new session."
+      fi
+      ;;
+    deleted)
+      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+        _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}"
+      else
+        _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}."
+      fi
+      ;;
+    cleared)
+      export OMP_ZSH_SESSION_ID=""
+      export OMP_ZSH_SESSION_FILE=""
+      export OMP_ZSH_MODEL=""
+      _omp_zsh_dim "Active session no longer exists on disk. Cleared shell session."
+      ;;
   esac
+}
+
+_omp_zsh_run_delete() {
+  local cli="${_OMP_ZSH_DIR}/src/cli.ts"
+  local raw_arg="$1"
+  local state_file rc
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+
+  local -a del_args=(
+    --active "$OMP_ZSH_SESSION_ID"
+    --active-file "$OMP_ZSH_SESSION_FILE"
+    --state-file "$state_file"
+  )
+  local -a query_parts=()
+  if [[ -n "$raw_arg" ]]; then
+    local tok
+    for tok in ${=raw_arg}; do
+      case "$tok" in
+        -f|--force|-y|--yes)
+          del_args+=("$tok")
+          ;;
+        *)
+          query_parts+=("$tok")
+          ;;
+      esac
+    done
+  fi
+  if (( ${#query_parts[@]} > 0 )); then
+    del_args+=(-- "${query_parts[*]}")
+  fi
+
+  bun "$cli" session-delete "${del_args[@]}"
+  rc=$?
+  if (( rc == 0 )); then
+    _omp_zsh_apply_session_state "$state_file"
+    rc=$?
+  fi
+  rm -f "$state_file"
+  return $rc
 }
 
 _omp_zsh_dispatch() {
@@ -171,10 +252,13 @@ _omp_zsh_dispatch() {
           [[ -n "$rest" ]] && list_args+=(--query "$rest")
           bun "$cli" sessions-list "${list_args[@]}"
           return $?
+        elif [[ "$sub" == "delete" || "$sub" == "del" || "$sub" == "rm" ]]; then
+          _omp_zsh_run_delete "$rest"
+          return $?
         fi
 
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a pick_args=(--active "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        local -a pick_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file")
         if [[ "$sub" == "--cwd" || "$sub" == "." ]]; then
           pick_args+=(--cwd "$PWD")
           [[ -n "$rest" ]] && pick_args+=(--query "$rest")
@@ -261,7 +345,12 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
+      delete|del|rm)
+        _omp_zsh_run_delete "$arg"
+        return $?
+        ;;
       status)
+        _omp_zsh_prune_stale_session || true
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
         print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
         print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
@@ -282,6 +371,7 @@ _omp_zsh_dispatch() {
 
   local prompt="${body#"${body%%[![:space:]]*}"}"
   [[ -z "$prompt" ]] && return 0
+  _omp_zsh_prune_stale_session || true
 
   local state_file
   state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
@@ -414,7 +504,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|model|models|status|help)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|status|help)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -464,9 +554,15 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
       elif [[ "$norm_cmd" == (sessions|session|s) ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (list|ls) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|delete|del|rm) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
-        elif [[ "$token" == (--cwd|--all|-a|.) ]]; then
+        elif [[ "$token" == (--cwd|--all|-a|--force|-f|--yes|-y|.) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (delete|del|rm) ]]; then
+        if [[ "$token" == (--force|-f|--yes|-y) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
