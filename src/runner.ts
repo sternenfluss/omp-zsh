@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { fileURLToPath } from "node:url";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
 import {
@@ -7,6 +8,7 @@ import {
   readSessionModel,
   writeStateFile,
 } from "./session.ts";
+import { ENV_TERM_COMMANDS } from "./term-context.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -166,6 +168,10 @@ async function run(): Promise<number> {
   }
   if (args.allowHome || process.env.OMP_ZSH_ALLOW_HOME === "1") {
     ompCmd.push("--allow-home");
+  }
+  if (process.env[ENV_TERM_COMMANDS]) {
+    const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
+    ompCmd.push("-e", extPath);
   }
   ompCmd.push("--", args.prompt);
 

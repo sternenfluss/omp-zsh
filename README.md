@@ -4,6 +4,7 @@ Zsh inline `:` command integration and session-aware Starship prompt indicator f
 
 ## Features
 - **Shell-scoped sessions with TUI handoff:** Every new Zsh shell starts clean; the first `: <prompt>` creates a fresh `omp` session and subsequent `:` prompts continue it (`--resume`). Quitting interactive `omp` (launched via `:tui` or plain `omp`) automatically hands its active session back to the Zsh shell.
+- **Shell command context (Tier 1):** Automatically captures recent non-sensitive shell commands (`cmd`, exit code, `cwd`, timestamp) per shell and injects only the unsent, same-repo delta into your next `: <prompt>`, `:tui`, or `omp` turn via a bundled `omp` extension—keeping prompt caches intact and raw user prompts clean.
 - **Interactive model switching:** Fuzzy-search configured and recently used models via `fzf` (`:model`), with live thinking-effort selection (`Ctrl-T`), full catalog toggle (`Ctrl-A`), and `:effort` shorthand (`:model :medium`).
 - **Interactive session management:** Browse, search, preview, attach, continue, or open sessions in TUI directly from the shell (`:sessions`, `:resume`, `:continue`).
 - **Rich Starship prompt indicator:** Bright magenta-violet `π` icon with live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped solid-block thinking-effort meter (`▁▂▃▄▅▆▇█`) when in a session, plus a muted default indicator when idle.
@@ -24,21 +25,21 @@ exec zsh
 This installs to `~/.local/share/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
 
 ### Install a specific version
-Pass `--version <ver>` (accepts `0.2.1` or `v0.2.1`) or `--ref <branch|tag|sha>`:
+Pass `--version <ver>` (accepts `0.3.0` or `v0.3.0`) or `--ref <branch|tag|sha>`:
 ```sh
 # Fresh install of a pinned release
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.2.1
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.3.0
 
 # Or switch an existing installation to any release tag (upgrade or downgrade)
-omp-zsh install --version 0.2.1
+omp-zsh update --version 0.3.0
 ```
-You can also set `OMP_ZSH_VERSION=0.2.1` (or `OMP_ZSH_REF=<ref>`).
+You can also set `OMP_ZSH_VERSION=0.3.0` (or `OMP_ZSH_REF=<ref>`).
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a specific release tag:
-bun add -g github:sternenfluss/omp-zsh#v0.2.1
+bun add -g github:sternenfluss/omp-zsh#v0.3.0
 ```
 Then add to `~/.zshrc`:
 ```zsh
@@ -53,13 +54,13 @@ The repository root contains `omp-zsh.plugin.zsh` and automatically adds `bin/` 
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.2.1"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.2.1"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.3.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.3.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.2.1"
+  # tag = "v0.3.0"
   ```
 - **Manual / local development checkout:**
   ```sh
@@ -81,6 +82,16 @@ format = '$output'
 ```
 
 Effort height blocks: `▁` off, `▂` minimal, `▃` low, `▄` auto, `▅` medium, `▆` high, `▇` xhigh, `█` max.
+
+### Update
+```sh
+omp-zsh update
+# Check for updates without modifying files:
+omp-zsh update --check
+# Upgrade or downgrade to a specific release tag:
+omp-zsh update --version 0.3.0
+```
+Works in place for git checkouts (default `install.sh`, Oh My Zsh, Zinit/Zap/Sheldon, or `--link`), Bun global installs, and non-git copy installs. Refuses to overwrite dirty working trees.
 
 ### Uninstall
 ```sh
@@ -104,6 +115,7 @@ omp-zsh uninstall
 | `:delete [-f] [id\|query]` | Delete the active session (or a matching/picked session) plus its artifacts & lockfile; refuses sessions held by a running `omp` unless `-f`/`--force` (aliases: `:del`, `:rm`, `:sessions delete`) |
 | `:new` | Clear current shell session so the next `:` starts fresh |
 | `:tui` | Open current shell session in full interactive `omp` TUI |
+| `:ctx [clear\|on\|off]` | Inspect pending shell context commands, clear the shell ring buffer, or toggle capture (alias: `:context`) |
 | `:status` | Show current shell session ID, file, model, and override |
 | `:help` | Show inline command reference |
 
@@ -125,6 +137,11 @@ All `omp-zsh` highlight rules can be customized via `ZSH_HIGHLIGHT_STYLES`:
 - `OMP_ZSH_PROMPT_EFFORT_LABEL=1` — show the uppercase effort label next to the solid block in Starship (e.g. `▆ HIGH`).
 - `OMP_ZSH_PROMPT_BADGE` — override the leading badge icon/text (default: `π`).
 - `OMP_ZSH_INHERIT_TUI=0` — disable automatic session handoff when quitting plain `omp` (still applies to `:tui`).
+- `OMP_ZSH_TERM_CONTEXT=0` — disable shell command context capture (default: `1`).
+- `OMP_ZSH_TERM_CONTEXT_TUI=0` — disable handing shell command context into `:tui` / plain `omp` (default: `1`).
+- `OMP_ZSH_TERM_MAX_COMMANDS` — max recent commands injected per turn (default: `5`).
+- `OMP_ZSH_TERM_TTL_SECONDS` — drop commands older than this many seconds (default: `900`; `0` disables TTL).
+- `OMP_ZSH_TERM_BUFFER_SIZE` — in-memory shell ring buffer capacity across repos (default: `20`).
 
 ## Development
 ```sh
