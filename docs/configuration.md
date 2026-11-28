@@ -129,8 +129,8 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
 | `OMP_ZSH_PROMPT_BADGE` | `π` | Override leading Starship badge icon/text |
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
+| `OMP_ZSH_OSC133` | `auto` | Emit OSC 133 `C`/`D` prompt/output boundary markers around `:` commands (`auto`, `on`, or `off`) |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
-
 ### Execution & Approvals
 | Variable | Default | Description |
 |---|---|---|
@@ -146,6 +146,12 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_TERM_MAX_COMMANDS` | `5` | Max recent commands injected per turn |
 | `OMP_ZSH_TERM_TTL_SECONDS` | `900` | Drop commands older than this many seconds (`0` disables TTL) |
 | `OMP_ZSH_TERM_BUFFER_SIZE` | `20` | In-memory shell ring buffer capacity across repos |
+
+---
+
+## `zsh-vi-mode` Compatibility
+
+`omp-zsh` automatically registers its widget binder (`_omp_zsh_bind_widgets`) in `zvm_after_init_commands`, so `zsh-vi-mode` will not clobber `accept-line` interception or `Tab` (`^I`) completion on `:` lines in `viins`/`emacs` keymaps.
 
 ---
 

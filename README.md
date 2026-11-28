@@ -6,9 +6,9 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Shell-scoped sessions & TUI handoff:** Every new Zsh shell starts clean; `: <prompt>` creates and continues a session scoped to that shell. Exiting `:tui` or plain `omp` automatically hands both the active session and any model/thinking switch back to Zsh.
 - **Tier 1 shell command context:** Passively records recent non-sensitive shell commands (`cmd`, exit code, `cwd`, timestamp) per shell and injects only the unsent, same-repo delta into your next turn via a bundled `omp` extension—preserving prompt prefix caching.
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
-- **Interactive pickers & slash commands:** Fuzzy-search models (`:model`), sessions (`:sessions`), off-transcript side questions (`:btw`), and copyable artifacts (`:copy`) via `fzf`, plus `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
+- **Interactive pickers & slash commands:** Fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`), and copyable artifacts (`:copy`) via `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
+- **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
 - **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`).
-- **Dedicated Zsh syntax highlighting:** Overrides `zsh-syntax-highlighting` on `:` lines so prompts, `@file` mentions, `` `code` `` spans, and `:<cmd>` / `:/<cmd>` commands highlight cleanly.
 
 ## Documentation
 - [**Inline Command Reference**](docs/commands.md) — every `:` command, aliases, flags, and `fzf` keybindings
@@ -38,14 +38,15 @@ omp-zsh uninstall         # clean removal
 ## Quick Command Overview
 | Command | Action |
 |---|---|
-| `: <prompt>` | Send prompt inline (space required after `:`; continues within this shell) |
-| `:model [spec\|list\|reset]` | Pick or switch shell model (`:changemodel` / `:cm [--project]` to persist default; `:effort` for thinking level) |
+| `: <prompt>` / `:ask <prompt>` | Send prompt inline (or read-only Q&A via `:ask` / `:sage`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
+| `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
+| `:model` / `:cm [--project]` | Switch shell model (`:model`), persist global/project default (`:changemodel`/`:cm`), or set effort (`:effort`) |
 | `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell command trace) |
 | `:btw [q\|+ q\|list\|@id]` | Off-transcript side questions, multi-turn follow-ups, and interactive topic browser |
 | `:copy` / `:dump` / `:export` / `:share` | Extract replies/code/cmds/links/artifacts, print Markdown, export HTML, or share |
-| `:usage` / `:stats` / `:commit` | Delegate to `omp usage`, `omp stats`, `omp commit` |
-| `:tui` / `:status` / `:help` | Open current session in `omp` TUI, inspect shell state, or show help |
+| `:tools` / `:login` / `:logout` / `:usage` / `:stats` / `:commit` | Inspect active tools, manage provider auth, view usage/stats, or generate commits |
+| `:tui` / `:doctor` / `:status` / `:help` | Open current session in `omp` TUI, check dependencies, inspect shell state, or show help |
 
 Both `:<cmd>` and `:/<cmd>` work for meta-commands. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
 

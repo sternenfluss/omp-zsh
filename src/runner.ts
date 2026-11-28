@@ -30,6 +30,8 @@ interface CliArgs {
   stateFile?: string;
   resolveSession?: string;
   approvalMode?: string;
+  tools?: string;
+  appendSystemPrompt?: string;
   allowHome: boolean;
   prompt: string;
 }
@@ -57,6 +59,10 @@ function parseArgs(argv: string[]): CliArgs {
       result.resolveSession = argv[++i];
     } else if (arg === "--approval-mode" && i + 1 < argv.length) {
       result.approvalMode = argv[++i];
+    } else if (arg === "--tools" && i + 1 < argv.length) {
+      result.tools = argv[++i];
+    } else if (arg === "--append-system-prompt" && i + 1 < argv.length) {
+      result.appendSystemPrompt = argv[++i];
     } else if (arg === "--allow-home") {
       result.allowHome = true;
     } else {
@@ -194,6 +200,12 @@ async function run(): Promise<number> {
   const approvalMode = args.approvalMode || process.env.OMP_ZSH_APPROVAL_MODE?.trim();
   if (approvalMode) {
     ompCmd.push("--approval-mode", approvalMode);
+  }
+  if (args.tools) {
+    ompCmd.push("--tools", args.tools);
+  }
+  if (args.appendSystemPrompt) {
+    ompCmd.push("--append-system-prompt", args.appendSystemPrompt);
   }
   if (process.env[ENV_TERM_COMMANDS]) {
     const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));

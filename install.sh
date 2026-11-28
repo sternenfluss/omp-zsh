@@ -325,7 +325,8 @@ chmod +x \
   "$INSTALL_DIR/bin/omp-starship-model" \
   "$INSTALL_DIR/src/runner.ts" \
   "$INSTALL_DIR/src/rpc-cmd.ts" \
-  "$INSTALL_DIR/src/cli.ts"
+  "$INSTALL_DIR/src/cli.ts" \
+  "$INSTALL_DIR/src/suggest.ts"
 [ -f "$INSTALL_DIR/uninstall.sh" ] && chmod +x "$INSTALL_DIR/uninstall.sh"
 
 if [ "$EDIT_BIN" -eq 1 ]; then

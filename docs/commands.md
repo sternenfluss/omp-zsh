@@ -13,6 +13,10 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | Command | Action |
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
+| `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
+| `:suggest <desc>` *(alias `:?`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
+| `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
+| `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/init`, `/review`, `/green`, `/ratchet`, `/skill:<name>`, custom `.omp/commands/*.md`) through to the active session. |
 | `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
 | `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
@@ -132,11 +136,23 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 | Command | Action |
 |---|---|
+| `:tools` | List active tools via one-shot RPC (works with or without an active session) |
+| `:login [provider]` | Sign in to a model provider (`omp login`) |
+| `:logout [provider]` | Log out a stored provider credential via sessionless RPC (`get_logout_accounts` + `fzf` picker + `logout`) |
 | `:usage [args]` | Show provider usage and rate limits (`omp usage`) |
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
 | `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
+| `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
 | `:status` | Print current shell session ID, file path, resolved model, and active override |
 | `:help` | Print inline command summary |
+
+## ZLE Tab Completion & Terminal Markers
+
+- **`Tab` on `:<prefix>` / `:/<prefix>`:** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions, inserting the chosen command while preserving `:` vs `:/`.
+- **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
+- **Non-`:` lines:** Delegates untouched to your pre-existing `^I` widget (e.g. `fzf-completion` or `expand-or-complete`).
+- **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line` and `Tab` bindings survive `zsh-vi-mode` initialization.
+- **OSC 133 markers:** Emits `\e]133;C\a` / `\e]133;D;<exit>\a` around ZLE-dispatched `:` commands in supported terminals (configurable via `OMP_ZSH_OSC133=auto|on|off`).
 
 ### Standalone CLI (`omp-zsh`)
 

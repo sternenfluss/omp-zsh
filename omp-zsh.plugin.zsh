@@ -53,6 +53,10 @@ _omp_zsh_reset_session() {
 _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
+  print -r -- "  :ask <prompt>         Read-only Q&A mode without modifying files (alias: :sage)"
+  print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?)"
+  print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
+  print -r -- "  :retry                Retry the last turn in the active session (alias: :r)"
   print -r -- "  :model                Interactive model picker (fzf: Enter select, Ctrl-T +effort, Ctrl-A all)"
   print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
@@ -78,11 +82,15 @@ _omp_zsh_print_help() {
   print -r -- "  :share [--gist]       Share active session via encrypted link"
   print -r -- "  :dump [all|anon]      Print Markdown transcript (all includes pre-/clear) or anonymize"
   print -r -- "  :context              Show context window token usage breakdown for active session"
+  print -r -- "  :tools                List active tools for current session or default config"
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
   print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
   print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
   print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
+  print -r -- "  :login [args]         Authenticate with an LLM provider (omp login)"
+  print -r -- "  :logout [provider]    Log out of an LLM provider"
+  print -r -- "  :doctor               Check omp-zsh installation and dependencies"
   print -r -- "  :status               Show current shell session ID, file, and active model"
   print -r -- "  :help                 Show this help"
   print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/compact) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
@@ -766,6 +774,67 @@ _omp_zsh_run_delete() {
   return $rc
 }
 
+_omp_zsh_run_prompt() {
+  local skip_term_ctx=0
+  if [[ "$1" == "--no-term-context" ]]; then
+    skip_term_ctx=1
+    shift
+  elif [[ "$1" == "--" ]]; then
+    shift
+  fi
+  local prompt="$1"
+  shift
+  local -a extra_args=("$@")
+
+  [[ -z "$prompt" ]] && return 0
+  _omp_zsh_prune_stale_session || true
+
+  local state_file
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+
+  local -a runner_args=(--state-file "$state_file")
+  if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
+    runner_args+=(--session "$OMP_ZSH_SESSION_ID")
+  fi
+  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+    runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+  fi
+  if (( ${#extra_args[@]} > 0 )); then
+    runner_args+=("${extra_args[@]}")
+  fi
+  runner_args+=(-- "$prompt")
+
+  local ack_file="" rc
+  if (( ! skip_term_ctx )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+    ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
+    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+    local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  else
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  fi
+
+  if [[ -s "$state_file" ]]; then
+    source "$state_file"
+    export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+  fi
+  if [[ -n "$ack_file" ]]; then
+    _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
+    rm -f "$ack_file"
+  fi
+  rm -f "$state_file"
+  return $rc
+}
+
 _omp_zsh_dispatch() {
   local raw="$1"
   local body="${raw#:}"
@@ -1147,6 +1216,100 @@ _omp_zsh_dispatch() {
         _omp_zsh_ctx_cmd "$arg"
         return $?
         ;;
+      suggest|'?')
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_err "Usage: :suggest <description> (alias: :?)"
+          return 1
+        fi
+        local -a sug_args=(--cwd "$PWD")
+        sug_args+=(-- "$arg")
+        local suggested
+        suggested=$(bun "${_OMP_ZSH_DIR}/src/suggest.ts" "${sug_args[@]}")
+        rc=$?
+        if (( rc == 0 )) && [[ -n "$suggested" ]]; then
+          if [[ -o interactive ]]; then
+            print -z -- "$suggested"
+          else
+            print -r -- "$suggested"
+          fi
+        fi
+        return $rc
+        ;;
+      edit|ed)
+        local tmp_base tmp_md
+        tmp_base=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-edit.XXXXXX") || return 1
+        tmp_md="${tmp_base}.md"
+        mv -f "$tmp_base" "$tmp_md" || { rm -f "$tmp_base"; return 1; }
+        if [[ -n "$arg" ]]; then
+          print -r -- "$arg" > "$tmp_md"
+        fi
+        local ed="${VISUAL:-${EDITOR:-vi}}"
+        if [[ -o interactive ]]; then
+          ${=ed} "$tmp_md" </dev/tty >/dev/tty
+        else
+          ${=ed} "$tmp_md"
+        fi
+        rc=$?
+        if (( rc == 0 )) && [[ -f "$tmp_md" ]]; then
+          local content
+          content=$(<"$tmp_md")
+          content="${content%"${content##*[![:space:]]}"}"
+          if [[ -n "$content" ]]; then
+            if [[ -o interactive ]]; then
+              print -z -- ": ${content}"
+            else
+              print -r -- ": ${content}"
+            fi
+          fi
+        fi
+        rm -f "$tmp_md"
+        return $rc
+        ;;
+      ask|sage)
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_err "Usage: :ask <prompt> (alias: :sage)"
+          return 1
+        fi
+        _omp_zsh_run_prompt -- "$arg" \
+          --tools "read,grep,glob,find,web_search,lsp" \
+          --append-system-prompt "Read-only Q&A mode: inspect code and docs to answer thoroughly without modifying files or executing mutating commands."
+        return $?
+        ;;
+      retry|r)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell to retry."
+          return 1
+        fi
+        _omp_zsh_run_prompt --no-term-context "/retry"
+        return $?
+        ;;
+      doctor)
+        "${_OMP_ZSH_DIR}/bin/omp-zsh" doctor
+        return $?
+        ;;
+      tools)
+        _omp_zsh_prune_stale_session || true
+        local -a tools_args=(tools)
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && tools_args+=(--session "$OMP_ZSH_SESSION_ID")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tools_args[@]}"
+        return $?
+        ;;
+      login)
+        if [[ -n "$arg" ]]; then
+          local -a login_parts=("${(Q)${(z)arg}[@]}")
+          command omp login "${login_parts[@]}"
+        else
+          command omp login
+        fi
+        return $?
+        ;;
+      logout)
+        local -a logout_args=(logout)
+        [[ -n "$arg" ]] && logout_args+=(-- "$arg")
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${logout_args[@]}"
+        return $?
+        ;;
       help)
         _omp_zsh_print_help
         return 0
@@ -1160,49 +1323,8 @@ _omp_zsh_dispatch() {
 
   local prompt="${body#"${body%%[![:space:]]*}"}"
   [[ -z "$prompt" ]] && return 0
-  _omp_zsh_prune_stale_session || true
-
-  local state_file
-  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-
-  local -a runner_args=(--state-file "$state_file")
-  if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
-    runner_args+=(--session "$OMP_ZSH_SESSION_ID")
-  fi
-  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
-    runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-  fi
-  runner_args+=(-- "$prompt")
-
-  local ack_file="" rc
-  if _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
-    ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
-    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
-    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
-    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
-    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
-    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
-    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
-    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
-    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
-    local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
-    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
-    rc=$?
-  else
-    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
-    rc=$?
-  fi
-
-  if [[ -s "$state_file" ]]; then
-    source "$state_file"
-    export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-  fi
-  if [[ -n "$ack_file" ]]; then
-    _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
-    rm -f "$ack_file"
-  fi
-  rm -f "$state_file"
-  return $rc
+  _omp_zsh_run_prompt -- "$prompt"
+  return $?
 }
 
 typeset -g _OMP_ZSH_PENDING_RAW=""
@@ -1226,6 +1348,35 @@ _omp_zsh_term_preexec() {
   _OMP_ZSH_TERM_PENDING_CWD="$PWD"
   _OMP_ZSH_TERM_PENDING_ROOT="$(_omp_zsh_find_repo_root "$PWD")"
   _OMP_ZSH_TERM_PENDING_TS="$(_omp_zsh_now_epoch)"
+}
+
+_omp_zsh_osc133_enabled() {
+  case "${OMP_ZSH_OSC133:-auto}" in
+    off|0|false)
+      return 1
+      ;;
+    on|1|true)
+      [[ -t 1 ]]
+      return $?
+      ;;
+    auto|*)
+      [[ -t 1 ]] || return 1
+      if [[ -n "${GHOSTTY_RESOURCES_DIR:-}" || -n "${WEZTERM_PANE:-}" || -n "${KITTY_WINDOW_ID:-}" || -n "${WT_SESSION:-}" || -n "${VSCODE_INJECTION:-}" ]]; then
+        return 0
+      fi
+      case "${TERM_PROGRAM:-}" in
+        WezTerm|ghostty|iTerm.app|vscode|Apple_Terminal|rio|WarpTerminal)
+          return 0
+          ;;
+      esac
+      case "${TERM:-}" in
+        xterm-kitty|xterm-ghostty|wezterm*)
+          return 0
+          ;;
+      esac
+      return 1
+      ;;
+  esac
 }
 
 _omp_zsh_precmd() {
@@ -1268,8 +1419,13 @@ _omp_zsh_precmd() {
     local raw="$_OMP_ZSH_PENDING_RAW"
     _OMP_ZSH_PENDING_RAW=""
     (( $+functions[prompt_starship_preexec] )) && prompt_starship_preexec "$raw" "$raw" "$raw"
+    local _omp_osc=0
+    _omp_zsh_osc133_enabled && _omp_osc=1
+    (( _omp_osc )) && print -rn -- $'\e]133;C\a'
     _omp_zsh_dispatch "$raw"
-    return $?
+    local _omp_rc=$?
+    (( _omp_osc )) && print -rn -- $'\e]133;D;'${_omp_rc}$'\a'
+    return $_omp_rc
   fi
 }
 
@@ -1304,8 +1460,163 @@ _omp_zsh_accept_line() {
   zle .accept-line
 }
 
-if [[ -o interactive && -o zle ]]; then
+_omp_zsh_complete_commands_list() {
+  print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
+  print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?)'
+  print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
+  print -r -- $'retry\tRetry the last turn in the active session (alias: :r)'
+  print -r -- $'model\tSwitch model or open interactive model picker'
+  print -r -- $'models\tList configured models (add --all for full catalog)'
+  print -r -- $'changemodel\tPersist default model globally or per-project (alias: :cm)'
+  print -r -- $'effort\tShow or set thinking effort level'
+  print -r -- $'sessions\tInteractive session picker or list sessions (aliases: :session, :s)'
+  print -r -- $'resume\tAttach to session by ID prefix, search, or picker'
+  print -r -- $'continue\tAttach to most recent session in cwd (alias: :c)'
+  print -r -- $'pin\tPin active or matching session at top of lists'
+  print -r -- $'unpin\tUnpin active or matching session'
+  print -r -- $'delete\tDelete active or selected session (aliases: :del, :rm)'
+  print -r -- $'new\tClear current shell session so next \x27:\x27 starts fresh'
+  print -r -- $'clear\tClear live model context in-place (keep session)'
+  print -r -- $'compact\tCompact session context (soft|remote|snapcompact|handoff)'
+  print -r -- $'handoff\tGenerate a handoff summary for current session'
+  print -r -- $'shake\tPrune heavy history (elide|images|thinking)'
+  print -r -- $'rename\tRename current session'
+  print -r -- $'fork\tFork current session into a new session'
+  print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker'
+  print -r -- $'copy\tCopy last reply, code, cmd, link, or local artifact'
+  print -r -- $'export\tExport active session to HTML'
+  print -r -- $'share\tShare active session via encrypted link'
+  print -r -- $'dump\tPrint Markdown transcript (all|anon)'
+  print -r -- $'context\tShow context window token usage breakdown'
+  print -r -- $'tools\tList active tools for current session or default config'
+  print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
+  print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
+  print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
+  print -r -- $'tui\tOpen current shell session in full omp TUI'
+  print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
+  print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
+  print -r -- $'login\tAuthenticate with an LLM provider (omp login)'
+  print -r -- $'logout\tLog out of an LLM provider'
+  print -r -- $'status\tShow current shell session ID, file, and active model'
+  print -r -- $'help\tShow omp-zsh inline commands help'
+}
+
+_omp_zsh_complete_widget() {
+  if [[ "$LBUFFER" != :* ]]; then
+    zle "${_OMP_ZSH_ORIG_TAB_WIDGET:-expand-or-complete}"
+    return
+  fi
+
+  # Case 1: command completion (`:<prefix>` or `:/<prefix>`, no whitespace yet)
+  if [[ "$LBUFFER" != *[[:space:]]* ]]; then
+    if (( $+commands[fzf] )); then
+      local prefix="${LBUFFER#:}"
+      local slash=""
+      if [[ "$prefix" == /* ]]; then
+        slash="/"
+        prefix="${prefix#/}"
+      fi
+      local selection chosen
+      selection=$(_omp_zsh_complete_commands_list | fzf \
+        --delimiter=$'\t' \
+        --with-nth=1,2 \
+        --layout=reverse \
+        --height=45% \
+        --border=rounded \
+        --prompt="omp-zsh> " \
+        --query="$prefix" \
+        --select-1 \
+        --exit-0 </dev/tty)
+      chosen="${selection%%$'\t'*}"
+      if [[ -n "$chosen" ]]; then
+        case "$chosen" in
+          new|tui|fork|status|help|doctor|context|tools|retry)
+            LBUFFER=":${slash}${chosen}"
+            ;;
+          *)
+            LBUFFER=":${slash}${chosen} "
+            ;;
+        esac
+      fi
+      zle reset-prompt
+      return 0
+    fi
+  else
+    # Case 2: `@file` completion after whitespace on a `:` line
+    local word="${LBUFFER##*[[:space:]]}"
+    if [[ "$word" == @* ]] && (( $+commands[fzf] )); then
+      local file_prefix="${word#@}"
+      local preview_cmd='head -n 80 {}'
+      (( $+commands[bat] )) && preview_cmd='bat --color=always --style=plain --line-range=:80 {} 2>/dev/null || head -n 80 {}'
+      local selected
+      if (( $+commands[fd] )); then
+        selected=$(fd --hidden --follow --exclude .git --type f --strip-cwd-prefix 2>/dev/null | fzf \
+          --layout=reverse \
+          --height=55% \
+          --border=rounded \
+          --prompt="@file> " \
+          --query="$file_prefix" \
+          --select-1 \
+          --exit-0 \
+          --preview "$preview_cmd" </dev/tty)
+      else
+        selected=$(find . -maxdepth 5 -not -path '*/.git/*' -type f 2>/dev/null | sed 's|^\./||' | fzf \
+          --layout=reverse \
+          --height=55% \
+          --border=rounded \
+          --prompt="@file> " \
+          --query="$file_prefix" \
+          --select-1 \
+          --exit-0 \
+          --preview "$preview_cmd" </dev/tty)
+      fi
+      if [[ -n "$selected" ]]; then
+        local formatted="$selected"
+        if [[ "$formatted" == *[[:space:]]* ]]; then
+          formatted="${(q)formatted}"
+        fi
+        LBUFFER="${LBUFFER%"$word"}@${formatted} "
+      fi
+      zle reset-prompt
+      return 0
+    fi
+  fi
+
+  # Case 3: delegate everything else to original Tab widget
+  zle "${_OMP_ZSH_ORIG_TAB_WIDGET:-expand-or-complete}"
+}
+
+_omp_zsh_bind_widgets() {
+  [[ -o interactive && -o zle ]] || return 0
+  if [[ -z "${_OMP_ZSH_ORIG_TAB_WIDGET:-}" ]]; then
+    local _omp_tab_bind="${$(bindkey '^I' 2>/dev/null)##* }"
+    _omp_tab_bind="${_omp_tab_bind#\"}"
+    _omp_tab_bind="${_omp_tab_bind%\"}"
+    _omp_tab_bind="${_omp_tab_bind#\'}"
+    _omp_tab_bind="${_omp_tab_bind%\'}"
+    if [[ -n "$_omp_tab_bind" && "$_omp_tab_bind" != "_omp_zsh_complete_widget" && "$_omp_tab_bind" != "undefined-key" ]]; then
+      typeset -g _OMP_ZSH_ORIG_TAB_WIDGET="$_omp_tab_bind"
+    else
+      typeset -g _OMP_ZSH_ORIG_TAB_WIDGET="expand-or-complete"
+    fi
+  fi
   zle -N accept-line _omp_zsh_accept_line
+  zle -N _omp_zsh_complete_widget
+  bindkey '^I' _omp_zsh_complete_widget
+  local -a _omp_keymaps=("${(f)$(bindkey -l 2>/dev/null)}")
+  if (( ${_omp_keymaps[(Ie)viins]} )); then
+    bindkey -M viins '^I' _omp_zsh_complete_widget
+    bindkey -M viins '^M' accept-line
+  fi
+}
+
+_omp_zsh_bind_widgets
+
+if (( ! ${+zvm_after_init_commands} )); then
+  typeset -ga zvm_after_init_commands=()
+fi
+if (( ${zvm_after_init_commands[(Ie)_omp_zsh_bind_widgets]} == 0 )); then
+  zvm_after_init_commands+=(_omp_zsh_bind_widgets)
 fi
 
 # ---------------------------------------------------------------------------
@@ -1336,6 +1647,46 @@ _omp_zsh_hl_add() {
   fi
 }
 
+_omp_zsh_hl_prompt_body() {
+  local buf="$1"
+  local -i start_i=$2
+  local -i len=${#buf}
+  (( start_i <= len )) || return
+
+  _omp_zsh_hl_add $(( start_i - 1 )) $len omp-prompt
+
+  local -i i=$start_i j
+  local ch
+  while (( i <= len )); do
+    ch="${buf[i]}"
+    # Matched inline backtick span
+    if [[ "$ch" == '`' ]]; then
+      j=$(( i + 1 ))
+      while (( j <= len )) && [[ "${buf[j]}" != '`' ]]; do
+        (( j++ ))
+      done
+      if (( j <= len )); then
+        _omp_zsh_hl_add $(( i - 1 )) $j omp-inline-code
+        i=$(( j + 1 ))
+        continue
+      fi
+    fi
+    # `@file` reference (after whitespace)
+    if [[ "$ch" == "@" ]] && (( i > 1 )) && [[ "${buf[i-1]}" == [[:space:]] ]]; then
+      j=$(( i + 1 ))
+      while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
+        (( j++ ))
+      done
+      if (( j > i + 1 )); then
+        _omp_zsh_hl_add $(( i - 1 )) $(( j - 1 )) omp-file-ref
+        i=$j
+        continue
+      fi
+    fi
+    (( i++ ))
+  done
+}
+
 _omp_zsh_highlight_paint() {
   emulate -L zsh
   setopt localoptions extendedglob
@@ -1361,11 +1712,18 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|tools|login|logout)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
+        ;;
+    esac
+
+    case "$norm_cmd" in
+      ask|sage|suggest|'?'|edit|ed)
+        _omp_zsh_hl_prompt_body "$buf" $i
+        return
         ;;
     esac
 
@@ -1496,37 +1854,7 @@ _omp_zsh_highlight_paint() {
 
   # 2. Natural-language prompt (`: <prompt>`): neutralize Zsh shell syntax highlighting,
   #    and lightly highlight `@file` references and matched inline `` `code` `` spans.
-  _omp_zsh_hl_add 1 $len omp-prompt
-
-  i=2
-  while (( i <= len )); do
-    ch="${buf[i]}"
-    # Matched inline backtick span
-    if [[ "$ch" == '`' ]]; then
-      j=$(( i + 1 ))
-      while (( j <= len )) && [[ "${buf[j]}" != '`' ]]; do
-        (( j++ ))
-      done
-      if (( j <= len )); then
-        _omp_zsh_hl_add $(( i - 1 )) $j omp-inline-code
-        i=$(( j + 1 ))
-        continue
-      fi
-    fi
-    # `@file` reference (after whitespace)
-    if [[ "$ch" == "@" ]] && [[ "${buf[i-1]}" == [[:space:]] ]]; then
-      j=$(( i + 1 ))
-      while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
-        (( j++ ))
-      done
-      if (( j > i + 1 )); then
-        _omp_zsh_hl_add $(( i - 1 )) $(( j - 1 )) omp-file-ref
-        i=$j
-        continue
-      fi
-    fi
-    (( i++ ))
-  done
+  _omp_zsh_hl_prompt_body "$buf" 2
 }
 
 _omp_zsh_install_highlighter() {

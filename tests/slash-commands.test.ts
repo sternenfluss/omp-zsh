@@ -10,6 +10,10 @@ import {
   formatBtwList,
   formatBtwThread,
   formatContextReport,
+  formatLogoutAccountDisplay,
+  formatToolsList,
+  normalizeLoginProviders,
+  normalizeLogoutAccounts,
   getLatestBtwTurn,
   parseBtwInvocation,
   resolveBtwRecord,
@@ -397,5 +401,160 @@ describe("Wave 1 slash command helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("formatToolsList formats active tools with/without color, deduplicates, and handles empty list", () => {
+    expect(formatToolsList([], false)).toBe("No active tools.\n");
+    expect(formatToolsList([], true)).toContain("No active tools.");
+
+    const plain = formatToolsList(["read", "edit", "read", "  bash  ", ""], false);
+    expect(plain).toBe("Active Tools (3)\n  - read\n  - edit\n  - bash\n");
+
+    const colored = formatToolsList(["read", "grep"], true);
+    expect(colored).toContain("Active Tools");
+    expect(colored).toContain("(2)");
+    expect(colored).toContain("read");
+    expect(colored).toContain("grep");
+    expect(colored).toContain("\x1b[");
+  });
+
+  test("normalizeLoginProviders handles wrapped objects, direct arrays, and login status aliases", () => {
+    expect(normalizeLoginProviders(null)).toEqual([]);
+    expect(normalizeLoginProviders({})).toEqual([]);
+
+    const wrapped = normalizeLoginProviders({
+      providers: [
+        { id: "openai", name: "OpenAI", loggedIn: true, detail: "OAuth" },
+        { providerId: "anthropic", label: "Anthropic", authenticated: false },
+        { provider: "google", displayName: "Google", hasCredentials: true, source: "keychain" },
+        { id: "mistral", configured: true },
+        { id: "xai", credentialCount: 2 },
+        { id: "empty-id-missing" },
+        { name: "missing-id" },
+      ],
+    });
+    expect(wrapped).toEqual([
+      { id: "openai", name: "OpenAI", loggedIn: true, detail: "OAuth" },
+      { id: "anthropic", name: "Anthropic", loggedIn: false },
+      { id: "google", name: "Google", loggedIn: true, detail: "keychain" },
+      { id: "mistral", loggedIn: true },
+      { id: "xai", loggedIn: true },
+      { id: "empty-id-missing", loggedIn: false },
+    ]);
+
+    const direct = normalizeLoginProviders([
+      { id: "github", status: "authenticated" },
+      "local",
+    ]);
+    expect(direct).toEqual([
+      { id: "github", loggedIn: true },
+      { id: "local", loggedIn: false },
+    ]);
+  });
+
+  test("normalizeLogoutAccounts handles wrapped objects, direct arrays, and field aliases", () => {
+    expect(normalizeLogoutAccounts(undefined)).toEqual([]);
+    expect(normalizeLogoutAccounts({})).toEqual([]);
+
+    const wrapped = normalizeLogoutAccounts({
+      provider: "openai",
+      accounts: [
+        {
+          credentialId: 1,
+          label: "alice@example.com",
+          detail: "expires tomorrow",
+          type: "oauth",
+          active: true,
+        },
+        {
+          id: "0",
+          email: "zero@example.com",
+          authType: "api_key",
+          isActive: false,
+        },
+        { label: "missing-id" },
+      ],
+    });
+    expect(wrapped).toEqual([
+      {
+        credentialId: 1,
+        provider: "openai",
+        label: "alice@example.com",
+        detail: "expires tomorrow",
+        type: "oauth",
+        active: true,
+      },
+      {
+        credentialId: 0,
+        provider: "openai",
+        label: "zero@example.com",
+        type: "api_key",
+        active: false,
+      },
+    ]);
+
+    const direct = normalizeLogoutAccounts([
+      {
+        credentialId: 42,
+        providerId: "anthropic",
+        username: "work",
+        source: "stored",
+        kind: "token",
+        current: true,
+      },
+    ]);
+    expect(direct).toEqual([
+      {
+        credentialId: 42,
+        provider: "anthropic",
+        label: "work",
+        detail: "stored",
+        type: "token",
+        active: true,
+      },
+    ]);
+  });
+
+  test("formatLogoutAccountDisplay formats active, typed, detailed, and unlabeled accounts", () => {
+    const fullPlain = formatLogoutAccountDisplay(
+      {
+        credentialId: 3,
+        provider: "openai",
+        label: "alice@example.com",
+        type: "oauth",
+        detail: "org-123",
+        active: true,
+      },
+      false,
+    );
+    expect(fullPlain).toBe("* alice@example.com (#3) [oauth] — org-123 (active)");
+
+    const fullColor = formatLogoutAccountDisplay(
+      {
+        credentialId: 3,
+        provider: "openai",
+        label: "alice@example.com",
+        type: "oauth",
+        detail: "org-123",
+        active: true,
+      },
+      true,
+    );
+    expect(fullColor).toContain("\x1b[");
+    expect(fullColor).toContain("alice@example.com");
+    expect(fullColor).toContain("(#3)");
+    expect(fullColor).toContain("[oauth]");
+    expect(fullColor).toContain("org-123");
+    expect(fullColor).toContain("(active)");
+
+    const fallbackLabel = formatLogoutAccountDisplay(
+      {
+        credentialId: 9,
+        provider: "anthropic",
+        label: "",
+      },
+      false,
+    );
+    expect(fallbackLabel).toBe("#9");
   });
 });
