@@ -1,0 +1,170 @@
+# Configuration, Installation & Customization
+
+## Prerequisites
+
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi)
+- **Optional (strongly recommended):**
+  - `fzf` — powers interactive `:model`, `:sessions`, `:resume`, `:delete`, `:effort pick`, `:btw`, and `:copy` pickers
+  - `bat` — syntax-highlighted fenced code blocks in streamed replies
+  - `starship` — live session/model/token/cost/effort prompt indicator
+  - `zsh-syntax-highlighting` — custom highlighting for `: <prompt>` and `:<cmd>` lines
+
+Run `omp-zsh doctor` to inspect your environment.
+
+---
+
+## Installation Methods
+
+### Quick install (recommended)
+```sh
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
+exec zsh
+```
+Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
+
+### Pinned release version
+```sh
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.0
+# Or switch an existing install (upgrade or downgrade):
+omp-zsh update --version 0.5.0
+```
+Environment variables `OMP_ZSH_VERSION=0.5.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+
+### Bun global package
+```sh
+bun add -g github:sternenfluss/omp-zsh
+# Or pin a tag:
+bun add -g github:sternenfluss/omp-zsh#v0.5.0
+```
+Add to `~/.zshrc`:
+```zsh
+eval "$(omp-zsh init)"
+```
+
+### Zsh plugin managers
+- **Oh My Zsh:**
+  ```sh
+  git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
+  ```
+  Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.5.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.5.0"`)*
+- **Sheldon:**
+  ```toml
+  [plugins.omp-zsh]
+  github = "sternenfluss/omp-zsh"
+  # tag = "v0.5.0"
+  ```
+- **Local development checkout:**
+  ```sh
+  git clone https://github.com/sternenfluss/omp-zsh.git
+  cd omp-zsh && ./install.sh --link
+  ```
+
+### Update & Uninstall
+```sh
+omp-zsh update            # update in place (git, Bun global, or copy install)
+omp-zsh update --check    # check without modifying files
+omp-zsh uninstall         # remove hooks, symlinks, and installed files
+```
+
+---
+
+## Starship Prompt Setup
+
+Add `${custom.omp}` to `right_format` (or `format`) in `~/.config/starship.toml` (run `omp-zsh starship` to print this block):
+
+```toml
+right_format = '${custom.omp}'
+
+[custom.omp]
+command = 'omp-starship-model'
+when = 'command -v omp-starship-model >/dev/null 2>&1'
+format = '$output'
+```
+
+### Indicator Format
+- **Active session:** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, and height-stepped thinking-effort block.
+- **Idle (no session):** muted `π` and configured default (or active `OMP_ZSH_MODEL_OVERRIDE`).
+
+### Thinking Effort Glyph Scale
+| Level | Glyph |
+|---|---|
+| `off` | `▁` |
+| `minimal` | `▂` |
+| `low` | `▃` |
+| `auto` | `▄` |
+| `medium` | `▅` |
+| `high` | `▆` |
+| `xhigh` | `▇` |
+| `max` | `█` |
+
+Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to the glyph (e.g. `▆ HIGH`). Respects `NO_COLOR`.
+
+---
+
+## Persistent Default Model
+
+`:model` and `:effort` apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells:
+
+- **Global default** (`~/.omp/agent/config.yml`):
+  ```sh
+  # Preserving existing modelRoles keys (e.g. smol/tiny):
+  omp config get modelRoles
+  omp config set modelRoles '{"default":"provider/model:high"}'
+  ```
+  Or assign the `default` role interactively inside `omp` TUI (`/model`).
+- **Project-local default** (`<cwd>/.omp/config.yml`):
+  ```yaml
+  modelRoles:
+    default: provider/model:high
+  ```
+  Project `modelRoles.default` overrides the global default automatically in both `omp` and `omp-starship-model`.
+
+---
+
+## Environment Variables
+
+### Display & Prompt
+| Variable | Default | Description |
+|---|---|---|
+| `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
+| `OMP_ZSH_PROMPT_BADGE` | `π` | Override leading Starship badge icon/text |
+| `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
+| `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
+
+### Execution & Approvals
+| Variable | Default | Description |
+|---|---|---|
+| `OMP_ZSH_APPROVAL_MODE` | unset | Override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts |
+| `OMP_ZSH_ALLOW_HOME` | `0` | Set to `1` to pass `--allow-home` to `omp` |
+
+### TUI & Shell Command Context
+| Variable | Default | Description |
+|---|---|---|
+| `OMP_ZSH_INHERIT_TUI` | `1` | Set to `0` to disable wrapping plain `omp` (handoff still applies to `:tui`) |
+| `OMP_ZSH_TERM_CONTEXT` | `1` | Set to `0` to disable Tier 1 shell command capture |
+| `OMP_ZSH_TERM_CONTEXT_TUI` | `1` | Set to `0` to stop passing pending shell context into `:tui` / plain `omp` |
+| `OMP_ZSH_TERM_MAX_COMMANDS` | `5` | Max recent commands injected per turn |
+| `OMP_ZSH_TERM_TTL_SECONDS` | `900` | Drop commands older than this many seconds (`0` disables TTL) |
+| `OMP_ZSH_TERM_BUFFER_SIZE` | `20` | In-memory shell ring buffer capacity across repos |
+
+---
+
+## Zsh Syntax Highlighting Styles
+
+When `zsh-syntax-highlighting` is installed, `omp-zsh` wraps `_zsh_highlight_highlighter_main_paint` so lines starting with `:` are highlighted as `omp-zsh` syntax rather than shell errors. Customize any style via `ZSH_HIGHLIGHT_STYLES`:
+
+| Style Key | Default | Matches |
+|---|---|---|
+| `omp-prefix` | `fg=cyan,bold` | Leading `:` |
+| `omp-command` | `fg=green,bold` | Valid `:<cmd>` / `:/<cmd>` commands |
+| `omp-command-unknown` | `fg=red,bold` | Unknown commands or invalid effort/subcommand tokens |
+| `omp-subcommand` | `fg=yellow` | Subcommands (`list`, `find`, `reset`, `soft`, `elide`, `all`, `anon`, `show`, `use`, etc.) |
+| `omp-flag` | `fg=cyan` | Flags (`--all`, `--cwd`, `--any`, `--themes`, `--gist`, `-f`, etc.) |
+| `omp-model` | `fg=cyan` | `provider/model` specs |
+| `omp-effort` | `fg=magenta,bold` | `:effort` suffixes and effort levels |
+| `omp-arg` | `none` | General command arguments |
+| `omp-prompt` | `none` | Natural-language prompt body |
+| `omp-file-ref` | `fg=cyan,underline` | `@file` mentions inside prompts |
+| `omp-inline-code` | `fg=yellow` | Matched `` `inline code` `` spans inside prompts |

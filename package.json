@@ -27,6 +27,7 @@
     "omp-zsh.plugin.zsh",
     "bin/",
     "src/",
+    "docs/",
     "install.sh",
     "uninstall.sh",
     "README.md"
