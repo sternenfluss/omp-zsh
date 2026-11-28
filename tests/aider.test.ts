@@ -39,6 +39,13 @@ describe("Aider wave helpers (src/aider.ts)", () => {
       );
       expect(detectTestCommand(bunDir, {})).toBe("bun run test");
 
+      // Bun script with extra flags uses `bun run test`
+      writeFileSync(
+        join(bunDir, "package.json"),
+        JSON.stringify({ scripts: { test: "bun test --coverage" } }),
+      );
+      expect(detectTestCommand(bunDir, {})).toBe("bun run test");
+
       // npm placeholder script is ignored
       const npmPlaceholder = join(base, "npm-empty");
       mkdirSync(npmPlaceholder, { recursive: true });
@@ -133,6 +140,14 @@ describe("Aider wave helpers (src/aider.ts)", () => {
     expect(res.text).toContain("line-1");
     expect(res.text).toContain("line-200");
     expect(res.text).toContain("truncated: 180 lines omitted");
+
+    // Multi-byte UTF-8 byte truncation never splits codepoints into replacement chars
+    const utf8Line = `start ${"é😀".repeat(200)} end`;
+    const utf8Res = truncateCommandOutput(utf8Line, 160, 128);
+    expect(utf8Res.truncated).toBe(true);
+    expect(utf8Res.text).not.toContain("\uFFFD");
+    expect(utf8Res.text.startsWith("start ")).toBe(true);
+    expect(utf8Res.text.endsWith(" end")).toBe(true);
   });
 
   test("buildTestFixPrompt and buildLintFixPrompt choose safe backtick fences", () => {

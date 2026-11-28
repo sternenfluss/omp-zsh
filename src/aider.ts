@@ -105,7 +105,7 @@ export function detectTestCommand(
     const testScript = scripts.test;
     if (testScript && !/no test specified/i.test(testScript)) {
       if (pm === "bun") {
-        return /^bun\s+test\b/.test(testScript) ? "bun test" : "bun run test";
+        return /^bun\s+test$/.test(testScript) ? "bun test" : "bun run test";
       }
       if (pm === "pnpm") return "pnpm test";
       if (pm === "yarn") return "yarn test";
@@ -201,12 +201,33 @@ export function truncateCommandOutput(
   }
 
   if (Buffer.byteLength(result, "utf8") > maxBytes) {
-    const headBudget = Math.floor(maxBytes * 0.35);
-    const tailBudget = Math.max(256, maxBytes - headBudget - 64);
     const buf = Buffer.from(result, "utf8");
-    const omittedBytes = Math.max(0, buf.length - headBudget - tailBudget);
-    const head = buf.subarray(0, headBudget).toString("utf8");
-    const tail = buf.subarray(Math.max(headBudget, buf.length - tailBudget)).toString("utf8");
+    const headBudget = Math.floor(maxBytes * 0.35);
+    const tailBudget = Math.max(0, maxBytes - headBudget - 64);
+
+    // Step back from any split multi-byte UTF-8 character at head end
+    let headEnd = Math.min(headBudget, buf.length);
+    while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) {
+      headEnd--;
+    }
+    if (headEnd > 0 && headEnd < buf.length && (buf[headEnd - 1] & 0x80) !== 0) {
+      // Verify leading byte has all its continuation bytes before headEnd
+      let lead = headEnd - 1;
+      while (lead > 0 && (buf[lead] & 0xc0) === 0x80) lead--;
+      const b0 = buf[lead];
+      const seqLen = (b0 & 0xe0) === 0xc0 ? 2 : (b0 & 0xf0) === 0xe0 ? 3 : (b0 & 0xf8) === 0xf0 ? 4 : 1;
+      if (lead + seqLen > headEnd) headEnd = lead;
+    }
+
+    // Step forward past any continuation bytes at tail start
+    let tailStart = Math.max(headEnd, buf.length - tailBudget);
+    while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) {
+      tailStart++;
+    }
+
+    const omittedBytes = Math.max(0, tailStart - headEnd);
+    const head = buf.subarray(0, headEnd).toString("utf8");
+    const tail = buf.subarray(tailStart).toString("utf8");
     result = `${head}\n... [truncated: ${omittedBytes} bytes omitted] ...\n${tail}`;
     truncated = true;
   }
@@ -563,11 +584,23 @@ function main(argv: string[]): number {
     }
     const built = buildPastePrompt(clip, promptParts.join(" "));
     if (stateFile) {
-      writeVars(stateFile, {
-        OMP_ZSH_PASTE_PROMPT: built.prompt,
-        OMP_ZSH_PASTE_CLEANUP: built.cleanupPath || "",
-        OMP_ZSH_PASTE_SUMMARY: built.summary,
-      });
+      try {
+        writeVars(stateFile, {
+          OMP_ZSH_PASTE_PROMPT: built.prompt,
+          OMP_ZSH_PASTE_CLEANUP: built.cleanupPath || "",
+          OMP_ZSH_PASTE_SUMMARY: built.summary,
+        });
+      } catch (err) {
+        if (built.cleanupPath && existsSync(built.cleanupPath)) {
+          try {
+            unlinkSync(built.cleanupPath);
+          } catch {
+            // ignore
+          }
+        }
+        process.stderr.write(`${RED}${err instanceof Error ? err.message : String(err)}${RESET}\n`);
+        return 1;
+      }
     } else {
       process.stdout.write(`${built.prompt}\n`);
     }
