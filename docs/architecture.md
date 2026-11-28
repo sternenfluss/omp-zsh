@@ -11,7 +11,7 @@
 | `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `:ask` read-only `--tools` / `--append-system-prompt`, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
-| `src/aider.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, and image-first clipboard import for `:paste` |
+| `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, and image-first clipboard import for `:paste` |
 | `src/rpc-ui.ts` | Bun / TS | RPC v2 `rpc_chunk` frame reassembly, `@image` attachment extraction, `/dev/tty` interactive approval prompts (`select`, `confirm`, `input`, `editor`) |
 | `src/rpc-cmd.ts` | Bun / TS | One-shot RPC maintenance & inspection commands (`compact`, `handoff`, `shake`, `rename`, `fork`, `btw` + `fzf` topic browser, `context`, `tools`, `logout`, `export-themes`) and `:run` / `:!` shell execution |
 | `src/cli.ts` | Bun / TS | Fast local CLI commands (`models-*`, `models-change`, `sessions-*`, `session-*`, `effort`, `tui-sync`) and `fzf` orchestration |
@@ -43,9 +43,9 @@
 
 ### 4. Quick Prompts, Local Checks & Shell Execution
 - **`:ok`** builds a fixed approval prompt with optional extra instructions and uses the normal inline runner.
-- **`:test` / `:lint`** run the explicit check command, or ask `src/aider.ts` to resolve it using `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` or project files. Zsh streams and captures combined output with `tee`, reading the check's own exit status from `pipestatus`. Success makes no RPC call; failure uses `src/aider.ts` to format bounded output for the normal prompt runner.
+- **`:test` / `:lint`** run the explicit check command, or ask `src/local-cmd.ts` to resolve it using `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` or project files. Zsh streams and captures combined output with `tee`, reading the check's own exit status from `pipestatus`. Success makes no RPC call; failure uses `src/local-cmd.ts` to format bounded output for the normal prompt runner.
 - **`:run` / `:!`** pass the raw command to `src/rpc-cmd.ts`. After optional terminal confirmation, the worker issues native `bash` RPC with `excludeFromContext` and prints the result. `omp` records the `bashExecution` entry itself; no `prompt` RPC or model turn is sent.
-- **`:paste`** uses `src/aider.ts` to retrieve an image or text and write a shell-quoted prompt, summary, and optional temporary attachment path. Zsh sources the state, invokes the inline runner (whose image parser recognizes the `@path`), and removes the temporary files.
+- **`:paste`** uses `src/local-cmd.ts` to retrieve an image or text and write a shell-quoted prompt, summary, and optional temporary attachment path. Zsh sources the state, invokes the inline runner (whose image parser recognizes the `@path`), and removes the temporary files.
 
 ---
 

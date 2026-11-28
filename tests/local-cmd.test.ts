@@ -13,11 +13,11 @@ import {
   stripAnsi,
   truncateCommandOutput,
   type ExecFn,
-} from "../src/aider.ts";
+} from "../src/local-cmd.ts";
 
-describe("Aider wave helpers (src/aider.ts)", () => {
+describe("Local inline command helpers (src/local-cmd.ts)", () => {
   test("detectTestCommand respects env override and detects bun/npm/cargo/pytest/go/Makefile", () => {
-    const base = mkdtempSync(join(tmpdir(), "omp-zsh-aider-test-"));
+    const base = mkdtempSync(join(tmpdir(), "omp-zsh-local-test-"));
     try {
       expect(detectTestCommand(base, { OMP_ZSH_TEST_CMD: "vitest run" })).toBe("vitest run");
       expect(detectTestCommand(base, {})).toBeNull();
@@ -84,7 +84,7 @@ describe("Aider wave helpers (src/aider.ts)", () => {
   });
 
   test("detectLintCommand respects env override and detects package scripts, clippy, ruff, go vet, and Makefile", () => {
-    const base = mkdtempSync(join(tmpdir(), "omp-zsh-aider-lint-"));
+    const base = mkdtempSync(join(tmpdir(), "omp-zsh-local-lint-"));
     try {
       expect(detectLintCommand(base, { OMP_ZSH_LINT_CMD: "biome check ." })).toBe("biome check .");
       expect(detectLintCommand(base, {})).toBeNull();
@@ -313,14 +313,14 @@ describe("Aider wave helpers (src/aider.ts)", () => {
   });
 
   test("CLI format-failure and detect-test work end-to-end", () => {
-    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-aider-cli-"));
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-local-cli-"));
     try {
       const outFile = join(dir, "fail.log");
       writeFileSync(outFile, "\x1b[31mFAIL\x1b[0m tests/foo.test.ts\n");
       const res = spawnSync(
         "bun",
         [
-          "src/aider.ts",
+          "src/local-cmd.ts",
           "format-failure",
           "--kind",
           "test",

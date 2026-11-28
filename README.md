@@ -52,7 +52,7 @@ omp-zsh uninstall         # clean removal
 | `:tools` / `:login` / `:logout` / `:usage` / `:stats` / `:commit` | Inspect active tools, manage provider auth, view usage/stats, or generate commits |
 | `:tui` / `:doctor` / `:status` / `:help` | Open current session in `omp` TUI, check dependencies, inspect shell state, or show help |
 
-Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/aider.ts` handles check detection, failure formatting, and clipboard access.
+Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
 Both `:<cmd>` and `:/<cmd>` work for meta-commands. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
 

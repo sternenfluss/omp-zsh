@@ -844,7 +844,7 @@ _omp_zsh_run_check_cmd() {
   setopt localoptions no_pipefail 2>/dev/null
   local kind="$1" cmd="$2" tmp_out rc
   if [[ -z "$cmd" ]]; then
-    if ! cmd=$(bun "${_OMP_ZSH_DIR}/src/aider.ts" "detect-${kind}" --cwd "$PWD") || [[ -z "$cmd" ]]; then
+    if ! cmd=$(bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" "detect-${kind}" --cwd "$PWD") || [[ -z "$cmd" ]]; then
       _omp_zsh_err "Usage: :${kind} <command> (or set OMP_ZSH_${kind:u}_CMD)"
       return 1
     fi
@@ -863,7 +863,7 @@ _omp_zsh_run_check_cmd() {
 
   _omp_zsh_dim "✗ ${(C)kind} failed (exit ${rc}) — sending output to omp…"
   local fix_prompt format_rc=0
-  fix_prompt=$(bun "${_OMP_ZSH_DIR}/src/aider.ts" format-failure --kind "$kind" --cmd "$cmd" --exit "$rc" --cwd "$PWD" --output-file "$tmp_out") || format_rc=$?
+  fix_prompt=$(bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" format-failure --kind "$kind" --cmd "$cmd" --exit "$rc" --cwd "$PWD" --output-file "$tmp_out") || format_rc=$?
   rm -f -- "$tmp_out"
   (( format_rc == 0 )) || return $format_rc
   _omp_zsh_run_prompt -- "$fix_prompt"
@@ -1354,7 +1354,7 @@ _omp_zsh_dispatch() {
         local -a paste_args=(paste --state-file "$state_file")
         [[ -n "$arg" ]] && paste_args+=(-- "$arg")
         rc=0
-        bun "${_OMP_ZSH_DIR}/src/aider.ts" "${paste_args[@]}" || rc=$?
+        bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" "${paste_args[@]}" || rc=$?
         if (( rc != 0 )); then
           rm -f -- "$state_file"
           return $rc

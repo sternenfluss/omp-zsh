@@ -37,7 +37,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
 | `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>`, `:! <cmd>`, and `:/!<cmd>`. |
 
-For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/aider.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
+For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/local-cmd.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
 
 `:run` requires an active session and asks for `[Y/n]` confirmation in a terminal. Use `-y` or `--yes` to skip confirmation; non-interactive calls also skip it. Output is recorded in the session as a native `bashExecution` entry. Use `--no-context` or `--exclude` to keep it out of future model context. Before the command, `--` ends option parsing; flags after the command name are passed to that command. The command's exit status is returned, or `130` on cancellation and `124` on timeout.
 

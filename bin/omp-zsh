@@ -102,10 +102,10 @@ cmd_doctor() {
     missing=1
   fi
 
-  if [ -f "$ROOT_DIR/src/aider.ts" ]; then
-    printf '  [ok]   aider      %s\n' "$ROOT_DIR/src/aider.ts"
+  if [ -f "$ROOT_DIR/src/local-cmd.ts" ]; then
+    printf '  [ok]   local-cmd  %s\n' "$ROOT_DIR/src/local-cmd.ts"
   else
-    printf '  [miss] aider      %s\n' "$ROOT_DIR/src/aider.ts"
+    printf '  [miss] local-cmd  %s\n' "$ROOT_DIR/src/local-cmd.ts"
     missing=1
   fi
 
@@ -151,7 +151,7 @@ refresh_exec_perms() {
     "$ROOT_DIR/src/rpc-cmd.ts" \
     "$ROOT_DIR/src/cli.ts" \
     "$ROOT_DIR/src/suggest.ts" \
-    "$ROOT_DIR/src/aider.ts" \
+    "$ROOT_DIR/src/local-cmd.ts" \
     "$ROOT_DIR/install.sh" \
     "$ROOT_DIR/uninstall.sh"; do
     if [ -f "$f" ]; then

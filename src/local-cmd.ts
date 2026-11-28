@@ -608,7 +608,7 @@ function main(argv: string[]): number {
   }
 
   process.stderr.write(
-    `${RED}Usage: aider.ts <detect-test|detect-lint|format-failure|paste> [options]${RESET}\n`,
+    `${RED}Usage: local-cmd.ts <detect-test|detect-lint|format-failure|paste> [options]${RESET}\n`,
   );
   return 1;
 }
