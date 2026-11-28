@@ -1,0 +1,168 @@
+# Inline Command Reference
+
+All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
+
+- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). The `:/` form (`:/model`, `:/sessions`) is accepted as an alias for every meta-command.
+- **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
+- **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
+
+---
+
+## Prompts & TUI
+
+| Command | Action |
+|---|---|
+| `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
+| `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
+| `:suggest <desc>` *(alias `:?`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
+| `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
+| `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
+| `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/init`, `/review`, `/green`, `/ratchet`, `/skill:<name>`, custom `.omp/commands/*.md`) through to the active session. |
+| `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
+| `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
+
+**Interactive approvals:** When a tool requires approval (`always-ask`, `always-ask-cached`, `write`, `tools.restrictedFolders`, critical `bash` overrides), `omp-zsh` renders the approval prompt directly on `/dev/tty` with arrow-key selection (`↑`/`↓`/`j`/`k`), `Enter` confirm, `Esc`/`Ctrl-C` cancel, and optional editor input.
+
+---
+
+## Models & Thinking Effort
+
+| Command | Aliases | Action |
+|---|---|---|
+| `:model` | — | Open interactive `fzf` picker over configured & recently used models |
+| `:model --all [query]` | `:model -a [q]` | Open `fzf` picker over the full `omp` model catalog |
+| `:model <spec\|query>` | — | Set directly (`provider/model[:effort]`), set effort shorthand (`:medium`), auto-select a unique match, or open a pre-filtered `fzf` picker |
+| `:model find [query]` | `:model search` | Open `fzf` picker pre-filtered with `[query]` |
+| `:model list [query]` | `:model ls`, `:models` | Print configured models (add `--all` / `-a` for full catalog) |
+| `:model reset` | `:model default` | Clear the shell-scoped `OMP_ZSH_MODEL_OVERRIDE` |
+| `:changemodel [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
+| `:effort` | — | Show current active thinking effort and valid levels |
+| `:effort <level>` | — | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
+| `:effort pick` | — | Open interactive `fzf` picker for thinking levels |
+| `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
+
+### `:model` & `:changemodel` `fzf` Keybindings
+- `Enter` — select (or save default for `:cm`) highlighted model
+- `Ctrl-T` — select highlighted model, then pick a thinking-effort level
+- `Ctrl-A` — reload picker with full `omp` model catalog
+- `Ctrl-R` — reload picker with configured/recent models only
+- `Ctrl-X` — reset (`:model` clears shell override; `:cm --project` removes project default override)
+
+> **Scope note:** `:model` and `:effort` set `OMP_ZSH_MODEL_OVERRIDE` in the **current shell** only. Use `:changemodel` / `:cm` (or `:cm --project`) to persist `modelRoles.default` across new shells (see [Configuration](./configuration.md#persistent-default-model)).
+
+---
+
+## Sessions & History
+
+| Command | Aliases | Action |
+|---|---|---|
+| `:sessions [query]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview |
+| `:sessions list [q]` | `:sessions ls` | Print recent sessions (add `--cwd` / `-c` for current directory; pinned sessions sort first with `★`) |
+| `:resume [id\|query]` | — | Attach by session ID prefix, search query, or open picker when omitted |
+| `:continue [--any]` | `:c` | Attach to most recent session in current directory (falls back to latest global; `--any` / `-a` picks latest global directly) |
+| `:pin [id\|query]` | — | Pin active (or matching) session to top of `:sessions` and `omp` TUI resume lists (`<agentDir>/session-pins.json`) |
+| `:unpin [id\|query]` | — | Unpin active (or matching) session |
+| `:rename [title]` | — | Rename active session via RPC (`set_session_name`), or auto-generate a title when omitted |
+| `:fork` | — | Fork active session (including artifacts/spills) via RPC and switch this shell to the forked session |
+| `:new` | `:reset` | Detach the current shell session so the next `: <prompt>` starts a fresh session (preserves shell command ring buffer) |
+| `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and refuses live sessions unless `-f`/`--force` is passed. `-y`/`--yes` skips confirmation. |
+
+### `:sessions` `fzf` Keybindings
+- `Enter` — attach session to current shell
+- `Ctrl-O` — attach session and open immediately in `:tui`
+- `Ctrl-D` — delete highlighted session (with lease guard and confirmation)
+- `Ctrl-L` — filter to sessions in current working directory
+- `Ctrl-A` — show sessions across all directories
+- `Ctrl-N` — clear current shell session (next `:` starts fresh)
+
+---
+
+## Context Maintenance
+
+| Command | Action |
+|---|---|
+| `:context` | Show context window usage breakdown (tokens, percentage, messages, cost) for the active session via RPC |
+| `:clear [-f]` | Clear live model context in-place by appending a native `reset_boundary` JSONL entry (keeps session ID and on-disk history; checks lease unless `-f`/`--force`) |
+| `:compact [mode] [focus]` | Compact active session context via RPC. Optional mode: `soft`, `remote`, `snapcompact`, `handoff`. Reports `tokensBefore → tokensAfter` when available. |
+| `:handoff [focus]` | Generate a handoff summary for the active session via RPC |
+| `:shake [elide\|images\|thinking]` | Mechanically prune heavy tool results (`elide`), images (`images`), or thinking blocks (`thinking`) without an LLM call |
+| `:ctx` | Inspect pending Tier 1 shell commands queued for the next turn in the current repo |
+| `:ctx clear` | Clear the in-memory shell command ring buffer |
+| `:ctx on` / `:ctx off` | Enable or disable Tier 1 shell command capture in the current shell |
+
+See [Context & Session Handling](./context.md) for details on how each operation interacts with prompt caching, Starship indicators, and TUI handoff.
+
+---
+
+## Off-Transcript Side Questions (`:btw`)
+
+`:btw` talks to `omp`'s native RPC side-question API (`btw`, `get_btw_history`), sharing the exact same sidecar history as `omp` TUI `/btw`. Side questions read your current session context without polluting the main transcript.
+
+| Command | Action |
+|---|---|
+| `:btw <question>` | Start a new `/btw` topic, stream its Markdown answer, and set `OMP_ZSH_BTW_ID` |
+| `:btw + <follow-up>` | Follow up on the active `OMP_ZSH_BTW_ID` (or newest topic if none selected), continuing its thread via RPC `recordId` (`-r` / `--reply` are aliases for `+`) |
+| `:btw` *(bare)* | Open interactive `fzf` topic browser with full-thread Markdown preview |
+| `:btw list` | List all `/btw` topics in the active session with active marker (`●`), 1-based `#`, short ID, turn count (`2t`), age, and status (alias: `:btw ls`) |
+| `:btw show [id\|#]` | Print the full multi-turn thread for the active/latest or matching topic (alias: `:btw view`) |
+| `:btw use [id\|#]` | Select a topic into `OMP_ZSH_BTW_ID` by ID prefix or 1-based `#` (omit arg for picker; alias: `:btw select`) |
+| `:btw @<id\|#> <follow-up>` | Follow up directly on a specific topic and make it active (`:btw @<id\|#>` alone selects it) |
+| `:btw new [question]` | Clear `OMP_ZSH_BTW_ID`, or force-start a new topic when the question starts with `+` or `@` |
+
+Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me the diff`) are not hijacked as subcommands. `OMP_ZSH_BTW_ID` automatically clears on `:new`, `:resume`, `:fork`, session deletion, or TUI session switch.
+
+### `:btw` `fzf` Keybindings
+- `Enter` — select topic into `OMP_ZSH_BTW_ID` and print full thread
+- `Ctrl-F` — select topic and prefill `:btw + ` onto the Zsh command line
+- `Ctrl-N` — clear active `OMP_ZSH_BTW_ID`
+
+---
+
+## Export, Share, Copy & Dump
+
+| Command | Action |
+|---|---|
+| `:copy` | Copy the latest assistant reply to the system clipboard |
+| `:copy <kind>` | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, or `local` (`local://` artifact) |
+| `:dump` | Print active session Markdown transcript (entries since last `/clear`) |
+| `:dump all` | Print full transcript including pre-`/clear` entries |
+| `:dump anon [args]` | Run `omp anonymize` on the active session file (alias: `:dump anonymize`) |
+| `:export [--themes] [path]` | Export active session to HTML via `omp --export` (`--themes` runs RPC `/export --themes`) |
+| `:share [--gist]` | Share active session via encrypted link or secret gist (`omp share`) |
+
+---
+
+## Utilities & Diagnostics
+
+| Command | Action |
+|---|---|
+| `:tools [query]` | Interactive `fzf` browser over active tools, mounted CLI tool commands (`ast_edit`, `debug`, `lsp`), and inactive tools with live Markdown description & parameter schema preview (works with or without an active session; `Enter` prints details) |
+| `:login [provider\|query]` | Interactive `fzf` provider picker over all `omp` login providers showing auth status (`●` logged in / `○` available) with live preview (`Enter`: run `omp login <id>`, `Ctrl-X`: log out). Exact provider IDs jump straight to `omp login <id>`. |
+| `:logout [provider]` | Log out a stored provider credential via sessionless RPC (`get_logout_accounts` + `fzf` picker + `logout`) |
+| `:usage [args]` | Show provider usage and rate limits (`omp usage`) |
+| `:stats [args]` | Launch or print usage statistics (`omp stats`) |
+| `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
+| `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
+| `:status` | Print current shell session ID, file path, resolved model, and active override |
+| `:help` | Print inline command summary |
+
+## ZLE Tab Completion & Terminal Markers
+
+- **`Tab` on `:<prefix>` / `:/<prefix>`:** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions, inserting the chosen command while preserving `:` vs `:/`.
+- **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
+- **Non-`:` lines:** Delegates untouched to your pre-existing `^I` widget (e.g. `fzf-completion` or `expand-or-complete`).
+- **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line` and `Tab` bindings survive `zsh-vi-mode` initialization.
+- **OSC 133 markers:** Emits `\e]133;C\a` / `\e]133;D;<exit>\a` around ZLE-dispatched `:` commands in supported terminals (configurable via `OMP_ZSH_OSC133=auto|on|off`).
+
+### Standalone CLI (`omp-zsh`)
+
+| Command | Action |
+|---|---|
+| `omp-zsh init` | Print Zsh snippet for `eval "$(omp-zsh init)"` |
+| `omp-zsh install [--version <ver>] [opts]` | Install or switch `omp-zsh` version |
+| `omp-zsh update [--check] [--version <ver>] [--ref <ref>]` | Update installation in place (git, Bun global, or copy install) |
+| `omp-zsh uninstall [opts]` | Remove hooks, symlinks, and installed files |
+| `omp-zsh starship` | Print the `[custom.omp]` Starship configuration block |
+| `omp-zsh doctor` | Verify required and optional dependencies and files |
+| `omp-zsh path` | Print resolved installation directory |
+| `omp-zsh version` | Print installed version |

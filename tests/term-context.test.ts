@@ -22,6 +22,7 @@ import {
   parseTerminalContextFromEnv,
 } from "../src/term-context.ts";
 import ompZshTermContext, {
+  ENV_TUI_EXIT_STATE_FILE,
   type BeforeAgentStartEvent,
   type BeforeAgentStartResult,
   type OmpExtensionAPI,
@@ -148,7 +149,7 @@ describe("term-context filtering and parsing", () => {
 });
 
 describe("term-context-ext omp extension", () => {
-  function createMockPi() {
+  function createMockPi(thinkingGetter: () => string | undefined = () => "high") {
     let beforeHandler:
       | ((
           event: BeforeAgentStartEvent,
@@ -157,12 +158,17 @@ describe("term-context-ext omp extension", () => {
       | undefined;
     let agentStartHandler: ((event: unknown, ctx: OmpExtensionContext) => void) | undefined;
     let sessionClearHandler: ((event: unknown, ctx: OmpExtensionContext) => void) | undefined;
+    let sessionStartHandler: ((event: unknown, ctx: OmpExtensionContext) => void) | undefined;
+    let sessionShutdownHandler: ((event: unknown, ctx: OmpExtensionContext) => void) | undefined;
 
     const pi: OmpExtensionAPI = {
+      getThinkingLevel: () => thinkingGetter(),
       on(event: string, handler: unknown) {
         if (event === "before_agent_start") beforeHandler = handler as typeof beforeHandler;
         if (event === "agent_start") agentStartHandler = handler as typeof agentStartHandler;
         if (event === "session_clear") sessionClearHandler = handler as typeof sessionClearHandler;
+        if (event === "session_start") sessionStartHandler = handler as typeof sessionStartHandler;
+        if (event === "session_shutdown") sessionShutdownHandler = handler as typeof sessionShutdownHandler;
       },
     } as OmpExtensionAPI;
 
@@ -172,6 +178,8 @@ describe("term-context-ext omp extension", () => {
         beforeHandler?.(event, ctx),
       emitAgentStart: (ctx: OmpExtensionContext = {}) => agentStartHandler?.({}, ctx),
       emitSessionClear: () => sessionClearHandler?.({}, {}),
+      emitSessionStart: (ctx: OmpExtensionContext = {}) => sessionStartHandler?.({}, ctx),
+      emitSessionShutdown: (ctx: OmpExtensionContext = {}) => sessionShutdownHandler?.({}, ctx),
     };
   }
 
@@ -246,6 +254,48 @@ describe("term-context-ext omp extension", () => {
       mock.emitSessionClear();
       expect(await mock.emitBefore({ reason: "prompt" })).toBeUndefined();
       expect(existsSync(ackFile)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("records main-session model change on session_shutdown and ignores subagent shutdowns", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-ext-exit-"));
+    const exitFile = join(dir, "tui-exit.json");
+    try {
+      let currentThinking = "high";
+      const mock = createMockPi(() => currentThinking);
+      ompZshTermContext(mock.pi, { [ENV_TUI_EXIT_STATE_FILE]: exitFile });
+
+      mock.emitSessionStart({
+        agent: { kind: "main" },
+        model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+        sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/tmp/s1.jsonl" },
+      });
+
+      // Subagent shutdown must NOT write or overwrite the main session exit state
+      mock.emitSessionShutdown({
+        agent: { kind: "sub" },
+        model: { provider: "openai", id: "gpt-4o-mini" },
+        sessionManager: { getSessionId: () => "sub-99", getSessionFile: () => "/tmp/sub.jsonl" },
+      });
+      expect(existsSync(exitFile)).toBe(false);
+
+      // Main session switched model + thinking level and shuts down
+      currentThinking = "medium";
+      mock.emitSessionShutdown({
+        agent: { kind: "main" },
+        model: { provider: "openai", id: "gpt-5.2" },
+        sessionManager: { getSessionId: () => "sess-1", getSessionFile: () => "/tmp/s1.jsonl" },
+      });
+
+      const saved = JSON.parse(readFileSync(exitFile, "utf8"));
+      expect(saved.sessionId).toBe("sess-1");
+      expect(saved.model).toBe("openai/gpt-5.2");
+      expect(saved.thinking).toBe("medium");
+      expect(saved.modelSpec).toBe("openai/gpt-5.2:medium");
+      expect(saved.startModel).toBe("anthropic/claude-sonnet-4-5");
+      expect(saved.modelChanged).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

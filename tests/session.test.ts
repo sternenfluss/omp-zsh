@@ -11,9 +11,13 @@ import {
   formatRelativeTime,
   listSessions,
   readConfigDefaultModel,
+  readConfigDefaultModelFromFile,
   readSessionModel,
   readTerminalBreadcrumb,
+  reconcileTuiExitState,
   renderSessionPreview,
+  resolveConfigPath,
+  updateConfigDefaultModel,
 } from "../src/session.ts";
 
 describe("session helpers", () => {
@@ -331,6 +335,202 @@ describe("session helpers", () => {
         sessionFile: "/tmp/sessions/s2.jsonl",
         fresh: true,
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("reconcileTuiExitState persists model switches across persisted, unpersisted, and fallback TUI exits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-tui-sync-test-"));
+    try {
+      const agentDir = join(dir, "agent");
+      const sessDir = join(agentDir, "sessions", "-proj");
+      mkdirSync(sessDir, { recursive: true });
+      writeFileSync(
+        join(agentDir, "config.yml"),
+        "modelRoles:\n  default: aigo-gemini/gemini-4-neon\n",
+      );
+      const s1 = join(sessDir, "2026-11-28T01-00-00-000Z_1111aaaa-0001.jsonl");
+      writeFileSync(
+        s1,
+        [
+          JSON.stringify({ type: "session", id: "1111aaaa-0001", cwd: "/proj" }),
+          JSON.stringify({ type: "model_change", model: "openai/gpt-5.2" }),
+          JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
+        ].join("\n") + "\n",
+      );
+
+      // 1. Existing session persisted model switch (breadcrumb unchanged)
+      const r1 = reconcileTuiExitState({
+        exitState: {
+          sessionId: "1111aaaa-0001",
+          sessionFile: s1,
+          model: "openai/gpt-5.2",
+          thinking: "high",
+          modelSpec: "openai/gpt-5.2:high",
+          startModel: "anthropic/claude-sonnet-4-5",
+          startThinking: "high",
+          startModelSpec: "anthropic/claude-sonnet-4-5:high",
+          startCaptured: true,
+          modelChanged: true,
+        },
+        activeSessionId: "1111aaaa-0001",
+        activeSessionFile: s1,
+        beforeOverride: "anthropic/claude-sonnet-4-5",
+        wasTui: true,
+        cwd: dir,
+        agentDir,
+      });
+      expect(r1.action).toBe("inherit_same");
+      expect(r1.model).toBe("openai/gpt-5.2:high");
+      expect(r1.setOverride).toBe(true);
+      expect(r1.nextOverride).toBe("");
+
+      // 2. Existing session where live exit model wasn't journaled -> keep via override
+      const r2 = reconcileTuiExitState({
+        exitState: {
+          sessionId: "1111aaaa-0001",
+          sessionFile: s1,
+          model: "anthropic/claude-opus-4-6",
+          thinking: "xhigh",
+          modelSpec: "anthropic/claude-opus-4-6:xhigh",
+          startModel: "openai/gpt-5.2",
+          startThinking: "high",
+          startModelSpec: "openai/gpt-5.2:high",
+          startCaptured: true,
+          modelChanged: true,
+        },
+        activeSessionId: "1111aaaa-0001",
+        activeSessionFile: s1,
+        beforeOverride: "",
+        wasTui: true,
+        cwd: dir,
+        agentDir,
+      });
+      expect(r2.action).toBe("inherit_same");
+      expect(r2.model).toBe("anthropic/claude-opus-4-6:xhigh");
+      expect(r2.setOverride).toBe(true);
+      expect(r2.nextOverride).toBe("anthropic/claude-opus-4-6:xhigh");
+
+      // 3. Brand-new lazy TUI session (no file on disk): model switched -> shell override persisted
+      const r3 = reconcileTuiExitState({
+        exitState: {
+          sessionId: "2222bbbb-0002",
+          sessionFile: join(sessDir, "does-not-exist.jsonl"),
+          model: "openai/gpt-5.2",
+          thinking: "medium",
+          modelSpec: "openai/gpt-5.2:medium",
+          startModel: "aigo-gemini/gemini-4-neon",
+          startThinking: "high",
+          startModelSpec: "aigo-gemini/gemini-4-neon:high",
+          startCaptured: true,
+          modelChanged: true,
+        },
+        activeSessionId: "",
+        activeSessionFile: "",
+        beforeOverride: "",
+        wasTui: true,
+        cwd: dir,
+        agentDir,
+      });
+      expect(r3.action).toBe("model_only");
+      expect(r3.setOverride).toBe(true);
+      expect(r3.nextOverride).toBe("openai/gpt-5.2:medium");
+
+      // 4. Brand-new lazy TUI session with NO model change -> noop (do not set bogus override)
+      const r4 = reconcileTuiExitState({
+        exitState: {
+          sessionId: "2222bbbb-0002",
+          sessionFile: join(sessDir, "does-not-exist.jsonl"),
+          model: "aigo-gemini/gemini-4-neon",
+          thinking: "high",
+          modelSpec: "aigo-gemini/gemini-4-neon:high",
+          startModel: "aigo-gemini/gemini-4-neon",
+          startThinking: "high",
+          startModelSpec: "aigo-gemini/gemini-4-neon:high",
+          startCaptured: true,
+          modelChanged: false,
+        },
+        activeSessionId: "",
+        activeSessionFile: "",
+        beforeOverride: "",
+        wasTui: true,
+        cwd: dir,
+        agentDir,
+      });
+      expect(r4.action).toBe("noop");
+
+      // 5. Fallback without exitState and without breadcrumb change still refreshes active file
+      const r5 = reconcileTuiExitState({
+        exitState: null,
+        activeSessionId: "1111aaaa-0001",
+        activeSessionFile: s1,
+        beforeOverride: "anthropic/claude-sonnet-4-5",
+        wasTui: false,
+        cwd: dir,
+        agentDir,
+      });
+      expect(r5.action).toBe("inherit_same");
+      expect(r5.model).toBe("openai/gpt-5.2:high");
+      expect(r5.setOverride).toBe(true);
+      expect(r5.nextOverride).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("updateConfigDefaultModel creates, updates, preserves sibling roles/comments, and resets project defaults", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-cfg-update-"));
+    try {
+      const agentDir = join(dir, "agent");
+      const projectDir = join(dir, "repo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(projectDir, { recursive: true });
+
+      // 1. Update existing global config preserving comments and sibling modelRoles
+      const globalPath = resolveConfigPath("global", projectDir, agentDir);
+      writeFileSync(
+        globalPath,
+        [
+          "# User config",
+          "setupVersion: 3",
+          "modelRoles:",
+          "  default: aigo-gemini/gemini-4-neon",
+          "  smol: lux-codex/gpt-6.1-sol:high",
+          "update:",
+          "  auto: false",
+          "",
+        ].join("\n"),
+      );
+      const r1 = updateConfigDefaultModel(globalPath, "anthropic/claude-sonnet-4-5:high");
+      expect(r1.changed).toBe(true);
+      expect(r1.previous).toBe("aigo-gemini/gemini-4-neon");
+      const globalText = readFileSync(globalPath, "utf8");
+      expect(globalText).toContain("# User config");
+      expect(globalText).toContain("  default: anthropic/claude-sonnet-4-5:high");
+      expect(globalText).toContain("  smol: lux-codex/gpt-6.1-sol:high");
+      expect(globalText).toContain("auto: false");
+      expect(readConfigDefaultModel(projectDir, agentDir)).toBe("anthropic/claude-sonnet-4-5:high");
+
+      // 2. Create new project .omp/config.yml -> overrides global
+      const projectPath = resolveConfigPath("project", projectDir, agentDir);
+      const r2 = updateConfigDefaultModel(projectPath, "openai/gpt-5.2:medium");
+      expect(r2.changed).toBe(true);
+      expect(readConfigDefaultModelFromFile(projectPath)).toBe("openai/gpt-5.2:medium");
+      expect(readConfigDefaultModel(projectDir, agentDir)).toBe("openai/gpt-5.2:medium");
+
+      // 3. Reset project default -> removes empty modelRoles block and falls back to global
+      const r3 = updateConfigDefaultModel(projectPath, null);
+      expect(r3.changed).toBe(true);
+      expect(readConfigDefaultModelFromFile(projectPath)).toBeNull();
+      expect(readConfigDefaultModel(projectDir, agentDir)).toBe("anthropic/claude-sonnet-4-5:high");
+
+      // 4. Inline empty `modelRoles: {}` expands cleanly
+      const emptyRolesFile = join(dir, "empty-roles.yml");
+      writeFileSync(emptyRolesFile, "setupVersion: 3\nmodelRoles: {}\n");
+      updateConfigDefaultModel(emptyRolesFile, "google/gemini-2.5-pro");
+      expect(readConfigDefaultModelFromFile(emptyRolesFile)).toBe("google/gemini-2.5-pro");
+      expect(readFileSync(emptyRolesFile, "utf8")).toContain("modelRoles:\n  default: google/gemini-2.5-pro\n");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

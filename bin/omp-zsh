@@ -21,7 +21,7 @@ get_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
     awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
   else
-    printf '0.4.0\n'
+    printf '0.5.2\n'
   fi
 }
 
@@ -83,12 +83,11 @@ cmd_doctor() {
   check_cmd "zsh" "zsh" 1 "install Zsh" || missing=1
   check_cmd "bun" "bun" 1 "install Bun (https://bun.sh)" || missing=1
   check_cmd "omp" "omp" 1 "install Oh My Pi (omp)" || missing=1
+  check_cmd "fzf" "fzf" 1 "install fzf (https://github.com/junegunn/fzf)" || missing=1
 
   printf '\nOptional:\n'
-  check_cmd "fzf" "fzf" 0 "enables interactive :model and :sessions pickers"
   check_cmd "bat" "bat" 0 "enables syntax-highlighted code blocks in replies"
   check_cmd "starship" "starship" 0 "enables live [omp: model] prompt indicator"
-
   printf '\nFiles:\n'
   if [ -f "$ROOT_DIR/omp-zsh.plugin.zsh" ]; then
     printf '  [ok]   plugin     %s\n' "$ROOT_DIR/omp-zsh.plugin.zsh"
@@ -122,7 +121,7 @@ Usage:
 
 Options:
   --check                 Check if an update is available without modifying files
-  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.4.0 or v0.4.0)
+  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.5.2 or v0.5.2)
   --ref <ref>             Switch/update to a specific git branch, tag, or commit SHA
   --repo <url>            Override git repository URL
   -h, --help              Show this help
@@ -142,7 +141,9 @@ refresh_exec_perms() {
     "$ROOT_DIR/bin/omp-zsh" \
     "$ROOT_DIR/bin/omp-starship-model" \
     "$ROOT_DIR/src/runner.ts" \
+    "$ROOT_DIR/src/rpc-cmd.ts" \
     "$ROOT_DIR/src/cli.ts" \
+    "$ROOT_DIR/src/suggest.ts" \
     "$ROOT_DIR/install.sh" \
     "$ROOT_DIR/uninstall.sh"; do
     if [ -f "$f" ]; then

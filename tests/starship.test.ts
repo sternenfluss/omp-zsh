@@ -202,4 +202,87 @@ describe("omp-starship-model", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("updates context token count on compaction entries while preserving cumulative cost", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-compact-"));
+    try {
+      const sessFile = join(dir, "2026-11-28_cmp001.jsonl");
+      writeFileSync(
+        sessFile,
+        [
+          JSON.stringify({ type: "session", id: "cmp001" }),
+          JSON.stringify({ type: "model_change", model: "anthropic/claude-sonnet-4-5" }),
+          JSON.stringify({
+            type: "message",
+            message: {
+              role: "assistant",
+              api: "anthropic-messages",
+              provider: "anthropic",
+              model: "claude-sonnet-4-5",
+              content: [{ type: "text", text: 'Discussing {"type":"compaction","tokensAfter":10} in prose' }],
+              usage: { totalTokens: 185000, cost: { total: 0.42 } },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const env = {
+        PI_CODING_AGENT_DIR: dir,
+        TMPDIR: dir,
+        OMP_ZSH_SESSION_ID: "cmp001",
+        OMP_ZSH_SESSION_FILE: sessFile,
+      };
+      // Prose mentioning "type":"compaction" must NOT clobber real usage
+      expect(stripAnsi(runIndicator(env))).toBe("π 185k $0.42 anthropic/claude-sonnet-4-5");
+
+      // Compaction with tokensAfter drops displayed context length immediately while keeping cost
+      writeFileSync(
+        sessFile,
+        JSON.stringify({
+          type: "compaction",
+          id: "cmp11111",
+          summary: "Compacted summary",
+          firstKeptEntryId: "k1",
+          tokensBefore: 185000,
+          tokensAfter: 24300,
+          method: "snapcompact",
+        }) + "\n",
+        { flag: "a" },
+      );
+      expect(stripAnsi(runIndicator(env))).toBe("π 24.3k $0.42 anthropic/claude-sonnet-4-5");
+
+      // Subsequent assistant turn updates tokens normally
+      writeFileSync(
+        sessFile,
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "assistant",
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            usage: { totalTokens: 31200, cost: { total: 0.08 } },
+          },
+        }) + "\n",
+        { flag: "a" },
+      );
+      expect(stripAnsi(runIndicator(env))).toBe("π 31.2k $0.50 anthropic/claude-sonnet-4-5");
+
+      // Compaction without tokensAfter clears stale token count instead of keeping old high water mark
+      writeFileSync(
+        sessFile,
+        JSON.stringify({
+          type: "compaction",
+          id: "cmp22222",
+          summary: "Soft summary without tokensAfter",
+          firstKeptEntryId: "k2",
+          tokensBefore: 31200,
+        }) + "\n",
+        { flag: "a" },
+      );
+      expect(stripAnsi(runIndicator(env))).toBe("π $0.50 anthropic/claude-sonnet-4-5");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
