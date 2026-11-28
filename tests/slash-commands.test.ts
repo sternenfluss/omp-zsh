@@ -7,8 +7,11 @@ import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
   extractToolParameters,
+  flattenSessionTree,
   flattenTodoItems,
   formatBashExecutionFooter,
+  formatBranchMessagePreview,
+  formatBranchMessageRow,
   formatBtwHistory,
   formatBtwList,
   formatBtwThread,
@@ -21,10 +24,14 @@ import {
   formatToolDetail,
   formatToolsList,
   formatToolsTable,
+  formatTreePreview,
+  formatTreeRow,
   getLatestBtwTurn,
   mergeToolDetails,
+  normalizeBranchMessages,
   normalizeLoginProviders,
   normalizeLogoutAccounts,
+  normalizeSessionTree,
   normalizeTodoPhases,
   parseBtwInvocation,
   parseMountedCommandDocs,
@@ -809,5 +816,67 @@ describe("Wave 1 slash command helpers", () => {
     expect(preview).toContain("OpenRouter");
     expect(preview).toContain("omp login openrouter");
     expect(preview).toContain("Ctrl-X: log out");
+  });
+
+  test(":tree and :branch helpers collapse bookkeeping nodes, resolve active leaf, draw branches, and enrich branch messages", () => {
+    const rawTree = {
+      leafId: "exit1",
+      tree: [
+        {
+          entry: { type: "message", id: "u1", parentId: null, timestamp: "2026-11-29T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "first prompt" }] } },
+          children: [
+            {
+              entry: { type: "message", id: "a1", parentId: "u1", timestamp: "2026-11-29T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "first reply" }] } },
+              label: "checkpoint",
+              children: [
+                {
+                  entry: { type: "message", id: "u2a", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "branch A" }] } },
+                  children: [
+                    { entry: { type: "message", id: "a2a", parentId: "u2a", message: { role: "assistant", content: [{ type: "text", text: "reply A" }] } }, children: [] },
+                  ],
+                },
+                {
+                  entry: { type: "message", id: "u2b", parentId: "a1", message: { role: "user", content: [{ type: "text", text: "branch B" }] } },
+                  children: [
+                    {
+                      entry: { type: "custom", customType: "session_exit", id: "exit1", parentId: "u2b" },
+                      children: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const { roots, leafId } = normalizeSessionTree(rawTree);
+    const rows = flattenSessionTree(roots, leafId);
+    // session_exit is collapsed, so active leaf resolves to its nearest visible ancestor u2b
+    expect(rows.map((r) => r.id)).toEqual(["u1", "a1", "u2a", "a2a", "u2b"]);
+    expect(rows.find((r) => r.id === "u2b")?.isActive).toBe(true);
+    expect(rows.find((r) => r.id === "a1")?.onActivePath).toBe(true);
+    expect(rows.find((r) => r.id === "a1")?.label).toBe("checkpoint");
+    expect(rows.find((r) => r.id === "u2a")?.onActivePath).toBe(false);
+    expect(rows.find((r) => r.id === "u2a")?.treePrefix).toBe("├─");
+    expect(rows.find((r) => r.id === "u2b")?.treePrefix).toBe("└─");
+
+    const allRows = flattenSessionTree(roots, leafId, { all: true });
+    expect(allRows.map((r) => r.id)).toContain("exit1");
+
+    const a1Row = formatTreeRow(rows[1]!, false);
+    expect(a1Row).toContain("[asst]");
+    expect(a1Row).toContain("#checkpoint");
+    expect(formatTreePreview(rows[4]!, false)).toContain("active leaf");
+
+    const branchItems = normalizeBranchMessages(
+      { messages: [{ entryId: "u1", text: "first prompt" }, { entryId: "u2b", text: "branch B" }] },
+      rows,
+    );
+    expect(branchItems).toHaveLength(2);
+    expect(branchItems[0]?.replyPreview).toBe("first reply");
+    expect(formatBranchMessageRow(branchItems[0]!, false)).toContain("#1");
+    expect(formatBranchMessagePreview(branchItems[0]!, false)).toContain("first reply");
   });
 });

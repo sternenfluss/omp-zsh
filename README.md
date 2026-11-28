@@ -45,7 +45,7 @@ omp-zsh uninstall         # clean removal
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
 | `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
-| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
+| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:tree`, `:branch`/`:rewind`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
 | `:btw` / `:todo` | Off-transcript side questions (`:btw`) and interactive `fzf` session task board (`:todo`) |
 | `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |

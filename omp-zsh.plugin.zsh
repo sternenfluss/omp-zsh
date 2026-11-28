@@ -92,6 +92,8 @@ _omp_zsh_print_help() {
   print -r -- "  :shake [mode]         Prune heavy history (elide|images|thinking)"
   print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
+  print -r -- "  :tree [--all] [id]    Interactive fzf session tree browser (Enter switch, Ctrl-B summarize, Ctrl-F new-session rewind, Ctrl-L label)"
+  print -r -- "  :branch [-i] [id|#N]  Rewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)"
   print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
   print -r -- "  :local [name]         Browse session local:// artifacts via fzf and open in \$EDITOR"
@@ -664,6 +666,7 @@ _omp_zsh_apply_session_state() {
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
   local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE=""
   local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
+  local OMP_ZSH_PREFILL="" OMP_ZSH_TREE_MSG=""
   source "$state_file"
   case "$OMP_ZSH_ACTION" in
     new)
@@ -690,6 +693,26 @@ _omp_zsh_apply_session_state() {
       else
         _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default})"
       fi
+      ;;
+    branch_fork)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_BTW_ID=""
+      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
+      _omp_zsh_dim "Rewound into new session ${short_id} (${OMP_ZSH_MODEL:-default}; original session unchanged)."
+      if [[ -n "$OMP_ZSH_PREFILL" && -o interactive ]]; then
+        print -z -- "$OMP_ZSH_PREFILL"
+      fi
+      ;;
+    tree_nav)
+      export OMP_ZSH_BTW_ID=""
+      [[ -n "$OMP_ZSH_TREE_MSG" ]] && _omp_zsh_dim "$OMP_ZSH_TREE_MSG"
+      if [[ -n "$OMP_ZSH_PREFILL" && -o interactive ]]; then
+        print -z -- "$OMP_ZSH_PREFILL"
+      fi
+      ;;
+    open_tree)
+      _omp_zsh_dispatch ":tree"
+      return $?
       ;;
     tui)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
@@ -1198,6 +1221,29 @@ _omp_zsh_dispatch() {
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fork --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      tree|branch|rewind)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell."
+          return 1
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local rpc_sub="$cmd"
+        [[ "$rpc_sub" == "rewind" ]] && rpc_sub="branch"
+        local -a tb_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        if [[ -n "$arg" ]]; then
+          local -a parsed_tb=("${(Q)${(z)arg}[@]}")
+          tb_args+=(-- "${parsed_tb[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tb_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
@@ -2035,6 +2081,9 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'shake\tPrune heavy history (elide|images|thinking)'
   print -r -- $'rename\tRename current session'
   print -r -- $'fork\tFork current session into a new session'
+  print -r -- $'tree\tInteractive fzf session tree browser (switch branches, summarize, label)'
+  print -r -- $'branch\tRewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)'
+  print -r -- $'rewind\tRewind to a previous message in a new session (alias for :branch)'
   print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker'
   print -r -- $'todo\tInteractive fzf task board or /todo subcommands'
   print -r -- $'local\tBrowse session local:// artifacts via fzf and open in $EDITOR'
@@ -2293,7 +2342,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)

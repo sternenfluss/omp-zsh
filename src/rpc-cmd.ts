@@ -633,6 +633,520 @@ function readTodoFromTty(): string {
   }
 }
 
+function readLineFromTty(promptText: string): string | undefined {
+  let tty: number;
+  try {
+    tty = openSync("/dev/tty", "r+");
+  } catch {
+    return undefined;
+  }
+  try {
+    writeSync(tty, promptText);
+    const bytes: number[] = [];
+    const buf = Buffer.alloc(1);
+    while (readSync(tty, buf, 0, 1, null) > 0) {
+      if (buf[0] === 0x03 || buf[0] === 0x04 || buf[0] === 0x1b) return undefined;
+      if (buf[0] === 0x0a || buf[0] === 0x0d) break;
+      bytes.push(buf[0]);
+    }
+    return Buffer.from(bytes).toString("utf8").trim();
+  } finally {
+    closeSync(tty);
+  }
+}
+
+export interface SessionTreeNode {
+  entry: Record<string, unknown>;
+  children: SessionTreeNode[];
+  label?: string;
+}
+
+export type TreeRowKind = "user" | "assistant" | "bash" | "summary" | "compact" | "clear" | "other";
+
+export interface FlatTreeRow {
+  id: string;
+  parentId: string | null;
+  kind: TreeRowKind;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  timestamp?: string;
+  label?: string;
+  isActive: boolean;
+  onActivePath: boolean;
+  treePrefix: string;
+  depth: number;
+  isUserMessage: boolean;
+}
+
+export interface BranchMessageItem {
+  entryId: string;
+  text: string;
+  index: number;
+  timestamp?: string;
+  replyPreview?: string;
+}
+
+function extractContentText(content: unknown): { text: string; toolNames: string[] } {
+  if (typeof content === "string") return { text: content.trim(), toolNames: [] };
+  if (!Array.isArray(content)) return { text: "", toolNames: [] };
+  const texts: string[] = [];
+  const toolNames: string[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const rec = part as Record<string, unknown>;
+    if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      texts.push(rec.text.trim());
+    } else if (
+      (rec.type === "toolCall" || rec.type === "tool_use") &&
+      typeof rec.name === "string" &&
+      rec.name.trim()
+    ) {
+      toolNames.push(rec.name.trim());
+    }
+  }
+  return { text: texts.join("\n").trim(), toolNames };
+}
+
+function parseTreeNode(raw: unknown): SessionTreeNode | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const entry = rec.entry && typeof rec.entry === "object" ? (rec.entry as Record<string, unknown>) : null;
+  if (!entry || typeof entry.id !== "string" || !entry.id) return null;
+  const rawChildren = Array.isArray(rec.children) ? rec.children : [];
+  const children: SessionTreeNode[] = [];
+  for (const child of rawChildren) {
+    const parsed = parseTreeNode(child);
+    if (parsed) children.push(parsed);
+  }
+  const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined;
+  return { entry, children, label };
+}
+
+export function normalizeSessionTree(data: unknown): { roots: SessionTreeNode[]; leafId: string | null } {
+  if (!data || typeof data !== "object") return { roots: [], leafId: null };
+  const rec = data as Record<string, unknown>;
+  const rawRoots = Array.isArray(rec.tree) ? rec.tree : [];
+  const roots: SessionTreeNode[] = [];
+  for (const item of rawRoots) {
+    const parsed = parseTreeNode(item);
+    if (parsed) roots.push(parsed);
+  }
+  const leafId = typeof rec.leafId === "string" && rec.leafId ? rec.leafId : null;
+  return { roots, leafId };
+}
+
+function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
+  visibleByDefault: boolean;
+  kind: TreeRowKind;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  isUserMessage: boolean;
+} {
+  const type = typeof entry.type === "string" ? entry.type : "";
+  if (type === "message") {
+    const msg = entry.message && typeof entry.message === "object"
+      ? (entry.message as Record<string, unknown>)
+      : {};
+    const role = typeof msg.role === "string" ? msg.role : "";
+    if (role === "user") {
+      const { text } = extractContentText(msg.content);
+      const body = text || "(empty user message)";
+      return {
+        visibleByDefault: true,
+        kind: "user",
+        roleLabel: "user",
+        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        fullText: body,
+        isUserMessage: true,
+      };
+    }
+    if (role === "assistant") {
+      const { text, toolNames } = extractContentText(msg.content);
+      const body = text || (toolNames.length ? `[tools: ${toolNames.join(", ")}]` : "(assistant turn)");
+      return {
+        visibleByDefault: true,
+        kind: "assistant",
+        roleLabel: "asst",
+        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        fullText: body,
+        isUserMessage: false,
+      };
+    }
+    if (role === "bashExecution") {
+      const cmd = typeof msg.command === "string" ? msg.command.trim() : "";
+      const out = typeof msg.output === "string" ? msg.output.trim() : "";
+      const body = [cmd ? `$ ${cmd}` : "", out].filter(Boolean).join("\n") || "(bash execution)";
+      return {
+        visibleByDefault: true,
+        kind: "bash",
+        roleLabel: "bash",
+        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 76),
+        fullText: body,
+        isUserMessage: false,
+      };
+    }
+    const toolName = typeof msg.toolName === "string" ? msg.toolName : role || "message";
+    const { text } = extractContentText(msg.content);
+    return {
+      visibleByDefault: Boolean(label),
+      kind: "other",
+      roleLabel: toolName,
+      summary: truncateText((text || toolName).replace(/\s+/g, " "), 72),
+      fullText: text || JSON.stringify(entry, null, 2),
+      isUserMessage: false,
+    };
+  }
+  if (type === "branch_summary") {
+    const body = typeof entry.summary === "string" && entry.summary.trim() ? entry.summary.trim() : "(branch summary)";
+    return {
+      visibleByDefault: true,
+      kind: "summary",
+      roleLabel: "summary",
+      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      fullText: body,
+      isUserMessage: false,
+    };
+  }
+  if (type === "compaction") {
+    const body = typeof entry.summary === "string" && entry.summary.trim() ? entry.summary.trim() : "(compacted context)";
+    return {
+      visibleByDefault: true,
+      kind: "compact",
+      roleLabel: "compact",
+      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      fullText: body,
+      isUserMessage: false,
+    };
+  }
+  if (type === "reset_boundary") {
+    return {
+      visibleByDefault: true,
+      kind: "clear",
+      roleLabel: "clear",
+      summary: "Context cleared (/clear)",
+      fullText: "Context reset boundary (/clear)",
+      isUserMessage: false,
+    };
+  }
+  const labelText = type === "custom" && typeof entry.customType === "string" ? entry.customType : type || "entry";
+  return {
+    visibleByDefault: Boolean(label),
+    kind: "other",
+    roleLabel: labelText,
+    summary: truncateText(labelText, 72),
+    fullText: JSON.stringify(entry, null, 2),
+    isUserMessage: false,
+  };
+}
+
+/**
+ * Flattens a session tree into display rows with box-drawing branch connectors.
+ * Internal bookkeeping nodes (e.g. `session_exit`, `model_change`) are collapsed
+ * unless `all` is true or the node carries a user label; if `leafId` points to a
+ * collapsed bookkeeping node, the active leaf marker resolves to its nearest
+ * visible ancestor.
+ */
+export function flattenSessionTree(
+  roots: SessionTreeNode[],
+  leafId: string | null,
+  opts: { all?: boolean } = {},
+): FlatTreeRow[] {
+  const showAll = Boolean(opts.all);
+  const parentById = new Map<string, string | null>();
+  const visibleById = new Set<string>();
+
+  function indexNodes(nodes: SessionTreeNode[], parentId: string | null): void {
+    for (const node of nodes) {
+      const id = String(node.entry.id);
+      parentById.set(id, parentId);
+      const info = classifyTreeEntry(node.entry, node.label);
+      if (showAll || info.visibleByDefault) visibleById.add(id);
+      indexNodes(node.children, id);
+    }
+  }
+  indexNodes(roots, null);
+
+  // Resolve effective active leaf & full ancestor path
+  const activePath = new Set<string>();
+  let effectiveLeafId: string | null = null;
+  let cursor = leafId;
+  const guard = new Set<string>();
+  while (cursor && !guard.has(cursor)) {
+    guard.add(cursor);
+    activePath.add(cursor);
+    if (!effectiveLeafId && visibleById.has(cursor)) effectiveLeafId = cursor;
+    cursor = parentById.get(cursor) ?? null;
+  }
+
+  // Build collapsed visible tree so connectors accurately reflect visible siblings
+  interface VisibleNode {
+    node: SessionTreeNode;
+    info: ReturnType<typeof classifyTreeEntry>;
+    children: VisibleNode[];
+  }
+  function collectVisible(nodes: SessionTreeNode[]): VisibleNode[] {
+    const out: VisibleNode[] = [];
+    for (const node of nodes) {
+      const info = classifyTreeEntry(node.entry, node.label);
+      const visChildren = collectVisible(node.children);
+      if (showAll || info.visibleByDefault) {
+        out.push({ node, info, children: visChildren });
+      } else {
+        out.push(...visChildren);
+      }
+    }
+    return out;
+  }
+
+  const visibleRoots = collectVisible(roots);
+  const rows: FlatTreeRow[] = [];
+
+  function walk(nodes: VisibleNode[], ancestorPipes: boolean[], hasMultipleRoots: boolean): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const item = nodes[i]!;
+      const isLast = i === nodes.length - 1;
+      const id = String(item.node.entry.id);
+      const parentId = typeof item.node.entry.parentId === "string" ? item.node.entry.parentId : null;
+      const depth = ancestorPipes.length;
+      let treePrefix = "";
+      if (depth > 0) {
+        treePrefix = ancestorPipes.slice(0, -1).map((hasMore) => (hasMore ? "│ " : "  ")).join("");
+        treePrefix += isLast ? "└─" : "├─";
+      } else if (hasMultipleRoots) {
+        treePrefix = isLast ? "└─" : "├─";
+      }
+      const ts = typeof item.node.entry.timestamp === "string" ? item.node.entry.timestamp : undefined;
+      rows.push({
+        id,
+        parentId,
+        kind: item.info.kind,
+        roleLabel: item.info.roleLabel,
+        summary: item.info.summary,
+        fullText: item.info.fullText,
+        timestamp: ts,
+        label: item.node.label,
+        isActive: id === effectiveLeafId,
+        onActivePath: activePath.has(id),
+        treePrefix,
+        depth,
+        isUserMessage: item.info.isUserMessage,
+      });
+      // Indent only when branching (2+ children) or already branched, keeping linear threads compact
+      const nextPipes =
+        item.children.length > 1 || (depth === 0 && hasMultipleRoots)
+          ? [...ancestorPipes, !isLast]
+          : ancestorPipes;
+      walk(item.children, nextPipes, false);
+    }
+  }
+
+  walk(visibleRoots, [], visibleRoots.length > 1);
+  return rows;
+}
+
+export function formatTreeRow(row: FlatTreeRow, useColor = true): string {
+  const marker = row.isActive
+    ? (useColor ? `${GREEN}●${RESET}` : "*")
+    : row.onActivePath
+      ? (useColor ? `${DIM}·${RESET}` : " ")
+      : " ";
+  const prefix = row.treePrefix ? (useColor ? `${DIM}${row.treePrefix}${RESET} ` : `${row.treePrefix} `) : "";
+  const roleColor =
+    row.kind === "user"
+      ? CYAN
+      : row.kind === "assistant"
+        ? GREEN
+        : row.kind === "summary" || row.kind === "compact"
+          ? YELLOW
+          : DIM;
+  const tag = useColor ? `${roleColor}[${row.roleLabel}]${RESET}` : `[${row.roleLabel}]`;
+  const labelBadge = row.label
+    ? (useColor ? ` ${YELLOW}#${row.label}${RESET}` : ` #${row.label}`)
+    : "";
+  const summary = row.isActive && useColor ? `${BOLD}${row.summary}${RESET}` : row.summary;
+  return `${marker} ${prefix}${tag}${labelBadge} ${summary}`;
+}
+
+export function formatTreePreview(row: FlatTreeRow, useColor = true): string {
+  const lines: string[] = [];
+  const title = `${row.roleLabel.toUpperCase()}  ${row.id.slice(0, 8)}`;
+  lines.push(useColor ? `${BOLD}${CYAN}${title}${RESET}` : title);
+  const meta: string[] = [];
+  if (row.isActive) meta.push(useColor ? `${GREEN}● active leaf${RESET}` : "active leaf");
+  else if (row.onActivePath) meta.push("on active branch");
+  else meta.push("sibling branch");
+  if (row.label) meta.push(useColor ? `${YELLOW}#${row.label}${RESET}` : `#${row.label}`);
+  if (row.timestamp) meta.push(formatRelativeTime(row.timestamp));
+  if (meta.length) lines.push(useColor ? `${DIM}${meta.join("  ·  ")}${RESET}` : meta.join("  ·  "));
+  lines.push("");
+  if (useColor) {
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+    lines.push((md.push(row.fullText + "\n") + md.flush()).trimEnd());
+  } else {
+    lines.push(row.fullText);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function normalizeBranchMessages(data: unknown, treeRows?: FlatTreeRow[]): BranchMessageItem[] {
+  if (!data || typeof data !== "object") return [];
+  const raw = (data as Record<string, unknown>).messages;
+  if (!Array.isArray(raw)) return [];
+  const rowById = new Map<string, FlatTreeRow>();
+  const firstReplyByParent = new Map<string, FlatTreeRow>();
+  for (const row of treeRows ?? []) {
+    rowById.set(row.id, row);
+    if (row.parentId && row.kind === "assistant" && !firstReplyByParent.has(row.parentId)) {
+      firstReplyByParent.set(row.parentId, row);
+    }
+  }
+  const items: BranchMessageItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const entryId = typeof rec.entryId === "string" ? rec.entryId : "";
+    const text = typeof rec.text === "string" ? rec.text : "";
+    if (!entryId) continue;
+    const node = rowById.get(entryId);
+    const reply = firstReplyByParent.get(entryId);
+    items.push({
+      entryId,
+      text,
+      index: items.length + 1,
+      timestamp: node?.timestamp,
+      replyPreview: reply?.fullText,
+    });
+  }
+  return items;
+}
+
+export function formatBranchMessageRow(item: BranchMessageItem, useColor = true): string {
+  const idx = `#${item.index}`.padEnd(3);
+  const id = item.entryId.slice(0, 8);
+  const age = item.timestamp ? formatRelativeTime(item.timestamp).padStart(7) : "";
+  const summary = truncateText(item.text.replace(/\s+/g, " ").trim() || "(empty)", 74);
+  if (!useColor) return `${idx} ${id}${age ? ` ${age}` : ""}  ${summary}`;
+  return `${CYAN}${idx}${RESET} ${DIM}${id}${age ? ` ${age}` : ""}${RESET}  ${summary}`;
+}
+
+export function formatBranchMessagePreview(item: BranchMessageItem, useColor = true): string {
+  const lines: string[] = [];
+  const head = `Message #${item.index} (${item.entryId.slice(0, 8)})`;
+  lines.push(useColor ? `${BOLD}${CYAN}${head}${RESET}` : head);
+  if (item.timestamp) {
+    const rel = formatRelativeTime(item.timestamp);
+    lines.push(useColor ? `${DIM}${rel}${RESET}` : rel);
+  }
+  lines.push("", useColor ? `${BOLD}User prompt:${RESET}` : "User prompt:");
+  lines.push(item.text || "(empty)");
+  if (item.replyPreview) {
+    lines.push("", useColor ? `${DIM}Following assistant reply:${RESET}` : "Following assistant reply:");
+    if (useColor) {
+      const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+      lines.push((md.push(item.replyPreview + "\n") + md.flush()).trimEnd());
+    } else {
+      lines.push(item.replyPreview);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function pickTreeWithFzf(
+  rows: FlatTreeRow[],
+  initialQuery?: string,
+): { action: "select" | "summarize" | "fork" | "label" | "tui" | "cancel"; row?: FlatTreeRow } {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-tree-"));
+  const dataFile = join(tmpDir, "tree.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(rows), "utf8");
+    const lines = rows.map((row) => `${row.id}\t${formatTreeRow(row, true)}`);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} tree-preview ${shellQuoteDouble(dataFile)} {1}`;
+    const fzfArgs = [
+      "--ansi",
+      "--no-sort",
+      "--layout=reverse",
+      "--height=80%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--prompt=tree> ",
+      "--header=● active leaf  |  Enter: switch here  ·  Ctrl-B: switch + summarize  ·  Ctrl-F: rewind into new session  ·  Ctrl-L: label  ·  Ctrl-O: :tui",
+      "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o",
+      `--preview=${previewCmd}`,
+      "--preview-window=right:52%:wrap",
+    ];
+    if (initialQuery) fzfArgs.push("--query", initialQuery);
+    const res = spawnSync("fzf", fzfArgs, {
+      input: lines.join("\n"),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    if (res.status !== 0 || !res.stdout) return { action: "cancel" };
+    const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+    const key = (outLines[0] || "").trim();
+    const selectedLine = outLines[1] || "";
+    if (key === "ctrl-o") return { action: "tui" };
+    const selectedId = selectedLine.split("\t")[0];
+    const row = rows.find((r) => r.id === selectedId);
+    if (!row) return { action: "cancel" };
+    if (key === "ctrl-b") return { action: "summarize", row };
+    if (key === "ctrl-f") return { action: "fork", row };
+    if (key === "ctrl-l") return { action: "label", row };
+    return { action: "select", row };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function pickBranchMessageWithFzf(
+  items: BranchMessageItem[],
+  initialQuery?: string,
+): { action: "fork" | "inplace" | "tree" | "cancel"; item?: BranchMessageItem } {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-branch-"));
+  const dataFile = join(tmpDir, "branch.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(items), "utf8");
+    const lines = items.map((item) => `${item.entryId}\t${formatBranchMessageRow(item, true)}`);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} branch-preview ${shellQuoteDouble(dataFile)} {1}`;
+    const fzfArgs = [
+      "--ansi",
+      "--no-sort",
+      "--layout=reverse",
+      "--height=75%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--prompt=rewind> ",
+      "--header=Enter: rewind in new session (keeps current)  ·  Ctrl-I: rewind in-place (same session)  ·  Ctrl-O: :tree  ·  Esc: cancel",
+      "--expect=ctrl-i,ctrl-o",
+      `--preview=${previewCmd}`,
+      "--preview-window=right:52%:wrap",
+    ];
+    if (initialQuery) fzfArgs.push("--query", initialQuery);
+    const res = spawnSync("fzf", fzfArgs, {
+      input: lines.join("\n"),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    if (res.status !== 0 || !res.stdout) return { action: "cancel" };
+    const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+    const key = (outLines[0] || "").trim();
+    const selectedLine = outLines[1] || "";
+    if (key === "ctrl-o") return { action: "tree" };
+    const selectedId = selectedLine.split("\t")[0];
+    const item = items.find((m) => m.entryId === selectedId);
+    if (!item) return { action: "cancel" };
+    if (key === "ctrl-i") return { action: "inplace", item };
+    return { action: "fork", item };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function editTodos(phases: TodoPhaseItem[], importFile: (file: string) => Promise<number>): Promise<number> {
   const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-todo-"));
   const file = join(tmpDir, "todos.md");
@@ -2014,7 +2528,7 @@ async function main(): Promise<number> {
   const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|branch|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
     );
     return 1;
   }
@@ -2080,6 +2594,32 @@ async function main(): Promise<number> {
         rows: FlatTodoRow[];
       };
       process.stdout.write(formatTodoPreview(phases, rows.some((row) => row.key === key) ? key : ""));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "tree-preview") {
+    const [dataFile, targetId] = rest;
+    if (!dataFile || !targetId) return 1;
+    try {
+      const rows = JSON.parse(readFileSync(dataFile, "utf8")) as FlatTreeRow[];
+      const row = rows.find((r) => r.id === targetId);
+      process.stdout.write(row ? formatTreePreview(row, true) : `${DIM}Entry not found.${RESET}\n`);
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "branch-preview") {
+    const [dataFile, targetId] = rest;
+    if (!dataFile || !targetId) return 1;
+    try {
+      const items = JSON.parse(readFileSync(dataFile, "utf8")) as BranchMessageItem[];
+      const item = items.find((m) => m.entryId === targetId);
+      process.stdout.write(item ? formatBranchMessagePreview(item, true) : `${DIM}Message not found.${RESET}\n`);
       return 0;
     } catch {
       return 1;
@@ -2271,6 +2811,249 @@ async function main(): Promise<number> {
           OMP_ZSH_SESSION_TITLE: title,
         });
         return 0;
+      }
+
+      case "tree": {
+        const isTTY = Boolean(process.stdout.isTTY);
+        const showAll = rest.includes("--all") || rest.includes("-a");
+        const summarizeFlag = rest.includes("--summarize") || rest.includes("-s");
+        const positional = rest.filter((a) => !["--all", "-a", "--summarize", "-s"].includes(a));
+        const op = positional[0] || "";
+
+        const runBranchFork = async (entryId: string): Promise<number> => {
+          const br = await rpc!.request({ type: "branch", entryId }, 60_000);
+          if (!br.success) {
+            process.stderr.write(`${RED}${br.error || "Rewind/branch failed"}${RESET}\n`);
+            return 1;
+          }
+          const bdata = (br.data || {}) as Record<string, unknown>;
+          if (bdata.cancelled === true) {
+            process.stderr.write(`${DIM}Branch cancelled.${RESET}\n`);
+            return 0;
+          }
+          const st = await rpc!.request({ type: "get_state" }, 15_000);
+          if (!st.success || !st.data || typeof st.data !== "object") {
+            process.stderr.write(`${RED}Rewind succeeded but failed to read new session state.${RESET}\n`);
+            return 1;
+          }
+          const sdata = st.data as Record<string, unknown>;
+          const newId = typeof sdata.sessionId === "string" ? sdata.sessionId : "";
+          const newFile =
+            (typeof sdata.sessionFile === "string" && sdata.sessionFile) ||
+            (newId ? findSessionFile(newId) || "" : "");
+          const model = (newFile && readSessionModel(newFile)) || "";
+          const title = typeof sdata.sessionName === "string" ? sdata.sessionName : "";
+          const selectedText = typeof bdata.text === "string" ? bdata.text : "";
+          writeVars(stateFile, {
+            OMP_ZSH_ACTION: "branch_fork",
+            OMP_ZSH_SESSION_ID: newId,
+            OMP_ZSH_SESSION_FILE: newFile,
+            OMP_ZSH_MODEL: model,
+            OMP_ZSH_SESSION_TITLE: title,
+            OMP_ZSH_PREFILL: selectedText ? `: ${selectedText}` : "",
+          });
+          return 0;
+        };
+
+        const runNavigate = async (entryId: string, summarize: boolean): Promise<number> => {
+          const nav = await rpc!.request(
+            { type: "navigate_tree", entryId, ...(summarize ? { summarize: true } : {}) },
+            summarize ? 300_000 : 30_000,
+          );
+          if (!nav.success) {
+            process.stderr.write(`${RED}${nav.error || "Tree navigation failed"}${RESET}\n`);
+            return 1;
+          }
+          const ndata = (nav.data || {}) as Record<string, unknown>;
+          if (ndata.cancelled === true) {
+            process.stderr.write(`${DIM}Navigation cancelled.${RESET}\n`);
+            return 0;
+          }
+          const editorText = typeof ndata.editorText === "string" ? ndata.editorText : "";
+          const msg = summarize
+            ? `Switched branch to ${entryId.slice(0, 8)} (with summary).`
+            : `Switched branch to ${entryId.slice(0, 8)}.`;
+          writeVars(stateFile, {
+            OMP_ZSH_ACTION: "tree_nav",
+            OMP_ZSH_TREE_MSG: msg,
+            OMP_ZSH_PREFILL: editorText ? `: ${editorText}` : "",
+          });
+          return 0;
+        };
+
+        const fetchTreeRows = async (): Promise<FlatTreeRow[] | null> => {
+          const resp = await rpc!.request({ type: "get_tree" }, 20_000);
+          if (!resp.success) {
+            process.stderr.write(`${RED}${resp.error || "Failed to load session tree"}${RESET}\n`);
+            return null;
+          }
+          const { roots, leafId } = normalizeSessionTree(resp.data);
+          return flattenSessionTree(roots, leafId, { all: showAll });
+        };
+
+        const rows = await fetchTreeRows();
+        if (!rows) return 1;
+        if (rows.length === 0) {
+          process.stdout.write(`${DIM}Session tree is empty.${RESET}\n`);
+          return 0;
+        }
+
+        if (op === "list" || op === "ls" || (!isTTY && !op)) {
+          for (const row of rows) {
+            process.stdout.write(`${row.id.slice(0, 8)}  ${formatTreeRow(row, isTTY)}\n`);
+          }
+          return 0;
+        }
+
+        if (op && (!isTTY || !commandExists("fzf") || rows.some((r) => r.id.startsWith(op)))) {
+          const exact = rows.find((r) => r.id === op) || rows.find((r) => r.id.startsWith(op));
+          if (exact) {
+            return await runNavigate(exact.id, summarizeFlag);
+          }
+          if (!isTTY || !commandExists("fzf")) {
+            process.stderr.write(`${RED}Tree entry not found: ${op}${RESET}\n`);
+            return 1;
+          }
+        }
+
+        let curRows = rows;
+        let query = positional.join(" ");
+        while (true) {
+          const picked = pickTreeWithFzf(curRows, query);
+          query = "";
+          if (picked.action === "cancel") return 0;
+          if (picked.action === "tui") {
+            writeVars(stateFile, { OMP_ZSH_ACTION: "tui" });
+            return 0;
+          }
+          if (!picked.row) return 0;
+          if (picked.action === "label") {
+            const nextLabel = readLineFromTty(`Label for ${picked.row.id.slice(0, 8)} (empty to clear): `);
+            if (nextLabel === undefined) continue;
+            const lblResp = await rpc.request(
+              { type: "set_label", entryId: picked.row.id, ...(nextLabel ? { label: nextLabel } : {}) },
+              15_000,
+            );
+            if (!lblResp.success) {
+              process.stderr.write(`${RED}${lblResp.error || "Failed to set label"}${RESET}\n`);
+            }
+            const reloaded = await fetchTreeRows();
+            if (reloaded) curRows = reloaded;
+            continue;
+          }
+          if (picked.action === "fork") {
+            if (!picked.row.isUserMessage) {
+              process.stderr.write(
+                `${YELLOW}Ctrl-F (rewind into new session) requires a [user] message; press Enter to switch here in-place.${RESET}\n`,
+              );
+              continue;
+            }
+            return await runBranchFork(picked.row.id);
+          }
+          return await runNavigate(picked.row.id, picked.action === "summarize" || summarizeFlag);
+        }
+      }
+
+      case "branch": {
+        const isTTY = Boolean(process.stdout.isTTY);
+        const inPlaceFlag = rest.includes("--in-place") || rest.includes("-i");
+        const positional = rest.filter((a) => !["--in-place", "-i"].includes(a));
+        const op = positional[0] || "";
+
+        const [msgResp, treeResp] = await Promise.all([
+          rpc.request({ type: "get_branch_messages" }, 20_000),
+          rpc.request({ type: "get_tree" }, 20_000).catch(() => null),
+        ]);
+        if (!msgResp.success) {
+          process.stderr.write(`${RED}${msgResp.error || "Failed to load branch messages"}${RESET}\n`);
+          return 1;
+        }
+        const treeRows = treeResp?.success
+          ? flattenSessionTree(...Object.values(normalizeSessionTree(treeResp.data)) as [SessionTreeNode[], string | null])
+          : undefined;
+        const items = normalizeBranchMessages(msgResp.data, treeRows);
+        if (items.length === 0) {
+          process.stdout.write(`${DIM}No user messages to rewind to in this session.${RESET}\n`);
+          return 0;
+        }
+
+        if (op === "list" || op === "ls" || (!isTTY && !op)) {
+          for (const item of items) {
+            process.stdout.write(`${formatBranchMessageRow(item, isTTY)}\n`);
+          }
+          return 0;
+        }
+
+        const executeRewind = async (item: BranchMessageItem, inPlace: boolean): Promise<number> => {
+          if (inPlace) {
+            const nav = await rpc!.request({ type: "navigate_tree", entryId: item.entryId }, 30_000);
+            if (!nav.success) {
+              process.stderr.write(`${RED}${nav.error || "In-place rewind failed"}${RESET}\n`);
+              return 1;
+            }
+            const ndata = (nav.data || {}) as Record<string, unknown>;
+            const editorText = typeof ndata.editorText === "string" ? ndata.editorText : item.text;
+            writeVars(stateFile, {
+              OMP_ZSH_ACTION: "tree_nav",
+              OMP_ZSH_TREE_MSG: `Rewound in-place to before #${item.index} (${item.entryId.slice(0, 8)}; old path kept in :tree).`,
+              OMP_ZSH_PREFILL: editorText ? `: ${editorText}` : "",
+            });
+            return 0;
+          }
+          const br = await rpc!.request({ type: "branch", entryId: item.entryId }, 60_000);
+          if (!br.success) {
+            process.stderr.write(`${RED}${br.error || "Rewind failed"}${RESET}\n`);
+            return 1;
+          }
+          const bdata = (br.data || {}) as Record<string, unknown>;
+          if (bdata.cancelled === true) {
+            process.stderr.write(`${DIM}Rewind cancelled.${RESET}\n`);
+            return 0;
+          }
+          const st = await rpc!.request({ type: "get_state" }, 15_000);
+          if (!st.success || !st.data || typeof st.data !== "object") {
+            process.stderr.write(`${RED}Rewind succeeded but failed to read new session state.${RESET}\n`);
+            return 1;
+          }
+          const sdata = st.data as Record<string, unknown>;
+          const newId = typeof sdata.sessionId === "string" ? sdata.sessionId : "";
+          const newFile =
+            (typeof sdata.sessionFile === "string" && sdata.sessionFile) ||
+            (newId ? findSessionFile(newId) || "" : "");
+          const model = (newFile && readSessionModel(newFile)) || "";
+          const title = typeof sdata.sessionName === "string" ? sdata.sessionName : "";
+          const selectedText = typeof bdata.text === "string" ? bdata.text : item.text;
+          writeVars(stateFile, {
+            OMP_ZSH_ACTION: "branch_fork",
+            OMP_ZSH_SESSION_ID: newId,
+            OMP_ZSH_SESSION_FILE: newFile,
+            OMP_ZSH_MODEL: model,
+            OMP_ZSH_SESSION_TITLE: title,
+            OMP_ZSH_PREFILL: selectedText ? `: ${selectedText}` : "",
+          });
+          return 0;
+        };
+
+        if (op) {
+          const byIndex = /^#?(\d+)$/.exec(op);
+          const match = byIndex
+            ? items[Number(byIndex[1]) - 1]
+            : items.find((m) => m.entryId === op) || items.find((m) => m.entryId.startsWith(op));
+          if (match) return await executeRewind(match, inPlaceFlag);
+          if (!isTTY || !commandExists("fzf")) {
+            process.stderr.write(`${RED}Message not found: ${op}${RESET}\n`);
+            return 1;
+          }
+        }
+
+        const picked = pickBranchMessageWithFzf(items, positional.join(" "));
+        if (picked.action === "cancel") return 0;
+        if (picked.action === "tree") {
+          writeVars(stateFile, { OMP_ZSH_ACTION: "open_tree" });
+          return 0;
+        }
+        if (!picked.item) return 0;
+        return await executeRewind(picked.item, picked.action === "inplace" || inPlaceFlag);
       }
 
       case "btw": {
