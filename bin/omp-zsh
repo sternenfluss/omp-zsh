@@ -21,7 +21,7 @@ get_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
     awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
   else
-    printf '0.2.0\n'
+    printf '0.2.1\n'
   fi
 }
 

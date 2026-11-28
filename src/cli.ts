@@ -692,6 +692,28 @@ function cmdSessionDelete(argv: string[]): number {
   return executeSessionDelete(targetFile, { active, activeFile, stateFile, force, yes });
 }
 
+function cmdSessionInspect(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const file = positional[0];
+  const active = strFlag(flags, "--active") || "";
+  const stateFile = strFlag(flags, "--state-file");
+  if (!file || !existsSync(file)) return 1;
+
+  const summary = readSessionSummary(file);
+  const id = summary?.id || extractSessionIdFromFile(file);
+  if (!id) return 1;
+
+  const model = summary?.model || readSessionModel(file) || "";
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: id === active ? "inherit_same" : "inherit",
+    OMP_ZSH_SESSION_ID: id,
+    OMP_ZSH_SESSION_FILE: file,
+    OMP_ZSH_MODEL: model,
+    OMP_ZSH_SESSION_TITLE: summary?.title || "",
+  });
+  return 0;
+}
+
 function cmdSessionPreview(argv: string[]): number {
   const file = argv[0];
   if (!file) return 1;
@@ -718,6 +740,8 @@ function main(): number {
       return cmdSessionContinue(rest);
     case "session-delete":
       return cmdSessionDelete(rest);
+    case "session-inspect":
+      return cmdSessionInspect(rest);
     case "session-preview":
       return cmdSessionPreview(rest);
     default:

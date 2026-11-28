@@ -3,7 +3,7 @@
 Zsh inline `:` command integration and session-aware Starship prompt indicator for Oh My Pi (`omp`).
 
 ## Features
-- **Shell-scoped sessions:** Every new Zsh shell starts clean; the first `: <prompt>` creates a fresh `omp` session and subsequent `:` prompts in that shell continue only that session (`--resume <session-id>`).
+- **Shell-scoped sessions with TUI handoff:** Every new Zsh shell starts clean; the first `: <prompt>` creates a fresh `omp` session and subsequent `:` prompts continue it (`--resume`). Quitting interactive `omp` (launched via `:tui` or plain `omp`) automatically hands its active session back to the Zsh shell.
 - **Interactive model switching:** Fuzzy-search configured and recently used models via `fzf` (`:model`), with live thinking-effort selection (`Ctrl-T`), full catalog toggle (`Ctrl-A`), and `:effort` shorthand (`:model :medium`).
 - **Interactive session management:** Browse, search, preview, attach, continue, or open sessions in TUI directly from the shell (`:sessions`, `:resume`, `:continue`).
 - **Rich Starship prompt indicator:** Bright magenta-violet `π` icon with live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped solid-block thinking-effort meter (`▁▂▃▄▅▆▇█`) when in a session, plus a muted default indicator when idle.
@@ -24,21 +24,21 @@ exec zsh
 This installs to `~/.local/share/omp-zsh`, links `omp-zsh` and `omp-starship-model` into `~/.local/bin`, adds a marked `source` block to `~/.zshrc`, and appends `[custom.omp]` to `~/.config/starship.toml` if present.
 
 ### Install a specific version
-Pass `--version <ver>` (accepts `0.2.0` or `v0.2.0`) or `--ref <branch|tag|sha>`:
+Pass `--version <ver>` (accepts `0.2.1` or `v0.2.1`) or `--ref <branch|tag|sha>`:
 ```sh
 # Fresh install of a pinned release
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.2.0
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.2.1
 
 # Or switch an existing installation to any release tag (upgrade or downgrade)
-omp-zsh install --version 0.2.0
+omp-zsh install --version 0.2.1
 ```
-You can also set `OMP_ZSH_VERSION=0.2.0` (or `OMP_ZSH_REF=<ref>`).
+You can also set `OMP_ZSH_VERSION=0.2.1` (or `OMP_ZSH_REF=<ref>`).
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a specific release tag:
-bun add -g github:sternenfluss/omp-zsh#v0.2.0
+bun add -g github:sternenfluss/omp-zsh#v0.2.1
 ```
 Then add to `~/.zshrc`:
 ```zsh
@@ -53,13 +53,13 @@ The repository root contains `omp-zsh.plugin.zsh` and automatically adds `bin/` 
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.2.0"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.2.0"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin version: `zinit ice ver"v0.2.1"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin version: `plug "sternenfluss/omp-zsh" "v0.2.1"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.2.0"
+  # tag = "v0.2.1"
   ```
 - **Manual / local development checkout:**
   ```sh
@@ -124,6 +124,7 @@ All `omp-zsh` highlight rules can be customized via `ZSH_HIGHLIGHT_STYLES`:
 - `OMP_ZSH_ALLOW_HOME=1` — pass `--allow-home` to `omp`.
 - `OMP_ZSH_PROMPT_EFFORT_LABEL=1` — show the uppercase effort label next to the solid block in Starship (e.g. `▆ HIGH`).
 - `OMP_ZSH_PROMPT_BADGE` — override the leading badge icon/text (default: `π`).
+- `OMP_ZSH_INHERIT_TUI=0` — disable automatic session handoff when quitting plain `omp` (still applies to `:tui`).
 
 ## Development
 ```sh

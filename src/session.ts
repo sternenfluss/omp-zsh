@@ -637,3 +637,61 @@ export function deleteSessionFiles(
 
   return { deleted: true, id, file: sessionFile, removedPaths };
 }
+
+function sanitizeTerminalId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+export function deriveTerminalBreadcrumbIds(
+  env: NodeJS.ProcessEnv = process.env,
+  ttyPath?: string,
+): string[] {
+  const ids: string[] = [];
+  const add = (candidate: string) => {
+    const clean = sanitizeTerminalId(candidate);
+    if (clean && !ids.includes(clean)) ids.push(clean);
+  };
+
+  if (ttyPath && ttyPath.trim()) {
+    const stripped = ttyPath.trim().replace(/^\/dev\//, "");
+    add(stripped);
+  }
+  if (env.ZELLIJ_PANE_ID) {
+    const prefix = env.ZELLIJ_SESSION_NAME ? `zellij-${env.ZELLIJ_SESSION_NAME}-` : "zellij-";
+    add(`${prefix}${env.ZELLIJ_PANE_ID}`);
+  }
+  if (env.TMUX_PANE) {
+    add(`tmux-${env.TMUX_PANE}`);
+    add(`tmux-${env.TMUX_PANE.replace(/^%/, "")}`);
+  }
+  if (env.CMUX_SURFACE_ID) add(`cmux-${env.CMUX_SURFACE_ID}`);
+  if (env.KITTY_WINDOW_ID) add(`kitty-${env.KITTY_WINDOW_ID}`);
+  if (env.WEZTERM_PANE) add(`wezterm-${env.WEZTERM_PANE}`);
+  if (env.TERM_SESSION_ID) add(`apple-${env.TERM_SESSION_ID}`);
+  if (env.WT_SESSION) add(`wt-${env.WT_SESSION}`);
+
+  return ids;
+}
+
+export interface TerminalBreadcrumb {
+  cwd: string;
+  sessionFile: string;
+  fresh: boolean;
+}
+
+export function readTerminalBreadcrumb(breadcrumbFile: string): TerminalBreadcrumb | null {
+  if (!existsSync(breadcrumbFile)) return null;
+  try {
+    const lines = readFileSync(breadcrumbFile, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length < 2) return null;
+    const cwd = lines[0];
+    const sessionFile = lines[1];
+    const fresh = lines.slice(2).some((l) => l === "fresh");
+    return { cwd, sessionFile, fresh };
+  } catch {
+    return null;
+  }
+}

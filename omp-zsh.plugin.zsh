@@ -61,6 +61,144 @@ _omp_zsh_prune_stale_session() {
   return 1
 }
 
+_omp_zsh_breadcrumb_paths() {
+  emulate -L zsh
+  setopt localoptions extendedglob
+  local bc_dir="${PI_CODING_AGENT_DIR:-${HOME}/.omp/agent}/terminal-sessions"
+  local -a cands=()
+  local clean stripped
+
+  if [[ -n "${TTY:-}" && "$TTY" != "not a tty" ]]; then
+    stripped="${TTY#/dev/}"
+    clean="${stripped//[^a-zA-Z0-9._-]##/-}"
+    [[ -n "$clean" ]] && cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${ZELLIJ_PANE_ID:-}" ]]; then
+    local zraw
+    [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] && zraw="zellij-${ZELLIJ_SESSION_NAME}-${ZELLIJ_PANE_ID}" || zraw="zellij-${ZELLIJ_PANE_ID}"
+    clean="${zraw//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${TMUX_PANE:-}" ]]; then
+    clean="tmux-${TMUX_PANE//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+    local tnum="${TMUX_PANE#%}"
+    clean="tmux-${tnum//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${CMUX_SURFACE_ID:-}" ]]; then
+    clean="cmux-${CMUX_SURFACE_ID//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${KITTY_WINDOW_ID:-}" ]]; then
+    clean="kitty-${KITTY_WINDOW_ID//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${WEZTERM_PANE:-}" ]]; then
+    clean="wezterm-${WEZTERM_PANE//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${TERM_SESSION_ID:-}" ]]; then
+    clean="apple-${TERM_SESSION_ID//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+  if [[ -n "${WT_SESSION:-}" ]]; then
+    clean="wt-${WT_SESSION//[^a-zA-Z0-9._-]##/-}"
+    cands+=("${bc_dir}/${clean}")
+  fi
+
+  local -aU unique_cands=("${cands[@]}")
+  (( ${#unique_cands[@]} > 0 )) && print -rl -- "${unique_cands[@]}"
+}
+
+_omp_zsh_breadcrumb_sig() {
+  local p="$1"
+  [[ -f "$p" ]] || return 1
+  local st
+  st=$(stat -c '%y|%s' "$p" 2>/dev/null || stat -f '%m|%z' "$p" 2>/dev/null || true)
+  local -a lines=("${(@f)$(<"$p")}")
+  local f2="${lines[2]:-}"
+  local is_fresh="0"
+  local l
+  for l in "${lines[@]:2}"; do
+    [[ "$l" == "fresh" ]] && is_fresh="1"
+  done
+  print -r -- "${st}|${f2}|${is_fresh}"
+}
+
+_omp_zsh_sync_from_tui() {
+  local was_tui="$1"
+  shift
+  local -A before_sigs=("$@")
+
+  local -a paths=("${(@f)$(_omp_zsh_breadcrumb_paths)}")
+  local changed_path=""
+  local p sig
+  for p in "${paths[@]}"; do
+    [[ -n "$p" && -f "$p" ]] || continue
+    sig=$(_omp_zsh_breadcrumb_sig "$p") || continue
+    if [[ "${before_sigs[$p]:-}" != "$sig" ]]; then
+      changed_path="$p"
+      break
+    fi
+  done
+
+  if [[ -n "$changed_path" ]]; then
+    local -a lines=("${(@f)$(<"$changed_path")}")
+    local bc_file="${lines[2]:-}"
+    local is_fresh=0
+    local l
+    for l in "${lines[@]:2}"; do
+      [[ "$l" == "fresh" ]] && is_fresh=1
+    done
+
+    if (( is_fresh )) || [[ -z "$bc_file" || ! -f "$bc_file" ]]; then
+      if [[ -n "$OMP_ZSH_SESSION_ID" || -n "$OMP_ZSH_SESSION_FILE" ]]; then
+        export OMP_ZSH_SESSION_ID=""
+        export OMP_ZSH_SESSION_FILE=""
+        export OMP_ZSH_MODEL=""
+        export OMP_ZSH_MODEL_OVERRIDE=""
+        _omp_zsh_dim "Cleared shell session (fresh session in omp TUI)."
+      fi
+      return 0
+    fi
+
+    local state_file
+    state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 0
+    if bun "${_OMP_ZSH_DIR}/src/cli.ts" session-inspect "$bc_file" --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file" 2>/dev/null; then
+      _omp_zsh_apply_session_state "$state_file"
+    fi
+    rm -f "$state_file"
+    return 0
+  fi
+
+  # No breadcrumb change: still catch externally deleted session and clear override on :tui exit
+  if _omp_zsh_prune_stale_session; then
+    return 0
+  fi
+  if (( was_tui )) && [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
+    export OMP_ZSH_MODEL_OVERRIDE=""
+  fi
+}
+
+_omp_zsh_run_omp_interactive() {
+  local was_tui="$1"
+  shift
+  local -a paths=("${(@f)$(_omp_zsh_breadcrumb_paths)}")
+  local -A before_sigs=()
+  local p sig
+  for p in "${paths[@]}"; do
+    [[ -n "$p" && -f "$p" ]] || continue
+    sig=$(_omp_zsh_breadcrumb_sig "$p") && before_sigs[$p]="$sig"
+  done
+
+  command omp "$@"
+  local rc=$?
+
+  _omp_zsh_sync_from_tui "$was_tui" "${(@kv)before_sigs}"
+  return $rc
+}
+
 _omp_zsh_open_tui() {
   _omp_zsh_prune_stale_session || true
   local -a omp_args=()
@@ -76,17 +214,27 @@ _omp_zsh_open_tui() {
       omp_args+=(--model "$spec")
     fi
   fi
-  omp "${omp_args[@]}"
-  local rc=$?
-  # Detect if the session was deleted inside TUI (e.g. via /delete)
-  if _omp_zsh_prune_stale_session; then
-    return $rc
+  _omp_zsh_run_omp_interactive 1 "${omp_args[@]}"
+}
+
+# Wrap interactive `omp` invocations so quitting omp TUI hands its session back to this Zsh shell.
+# Set OMP_ZSH_INHERIT_TUI=0 to disable wrapping plain `omp`.
+omp() {
+  if [[ "${OMP_ZSH_INHERIT_TUI:-1}" != "1" || ! -t 0 || ! -t 1 ]]; then
+    command omp "$@"
+    return $?
   fi
-  # If attached to a session file, clear override after TUI exits so live TUI model switches take effect
-  if [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
-    export OMP_ZSH_MODEL_OVERRIDE=""
-  fi
-  return $rc
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      -p|--print|--mode|--mode=*|--no-session|--export|--export=*|-h|--help|-v|--version)
+        command omp "$@"
+        return $?
+        ;;
+    esac
+  done
+  _omp_zsh_run_omp_interactive 0 "$@"
 }
 
 _omp_zsh_apply_model_state() {
@@ -131,6 +279,20 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       _omp_zsh_open_tui
       return $?
+      ;;
+    inherit)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_MODEL_OVERRIDE=""
+      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
+      if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
+        _omp_zsh_dim "Inherited session ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
+      else
+        _omp_zsh_dim "Inherited session ${short_id} (${OMP_ZSH_MODEL:-default})"
+      fi
+      ;;
+    inherit_same)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_MODEL_OVERRIDE=""
       ;;
     deleted_active)
       export OMP_ZSH_SESSION_ID=""

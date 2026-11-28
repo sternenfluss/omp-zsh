@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   deleteSessionFiles,
+  deriveTerminalBreadcrumbIds,
   extractSessionIdFromFile,
   findSessionFile,
   formatRelativeTime,
   listSessions,
   readConfigDefaultModel,
   readSessionModel,
+  readTerminalBreadcrumb,
   renderSessionPreview,
 } from "../src/session.ts";
 
@@ -296,6 +298,39 @@ describe("session helpers", () => {
       );
       expect(delStale.status).toBe(0);
       expect(readFileSync(stateFile, "utf8")).toContain("OMP_ZSH_ACTION='cleared'");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("derives terminal breadcrumb IDs and parses terminal breadcrumb files", () => {
+    expect(
+      deriveTerminalBreadcrumbIds(
+        { WT_SESSION: "39ca3471-c71f", TMUX_PANE: "%3" },
+        "/dev/pts/0",
+      ),
+    ).toEqual(["pts-0", "tmux--3", "tmux-3", "wt-39ca3471-c71f"]);
+
+    expect(
+      deriveTerminalBreadcrumbIds({ ZELLIJ_SESSION_NAME: "work", ZELLIJ_PANE_ID: "7" }),
+    ).toEqual(["zellij-work-7"]);
+
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-bc-test-"));
+    try {
+      const bc = join(dir, "pts-0");
+      writeFileSync(bc, "/workspace\n/tmp/sessions/s1.jsonl\ncwdstat 1 2\n");
+      expect(readTerminalBreadcrumb(bc)).toEqual({
+        cwd: "/workspace",
+        sessionFile: "/tmp/sessions/s1.jsonl",
+        fresh: false,
+      });
+
+      writeFileSync(bc, "/workspace\n/tmp/sessions/s2.jsonl\nfresh\n");
+      expect(readTerminalBreadcrumb(bc)).toEqual({
+        cwd: "/workspace",
+        sessionFile: "/tmp/sessions/s2.jsonl",
+        fresh: true,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
