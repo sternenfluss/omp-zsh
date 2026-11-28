@@ -7,7 +7,12 @@ import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
   formatBtwHistory,
+  formatBtwList,
+  formatBtwThread,
   formatContextReport,
+  getLatestBtwTurn,
+  parseBtwInvocation,
+  resolveBtwRecord,
 } from "../src/rpc-cmd.ts";
 import {
   appendResetBoundary,
@@ -238,5 +243,93 @@ describe("Wave 1 slash command helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test(":btw parser, record resolver, and multi-turn formatters handle follow-ups and avoid hijacking questions", () => {
+    expect(parseBtwInvocation([])).toEqual({ mode: "pick" });
+    expect(parseBtwInvocation(["list"])).toEqual({ mode: "list" });
+    expect(parseBtwInvocation(["ls"])).toEqual({ mode: "list" });
+    // Multi-word questions starting with list/show/use must NOT be hijacked as subcommands
+    expect(parseBtwInvocation(["list", "all", "callers", "of", "foo"])).toEqual({
+      mode: "ask",
+      question: "list all callers of foo",
+    });
+    expect(parseBtwInvocation(["show", "me", "the", "diff"])).toEqual({
+      mode: "ask",
+      question: "show me the diff",
+    });
+    expect(parseBtwInvocation(["show"])).toEqual({ mode: "show" });
+    expect(parseBtwInvocation(["show", "1596ab"])).toEqual({ mode: "show", target: "1596ab" });
+    expect(parseBtwInvocation(["show", "btw_01k2"])).toEqual({ mode: "show", target: "btw_01k2" });
+    expect(parseBtwInvocation(["show", "diff"])).toEqual({ mode: "ask", question: "show diff" });
+    expect(parseBtwInvocation(["use", "2"])).toEqual({ mode: "select", target: "2" });
+    expect(parseBtwInvocation(["use", "btw-1111"])).toEqual({ mode: "select", target: "btw-1111" });
+    expect(parseBtwInvocation(["new"])).toEqual({ mode: "clear" });
+    expect(parseBtwInvocation(["new", "+1", "question"])).toEqual({
+      mode: "ask",
+      question: "+1 question",
+    });
+    expect(parseBtwInvocation(["+", "what", "about", "locks?"])).toEqual({
+      mode: "followup",
+      question: "what about locks?",
+    });
+    expect(parseBtwInvocation(["-r", "elaborate"])).toEqual({
+      mode: "followup",
+      question: "elaborate",
+    });
+    expect(parseBtwInvocation(["+"])).toEqual({
+      mode: "error",
+      error: "Usage: :btw + <follow-up question>",
+    });
+    expect(parseBtwInvocation(["@1596", "why", "twice?"])).toEqual({
+      mode: "followup",
+      target: "1596",
+      question: "why twice?",
+    });
+    expect(parseBtwInvocation(["@1596"])).toEqual({ mode: "select", target: "1596" });
+
+    const records = [
+      {
+        id: "1596aaaa-0001",
+        question: "Why does this need a lock?",
+        answer: "Two workers write the same file.",
+        status: "complete",
+        createdAt: Date.now() - 120_000,
+        followUps: [
+          {
+            question: "What if the lock is stale?",
+            answer: "Lease check verifies PID liveness.",
+            status: "complete",
+            updatedAt: Date.now() - 30_000,
+          },
+        ],
+      },
+      {
+        id: "1596bbbb-0002",
+        question: "How is cache invalidated?",
+        answer: "By mtime:size signature.",
+        status: "complete",
+        createdAt: Date.now() - 300_000,
+      },
+    ];
+
+    expect(getLatestBtwTurn(records[0]).question).toBe("What if the lock is stale?");
+    expect(getLatestBtwTurn(records[1]).question).toBe("How is cache invalidated?");
+
+    expect(resolveBtwRecord(records, "1").record?.id).toBe("1596aaaa-0001");
+    expect(resolveBtwRecord(records, "2").record?.id).toBe("1596bbbb-0002");
+    expect(resolveBtwRecord(records, "1596b").record?.id).toBe("1596bbbb-0002");
+    expect(resolveBtwRecord(records, "1596").error).toContain("Ambiguous");
+    expect(resolveBtwRecord(records, "deadbeef").error).toContain("No /btw topic");
+
+    const listed = formatBtwList(records, "1596bbbb-0002", false);
+    expect(listed).toContain("  1  1596aaaa   2t");
+    expect(listed).toContain("*  2  1596bbbb   1t");
+
+    const thread = formatBtwThread(records[0], false);
+    expect(thread).toContain("btw 1596aaaa · 2 turns");
+    expect(thread).toContain("Q1: Why does this need a lock?");
+    expect(thread).toContain("Q2: What if the lock is stale?");
+    expect(thread).toContain("Lease check verifies PID liveness.");
   });
 });

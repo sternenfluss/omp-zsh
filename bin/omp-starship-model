@@ -31,7 +31,9 @@ sess_cost="0"
 # Read active session metadata (model, thinking level, latest context tokens, total cost)
 # with a lightweight mtime:size cache to stay ~1-2ms on repeat prompts.
 if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
-  file_sig=$(stat -c '%Y:%s' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || stat -f '%m:%z' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || true)
+  raw_sig=$(stat -c '%Y:%s' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || stat -f '%m:%z' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || true)
+  file_sig=""
+  [ -n "$raw_sig" ] && file_sig="v2:${raw_sig}"
   cache_hit=0
   cache_file=""
 
@@ -89,8 +91,16 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
           tl = ""
         }
       }
-      /"type"[[:space:]]*:[[:space:]]*"reset_boundary"/ {
+      /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"reset_boundary"/ {
         last_tok = 0
+      }
+      /^[[:space:]]*\{[[:space:]]*"type"[[:space:]]*:[[:space:]]*"compaction"/ {
+        c = $0
+        if (sub(/.*"tokensAfter"[[:space:]]*:[[:space:]]*/, "", c) && match(c, /^[0-9]+/)) {
+          last_tok = substr(c, RSTART, RLENGTH) + 0
+        } else {
+          last_tok = 0
+        }
       }
       /"type"[[:space:]]*:[[:space:]]*"message"/ && /"role"[[:space:]]*:[[:space:]]*"assistant"/ {
         tail = $0

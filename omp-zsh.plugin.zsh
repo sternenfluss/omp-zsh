@@ -13,6 +13,7 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_MODEL_OVERRIDE=""
+  export OMP_ZSH_BTW_ID=""
 fi
 
 # Shell-local terminal command context ring buffer (Tier 1: metadata only).
@@ -45,6 +46,7 @@ _omp_zsh_reset_session() {
   export OMP_ZSH_SESSION_ID=""
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
+  export OMP_ZSH_BTW_ID=""
   _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
 }
 
@@ -69,7 +71,7 @@ _omp_zsh_print_help() {
   print -r -- "  :shake [mode]         Prune heavy history (elide|images|thinking)"
   print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
-  print -r -- "  :btw [question]       Ask an off-transcript side question (omit question to view /btw history)"
+  print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
   print -r -- "  :copy [kind]          Copy last reply, code, cmd, link, or local artifact to clipboard"
   print -r -- "  :export [--themes] [p] Export active session to HTML"
   print -r -- "  :share [--gist]       Share active session via encrypted link"
@@ -91,6 +93,7 @@ _omp_zsh_prune_stale_session() {
     export OMP_ZSH_SESSION_ID=""
     export OMP_ZSH_SESSION_FILE=""
     export OMP_ZSH_MODEL=""
+    export OMP_ZSH_BTW_ID=""
     _omp_zsh_dim "Active session (${short_id}) was deleted on disk. Cleared shell session."
     return 0
   fi
@@ -194,6 +197,7 @@ _omp_zsh_sync_from_tui() {
         export OMP_ZSH_SESSION_FILE=""
         export OMP_ZSH_MODEL=""
         export OMP_ZSH_MODEL_OVERRIDE=""
+        export OMP_ZSH_BTW_ID=""
         _omp_zsh_dim "Cleared shell session (fresh session in omp TUI)."
       fi
       return 0
@@ -549,6 +553,36 @@ _omp_zsh_apply_model_state() {
   esac
 }
 
+_omp_zsh_apply_btw_state() {
+  local state_file="$1"
+  [[ -s "$state_file" ]] || return 0
+  local OMP_ZSH_BTW_ACTION="" OMP_ZSH_BTW_TURNS="" OMP_ZSH_BTW_QUESTION=""
+  source "$state_file"
+  case "$OMP_ZSH_BTW_ACTION" in
+    set)
+      export OMP_ZSH_BTW_ID
+      local short_id="${OMP_ZSH_BTW_ID[1,8]}"
+      local tnote=""
+      [[ -n "$OMP_ZSH_BTW_TURNS" ]] && tnote=" (${OMP_ZSH_BTW_TURNS}t)"
+      _omp_zsh_dim "btw ${short_id}${tnote} · follow up: ':btw + <msg>' · topics: ':btw'"
+      ;;
+    select)
+      export OMP_ZSH_BTW_ID
+      local short_id="${OMP_ZSH_BTW_ID[1,8]}"
+      _omp_zsh_dim "Selected btw ${short_id} · follow up: ':btw + <msg>'"
+      ;;
+    followup)
+      export OMP_ZSH_BTW_ID
+      local short_id="${OMP_ZSH_BTW_ID[1,8]}"
+      _omp_zsh_dim "Selected btw ${short_id} · type your follow-up below"
+      [[ -o interactive ]] && print -z -- ":btw + "
+      ;;
+    clear)
+      export OMP_ZSH_BTW_ID=""
+      _omp_zsh_dim "Cleared active /btw topic."
+      ;;
+  esac
+}
 _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
@@ -561,6 +595,7 @@ _omp_zsh_apply_session_state() {
       ;;
     attach)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       local note=""
       [[ "$OMP_ZSH_SESSION_FALLBACK" == "1" ]] && note=" [latest global]"
@@ -572,6 +607,7 @@ _omp_zsh_apply_session_state() {
       ;;
     fork)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
         _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
@@ -587,6 +623,7 @@ _omp_zsh_apply_session_state() {
     inherit)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       export OMP_ZSH_MODEL_OVERRIDE=""
+      export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
         _omp_zsh_dim "Inherited session ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
@@ -602,6 +639,7 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_SESSION_ID=""
       export OMP_ZSH_SESSION_FILE=""
       export OMP_ZSH_MODEL=""
+      export OMP_ZSH_BTW_ID=""
       if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}. Next ':' starts a new session."
       else
@@ -619,6 +657,7 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_SESSION_ID=""
       export OMP_ZSH_SESSION_FILE=""
       export OMP_ZSH_MODEL=""
+      export OMP_ZSH_BTW_ID=""
       _omp_zsh_dim "Active session no longer exists on disk. Cleared shell session."
       ;;
   esac
@@ -828,7 +867,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      compact|handoff|shake|rename|btw|context)
+      compact|handoff|shake|rename|context)
         _omp_zsh_prune_stale_session || true
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
           _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
@@ -841,6 +880,27 @@ _omp_zsh_dispatch() {
         fi
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
         return $?
+        ;;
+      btw)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
+          return 1
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a btw_args=(btw --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        [[ -n "$OMP_ZSH_BTW_ID" ]] && btw_args+=(--active-btw "$OMP_ZSH_BTW_ID")
+        if [[ -n "$arg" ]]; then
+          local -a parsed_btw=("${(Q)${(z)arg}[@]}")
+          btw_args+=(-- "${parsed_btw[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${btw_args[@]}"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_btw_state "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
         ;;
       fork)
         _omp_zsh_prune_stale_session || true
@@ -1298,6 +1358,16 @@ _omp_zsh_highlight_paint() {
         if (( arg_idx == 1 )) && [[ "$token" == (all|anon|anonymize) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == "btw" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|show|view|use|select|new|+) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif (( arg_idx == 1 )) && [[ "$token" == @?* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-model
+        elif (( arg_idx == 1 )) && [[ "$token" == (-r|--reply|--id) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg

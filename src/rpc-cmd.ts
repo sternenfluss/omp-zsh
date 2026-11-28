@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
-import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { RpcFrameDecoder } from "./rpc-ui.ts";
-import { findSessionFile, readSessionModel } from "./session.ts";
-
+import { findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const DIM = "\x1b[2;38;5;245m";
@@ -150,25 +152,297 @@ export function formatContextReport(
   return lines.join("\n") + "\n";
 }
 
+export interface BtwHistoryTurn {
+  question: string;
+  answer: string;
+  status: string;
+  createdAt?: number;
+  updatedAt?: number;
+  error?: string;
+}
+
+export interface BtwHistoryRecord extends BtwHistoryTurn {
+  id: string;
+  leafId?: string | null;
+  followUps?: BtwHistoryTurn[];
+}
+
+export type BtwInvocation =
+  | { mode: "pick" }
+  | { mode: "list" }
+  | { mode: "clear" }
+  | { mode: "show"; target?: string }
+  | { mode: "select"; target?: string }
+  | { mode: "ask"; question: string }
+  | { mode: "followup"; target?: string; question: string }
+  | { mode: "error"; error: string };
+
+export function getLatestBtwTurn(rec: BtwHistoryRecord): BtwHistoryTurn {
+  const followUps = Array.isArray(rec.followUps) ? rec.followUps : [];
+  return followUps.length > 0 ? followUps[followUps.length - 1] : rec;
+}
+
+export function getBtwTurnCount(rec: BtwHistoryRecord): number {
+  return 1 + (Array.isArray(rec.followUps) ? rec.followUps.length : 0);
+}
+
+function looksLikeBtwRef(token: string): boolean {
+  const stripped = token.replace(/^@/, "");
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(stripped)) return false;
+  return token.startsWith("@") || /[0-9]/.test(stripped) || /^[0-9a-fA-F-]{4,}$/.test(stripped);
+}
+
+/**
+ * Parses arguments to `:btw [...]` without hijacking natural-language questions
+ * (e.g. `:btw list all callers of foo` is treated as a question, whereas `:btw list`
+ * lists topics and `:btw + <msg>` follows up on the active topic).
+ */
+export function parseBtwInvocation(args: string[]): BtwInvocation {
+  const tokens = args.map((a) => a.trim()).filter(Boolean);
+  if (tokens.length === 0) {
+    return { mode: "pick" };
+  }
+
+  const first = tokens[0];
+  const lower = first.toLowerCase();
+  const tail = tokens.slice(1).join(" ").trim();
+
+  if ((lower === "list" || lower === "ls") && tokens.length === 1) {
+    return { mode: "list" };
+  }
+  if (lower === "new") {
+    return tail ? { mode: "ask", question: tail } : { mode: "clear" };
+  }
+  if (lower === "show" || lower === "view") {
+    if (tokens.length === 1) return { mode: "show" };
+    if (tokens.length === 2 && looksLikeBtwRef(tokens[1])) {
+      return { mode: "show", target: tokens[1].replace(/^@/, "") };
+    }
+  }
+  if (lower === "use" || lower === "select") {
+    if (tokens.length === 1) return { mode: "select" };
+    if (tokens.length === 2) {
+      return { mode: "select", target: tokens[1].replace(/^@/, "") };
+    }
+  }
+  if (first === "+" || lower === "-r" || lower === "--reply") {
+    if (!tail) {
+      return { mode: "error", error: "Usage: :btw + <follow-up question>" };
+    }
+    return { mode: "followup", question: tail };
+  }
+  if (lower === "--id") {
+    if (tokens.length < 2) {
+      return { mode: "error", error: "Usage: :btw --id <id|index> [follow-up question]" };
+    }
+    const target = tokens[1].replace(/^@/, "");
+    const restQ = tokens.slice(2).join(" ").trim();
+    return restQ ? { mode: "followup", target, question: restQ } : { mode: "select", target };
+  }
+  if (first.startsWith("@") && first.length > 1) {
+    const target = first.slice(1);
+    return tail ? { mode: "followup", target, question: tail } : { mode: "select", target };
+  }
+
+  return { mode: "ask", question: tokens.join(" ") };
+}
+
+export function resolveBtwRecord(
+  records: BtwHistoryRecord[],
+  ref: string,
+): { record?: BtwHistoryRecord; error?: string } {
+  const cleaned = ref.trim().replace(/^@/, "");
+  if (!cleaned) {
+    return { error: "Missing /btw topic reference." };
+  }
+
+  // Exact ID match first (wins over numeric index if an ID happens to be digits)
+  const lower = cleaned.toLowerCase();
+  const exact = records.find((r) => r.id.toLowerCase() === lower);
+  if (exact) return { record: exact };
+
+  // 1-based index from `:btw list`
+  if (/^[1-9][0-9]*$/.test(cleaned)) {
+    const idx = Number.parseInt(cleaned, 10) - 1;
+    if (idx >= 0 && idx < records.length) {
+      return { record: records[idx] };
+    }
+  }
+
+  // Unique ID prefix match
+  const matches = records.filter((r) => r.id.toLowerCase().startsWith(lower));
+  if (matches.length === 1) return { record: matches[0] };
+  if (matches.length > 1) {
+    return {
+      error: `Ambiguous /btw topic prefix "${cleaned}" (${matches.length} matches). Provide more characters or use :btw.`,
+    };
+  }
+  return { error: `No /btw topic matching "${cleaned}" in this session.` };
+}
+
+export function formatBtwRow(
+  rec: BtwHistoryRecord,
+  index: number,
+  activeId?: string,
+  useColor = true,
+): string {
+  const isActive = Boolean(activeId && rec.id === activeId);
+  const badge = isActive ? (useColor ? `${GREEN}●${RESET}` : "*") : " ";
+  const idxStr = String(index + 1).padStart(2);
+  const shortId = (rec.id || "").slice(0, 8).padEnd(8);
+  const turns = getBtwTurnCount(rec);
+  const turnTag = `${turns}t`.padStart(3);
+  const latest = getLatestBtwTurn(rec);
+  const ts = typeof latest.updatedAt === "number" && latest.updatedAt > 0
+    ? latest.updatedAt
+    : typeof rec.createdAt === "number" && rec.createdAt > 0
+      ? rec.createdAt
+      : 0;
+  const age = ts > 0 ? formatRelativeTime(ts).padStart(4) : "    ";
+  const statusBadge =
+    latest.status && latest.status !== "complete"
+      ? useColor
+        ? ` ${YELLOW}[${latest.status}]${RESET}`
+        : ` [${latest.status}]`
+      : "";
+  const title = truncateText((rec.question || "").replace(/\s+/g, " ").trim(), 72);
+  if (!useColor) {
+    return `${badge} ${idxStr}  ${shortId}  ${turnTag}  ${age}  ${title}${statusBadge}`;
+  }
+  return `${badge} ${DIM}${idxStr}${RESET}  ${CYAN}${shortId}${RESET}  ${DIM}${turnTag}  ${age}${RESET}  ${title}${statusBadge}`;
+}
+
+export function formatBtwList(
+  records: BtwHistoryRecord[],
+  activeId?: string,
+  useColor = true,
+): string {
+  if (records.length === 0) {
+    return `${useColor ? DIM : ""}No /btw history in this session.${useColor ? RESET : ""}\n`;
+  }
+  const lines = records.map((rec, i) => formatBtwRow(rec, i, activeId, useColor));
+  if (useColor) {
+    lines.push(
+      `${DIM}Tip: :btw + <msg> follows up active/latest · :btw @<id|#> <msg> targets one · :btw opens picker${RESET}`,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function formatBtwThread(rec: BtwHistoryRecord, useColor = true): string {
+  const turns: BtwHistoryTurn[] = [rec, ...(Array.isArray(rec.followUps) ? rec.followUps : [])];
+  const lines: string[] = [];
+  const shortId = (rec.id || "").slice(0, 8);
+  const header = `btw ${shortId} · ${turns.length} turn${turns.length === 1 ? "" : "s"}`;
+  lines.push(useColor ? `${DIM}${header}${RESET}` : header);
+  lines.push("");
+
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i];
+    const q = (turn.question || "").trim();
+    const a = (turn.answer || "").trim();
+    const st = turn.status && turn.status !== "complete" ? ` [${turn.status}]` : "";
+    const label = turns.length > 1 ? `Q${i + 1}:` : "Q:";
+    lines.push(
+      useColor
+        ? `${CYAN}${BOLD}${label}${RESET} ${q}${st ? ` ${YELLOW}${st}${RESET}` : ""}`
+        : `${label} ${q}${st}`,
+    );
+    if (a) {
+      if (useColor) {
+        const renderer = new StreamingMarkdownRenderer({ isTTY: true });
+        const rendered = (renderer.push(`${a}\n`) + renderer.flush()).trimEnd();
+        lines.push(rendered);
+      } else {
+        lines.push(a);
+      }
+    } else if (turn.error) {
+      lines.push(useColor ? `${RED}${turn.error}${RESET}` : `Error: ${turn.error}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
 export function formatBtwHistory(records: Array<Record<string, unknown>>): string {
   if (records.length === 0) {
     return `${DIM}No /btw history in this session.${RESET}\n`;
   }
-  const lines: string[] = [];
-  for (const rec of records.slice(0, 10)) {
-    const q = typeof rec.question === "string" ? rec.question.trim() : "";
-    const a = typeof rec.answer === "string" ? rec.answer.trim() : "";
-    const status = typeof rec.status === "string" ? rec.status : "";
-    lines.push(`${CYAN}${BOLD}Q:${RESET} ${q}${status && status !== "complete" ? ` ${DIM}[${status}]${RESET}` : ""}`);
-    if (a) {
-      const preview = a.length > 300 ? `${a.slice(0, 299)}…` : a;
-      lines.push(`${DIM}${preview}${RESET}`);
-    }
-    lines.push("");
-  }
-  return lines.join("\n");
+  return formatBtwList(records as unknown as BtwHistoryRecord[], undefined, true);
 }
 
+function commandExists(name: string): boolean {
+  const res = spawnSync("sh", ["-c", `command -v "${name}" >/dev/null 2>&1`], { stdio: "ignore" });
+  return res.status === 0;
+}
+
+function shellQuoteDouble(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function pickBtwWithFzf(
+  records: BtwHistoryRecord[],
+  activeId?: string,
+): { action: "select" | "followup" | "clear" | "cancel"; record?: BtwHistoryRecord } {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-btw-"));
+  const dataFile = join(tmpDir, "records.json");
+  try {
+    writeFileSync(dataFile, JSON.stringify(records), "utf8");
+    const lines = records.map((rec, i) => `${rec.id}\t${formatBtwRow(rec, i, activeId, true)}`);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const previewCmd = `bun ${shellQuoteDouble(selfScript)} btw-preview ${shellQuoteDouble(dataFile)} {1}`;
+
+    const fzf = spawnSync(
+      "fzf",
+      [
+        "--ansi",
+        "--layout=reverse",
+        "--height=75%",
+        "--border",
+        "--delimiter=\t",
+        "--with-nth=2",
+        "--prompt=btw> ",
+        "--header=Enter: select & view  ·  Ctrl-F: select & follow up  ·  Ctrl-N: clear active",
+        "--expect=ctrl-f,ctrl-n",
+        `--preview=${previewCmd}`,
+        "--preview-window=right:55%:wrap",
+      ],
+      {
+        input: `${lines.join("\n")}\n`,
+        stdio: ["pipe", "pipe", "inherit"],
+        encoding: "utf8",
+      },
+    );
+
+    if (fzf.status !== 0 && fzf.status !== 1) {
+      return { action: "cancel" };
+    }
+    const outLines = (fzf.stdout || "").split("\n");
+    const key = (outLines[0] || "").trim();
+    const pickedLine = (outLines[1] || "").trim();
+
+    if (key === "ctrl-n") {
+      return { action: "clear" };
+    }
+    if (!pickedLine) {
+      return { action: "cancel" };
+    }
+    const pickedId = pickedLine.split("\t")[0];
+    const rec = records.find((r) => r.id === pickedId);
+    if (!rec) return { action: "cancel" };
+    return { action: key === "ctrl-f" ? "followup" : "select", record: rec };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function normalizeBtwRecords(data: unknown): BtwHistoryRecord[] {
+  if (Array.isArray(data)) return data as BtwHistoryRecord[];
+  if (data && typeof data === "object" && "records" in data && Array.isArray(data.records)) {
+    return data.records as BtwHistoryRecord[];
+  }
+  return [];
+}
 interface RpcResponse {
   id?: string;
   command?: string;
@@ -351,11 +625,13 @@ function parseCli(argv: string[]): {
   sub: string;
   sessionId?: string;
   stateFile?: string;
+  activeBtwId?: string;
   rest: string[];
 } {
   const sub = argv[0] || "";
   let sessionId: string | undefined;
   let stateFile: string | undefined;
+  let activeBtwId: string | undefined;
   const rest: string[] = [];
   let afterDash = false;
 
@@ -371,11 +647,13 @@ function parseCli(argv: string[]): {
       sessionId = argv[++i];
     } else if (a === "--state-file" && i + 1 < argv.length) {
       stateFile = argv[++i];
+    } else if (a === "--active-btw" && i + 1 < argv.length) {
+      activeBtwId = argv[++i];
     } else {
       rest.push(a);
     }
   }
-  return { sub, sessionId, stateFile, rest };
+  return { sub, sessionId, stateFile, activeBtwId, rest };
 }
 
 function extractCommandOutput(frame: Record<string, unknown>): string {
@@ -430,10 +708,40 @@ async function runSlashPrompt(rpc: RpcSessionHandle, message: string): Promise<n
 }
 
 async function main(): Promise<number> {
-  const { sub, sessionId, stateFile, rest } = parseCli(process.argv.slice(2));
+  const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(`${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes> --session <id> [-- args...]${RESET}\n`);
     return 1;
+  }
+
+  // Fast local preview helper for `fzf` (reads temp JSON snapshot, no RPC startup)
+  if (sub === "btw-preview") {
+    const [dataFile, targetId] = rest;
+    if (!dataFile || !targetId) return 1;
+    try {
+      const records = JSON.parse(readFileSync(dataFile, "utf8")) as BtwHistoryRecord[];
+      const rec = records.find((r) => r.id === targetId);
+      if (!rec) {
+        process.stdout.write(`${DIM}Topic not found.${RESET}\n`);
+        return 0;
+      }
+      process.stdout.write(formatBtwThread(rec, true));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "btw") {
+    const inv = parseBtwInvocation(rest);
+    if (inv.mode === "error") {
+      process.stderr.write(`${RED}${inv.error}${RESET}\n`);
+      return 1;
+    }
+    if (inv.mode === "clear") {
+      writeVars(stateFile, { OMP_ZSH_BTW_ACTION: "clear", OMP_ZSH_BTW_ID: "" });
+      return 0;
+    }
   }
 
   if (!sessionId) {
@@ -458,11 +766,17 @@ async function main(): Promise<number> {
           return 1;
         }
         const data = (resp.data || {}) as Record<string, unknown>;
-        const before = typeof data.tokensBefore === "number" ? ` (was ${formatNum(data.tokensBefore)} tokens)` : "";
-        process.stdout.write(`${GREEN}✓${RESET} Compacted session${before}.\n`);
+        const beforeNum = typeof data.tokensBefore === "number" ? data.tokensBefore : undefined;
+        const afterNum = typeof data.tokensAfter === "number" ? data.tokensAfter : undefined;
+        const summary =
+          beforeNum !== undefined && afterNum !== undefined
+            ? ` (${formatNum(beforeNum)} → ${formatNum(afterNum)} tokens)`
+            : beforeNum !== undefined
+              ? ` (was ${formatNum(beforeNum)} tokens)`
+              : "";
+        process.stdout.write(`${GREEN}✓${RESET} Compacted session${summary}.\n`);
         return 0;
       }
-
       case "handoff": {
         const focus = rest.join(" ").trim();
         process.stderr.write(`${DIM}Generating handoff summary…${RESET}\n`);
@@ -549,27 +863,137 @@ async function main(): Promise<number> {
       }
 
       case "btw": {
-        const question = rest.join(" ").trim();
-        if (!question) {
-          const hist = await rpc.request({ type: "get_btw_history" }, 20_000);
+        const inv = parseBtwInvocation(rest);
+        const isTTY = Boolean(process.stdout.isTTY);
+
+        const fetchHistory = async (): Promise<BtwHistoryRecord[] | null> => {
+          const hist = await rpc!.request({ type: "get_btw_history" }, 20_000);
           if (!hist.success) {
             process.stderr.write(`${RED}${hist.error || "Failed to load /btw history"}${RESET}\n`);
-            return 1;
+            return null;
           }
-          const data = hist.data as Record<string, unknown> | Array<Record<string, unknown>> | undefined;
-          const records = Array.isArray(data)
-            ? data
-            : Array.isArray(data?.records)
-              ? (data.records as Array<Record<string, unknown>>)
-              : [];
-          process.stdout.write(formatBtwHistory(records));
+          return normalizeBtwRecords(hist.data);
+        };
+
+        if (inv.mode === "list") {
+          const records = await fetchHistory();
+          if (!records) return 1;
+          process.stdout.write(formatBtwList(records, activeBtwId, isTTY));
           return 0;
         }
 
-        const renderer = new StreamingMarkdownRenderer({ isTTY: Boolean(process.stdout.isTTY) });
-        let recordId = "";
+        if (inv.mode === "show") {
+          const records = await fetchHistory();
+          if (!records) return 1;
+          if (records.length === 0) {
+            process.stdout.write(`${DIM}No /btw history in this session.${RESET}\n`);
+            return 0;
+          }
+          let rec: BtwHistoryRecord | undefined;
+          if (inv.target) {
+            const res = resolveBtwRecord(records, inv.target);
+            if (!res.record) {
+              process.stderr.write(`${RED}${res.error}${RESET}\n`);
+              return 1;
+            }
+            rec = res.record;
+          } else if (activeBtwId) {
+            rec = records.find((r) => r.id === activeBtwId) || records[0];
+          } else {
+            rec = records[0];
+          }
+          process.stdout.write(formatBtwThread(rec, isTTY));
+          return 0;
+        }
+
+        if (inv.mode === "select" && inv.target) {
+          const records = await fetchHistory();
+          if (!records) return 1;
+          const res = resolveBtwRecord(records, inv.target);
+          if (!res.record) {
+            process.stderr.write(`${RED}${res.error}${RESET}\n`);
+            return 1;
+          }
+          process.stdout.write(formatBtwThread(res.record, isTTY));
+          writeVars(stateFile, {
+            OMP_ZSH_BTW_ACTION: "select",
+            OMP_ZSH_BTW_ID: res.record.id,
+            OMP_ZSH_BTW_QUESTION: truncateText(res.record.question.replace(/\s+/g, " ").trim(), 60),
+          });
+          return 0;
+        }
+
+        if (inv.mode === "pick" || (inv.mode === "select" && !inv.target)) {
+          const records = await fetchHistory();
+          if (!records) return 1;
+          // Close RPC before entering interactive fzf so no idle omp process lingers
+          await rpc.close();
+          rpc = null;
+          if (records.length === 0) {
+            process.stdout.write(`${DIM}No /btw history in this session.${RESET}\n`);
+            return 0;
+          }
+          if (!isTTY || !commandExists("fzf")) {
+            process.stdout.write(formatBtwList(records, activeBtwId, isTTY));
+            return 0;
+          }
+          const picked = pickBtwWithFzf(records, activeBtwId);
+          if (picked.action === "cancel") return 0;
+          if (picked.action === "clear") {
+            writeVars(stateFile, { OMP_ZSH_BTW_ACTION: "clear", OMP_ZSH_BTW_ID: "" });
+            return 0;
+          }
+          if (picked.record) {
+            process.stdout.write(formatBtwThread(picked.record, true));
+            writeVars(stateFile, {
+              OMP_ZSH_BTW_ACTION: picked.action,
+              OMP_ZSH_BTW_ID: picked.record.id,
+              OMP_ZSH_BTW_QUESTION: truncateText(picked.record.question.replace(/\s+/g, " ").trim(), 60),
+            });
+          }
+          return 0;
+        }
+
+        if (inv.mode !== "ask" && inv.mode !== "followup") {
+          return 1;
+        }
+
+        let targetRecordId: string | undefined;
+        if (inv.mode === "followup") {
+          if (inv.target) {
+            const records = await fetchHistory();
+            if (!records) return 1;
+            const res = resolveBtwRecord(records, inv.target);
+            if (!res.record) {
+              process.stderr.write(`${RED}${res.error}${RESET}\n`);
+              return 1;
+            }
+            targetRecordId = res.record.id;
+          } else if (activeBtwId) {
+            targetRecordId = activeBtwId;
+          } else {
+            const records = await fetchHistory();
+            if (!records) return 1;
+            if (records.length === 0) {
+              process.stderr.write(
+                `${RED}No /btw topic to follow up on. Start one with ':btw <question>'.${RESET}\n`,
+              );
+              return 1;
+            }
+            targetRecordId = records[0].id;
+          }
+        }
+
+        const renderer = new StreamingMarkdownRenderer({ isTTY });
+        let recordId = targetRecordId || "";
         let streamedAny = false;
-        const terminalDeferred = Promise.withResolvers<Record<string, unknown>>();
+        let sawRunning = false;
+        let sawResponse = false;
+        let pendingTerminal: BtwHistoryRecord | null = null;
+        const terminalDeferred = Promise.withResolvers<BtwHistoryRecord>();
+
+        const isTerminalStatus = (status: string) =>
+          status === "complete" || status === "error" || status === "cancelled";
 
         const unsub = rpc.onEvent((frame) => {
           if (frame.type === "btw_delta") {
@@ -583,45 +1007,72 @@ async function main(): Promise<number> {
               }
             }
           } else if (frame.type === "btw_record") {
-            const rec = frame.record as Record<string, unknown> | undefined;
+            const rec = frame.record as BtwHistoryRecord | undefined;
             if (!rec) return;
             if (!recordId && typeof rec.id === "string") recordId = rec.id;
             if (recordId && rec.id !== recordId) return;
-            const status = typeof rec.status === "string" ? rec.status : "";
-            if (status === "complete" || status === "error" || status === "cancelled") {
-              terminalDeferred.resolve(rec);
+            const latest = getLatestBtwTurn(rec);
+            const status = typeof latest.status === "string" ? latest.status : "";
+            if (status === "running") {
+              sawRunning = true;
+              return;
+            }
+            if (isTerminalStatus(status)) {
+              if (sawRunning || sawResponse) {
+                terminalDeferred.resolve(rec);
+              } else {
+                pendingTerminal = rec;
+              }
             }
           }
         });
 
         try {
-          const resp = await rpc.request({ type: "btw", question }, 30_000);
+          const payload: Record<string, unknown> = { type: "btw", question: inv.question };
+          if (targetRecordId) payload.recordId = targetRecordId;
+          const resp = await rpc.request(payload, 30_000);
           if (!resp.success) {
             process.stderr.write(`${RED}${resp.error || "/btw failed"}${RESET}\n`);
             return 1;
           }
-          const rec = (resp.data as Record<string, unknown> | undefined)?.record as
-            | Record<string, unknown>
-            | undefined;
-          if (rec && typeof rec.id === "string") recordId = rec.id;
+          sawResponse = true;
+          const respRec =
+            resp.data && typeof resp.data === "object" && "record" in resp.data && resp.data.record && typeof resp.data.record === "object"
+              ? (resp.data.record as BtwHistoryRecord)
+              : undefined;
+          if (respRec && typeof respRec.id === "string") recordId = respRec.id;
+          if (pendingTerminal) {
+            terminalDeferred.resolve(pendingTerminal);
+          } else if (respRec && isTerminalStatus(getLatestBtwTurn(respRec).status)) {
+            terminalDeferred.resolve(respRec);
+          }
+
           const finalRec = await terminalDeferred.promise;
+          const latestTurn = getLatestBtwTurn(finalRec);
           const tail = renderer.flush();
           if (tail) {
             process.stdout.write(tail);
             streamedAny = true;
           }
-          if (!streamedAny && typeof finalRec.answer === "string" && finalRec.answer.trim()) {
-            const full = renderer.push(`${finalRec.answer}\n`) + renderer.flush();
+          if (!streamedAny && typeof latestTurn.answer === "string" && latestTurn.answer.trim()) {
+            const full = renderer.push(`${latestTurn.answer}\n`) + renderer.flush();
             process.stdout.write(full);
           }
-          if (finalRec.status === "error") {
-            const err = typeof finalRec.error === "string" ? finalRec.error : "/btw failed";
+          if (latestTurn.status === "error") {
+            const err = typeof latestTurn.error === "string" ? latestTurn.error : "/btw failed";
             process.stderr.write(`${RED}${err}${RESET}\n`);
             return 1;
           }
-          if (finalRec.status === "cancelled") {
+          if (latestTurn.status === "cancelled") {
             process.stderr.write(`${DIM}/btw cancelled.${RESET}\n`);
             return 130;
+          }
+          if (recordId) {
+            writeVars(stateFile, {
+              OMP_ZSH_BTW_ACTION: "set",
+              OMP_ZSH_BTW_ID: recordId,
+              OMP_ZSH_BTW_TURNS: String(getBtwTurnCount(finalRec)),
+            });
           }
         } finally {
           unsub();

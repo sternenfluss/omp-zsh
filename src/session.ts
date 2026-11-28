@@ -413,7 +413,7 @@ export function shortenPath(p: string, home: string = homedir()): string {
   return p;
 }
 
-function truncateText(s: string, max: number): string {
+export function truncateText(s: string, max: number): string {
   if (s.length <= max) return s;
   return `${s.slice(0, Math.max(1, max - 1))}…`;
 }

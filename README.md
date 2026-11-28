@@ -123,7 +123,7 @@ omp-zsh uninstall
 | `:shake [elide\|images\|thinking]` | Mechanically prune heavy tool results, images, or thinking blocks from active session |
 | `:rename [title]` | Rename active session (omit title to auto-generate) |
 | `:fork` | Fork active session into a new session file and switch this shell to it |
-| `:btw [question]` | Ask an off-transcript side question over current context (omit question to view `/btw` history) |
+| `:btw [q\|+ q\|list\|@id]` | Ask an off-transcript side question (`:btw <q>`), follow up on active/latest topic (`:btw + <q>` or `:btw @<id\|#> <q>`), or open the interactive `fzf` topic browser (`:btw`; `Enter` select & view, `Ctrl-F` select & prefill follow-up; also `:btw list\|show\|use\|new`) |
 | `:copy [code\|cmd\|link\|local]` | Copy latest (or `fzf`-picked) reply, code block, shell command, URL, or `local://` artifact to clipboard |
 | `:export [--themes] [path]` | Export active session to HTML |
 | `:share [--gist]` | Share active session via encrypted link (or secret gist) |
