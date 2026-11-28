@@ -241,9 +241,12 @@ use_color=1
 [ -n "${NO_COLOR:-}" ] && use_color=0
 
 # Share formatting between the standalone module and the optional embedded badge.
+badge="${OMP_ZSH_PROMPT_BADGE:-π}"
 todo_indicator=""
+todo_done_all=0
 if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ "$sess_todo_total" -gt 0 ]; then
   if [ "$sess_todo_done" -ge "$sess_todo_total" ]; then
+    todo_done_all=1
     todo_icon="${OMP_ZSH_PROMPT_TODO_ICON:-✓}"
     todo_color='\033[2;38;5;244m'
   else
@@ -257,7 +260,15 @@ if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ "$sess_todo_total" -gt 0 ]
   fi
 fi
 if [ "$TODO" -eq 1 ]; then
-  [ -n "$todo_indicator" ] && printf '%s\n' "$todo_indicator"
+  if [ -n "$todo_indicator" ]; then
+    if [ "$use_color" -eq 0 ]; then
+      printf '%s %s\n' "$badge" "$todo_indicator"
+    elif [ "$todo_done_all" -eq 1 ]; then
+      printf '\033[2;38;5;244m%s %s %s/%s\033[0m\n' "$badge" "$todo_icon" "$sess_todo_done" "$sess_todo_total"
+    else
+      printf '\033[1;38;5;171m%s\033[0m %s\n' "$badge" "$todo_indicator"
+    fi
+  fi
   exit 0
 fi
 
@@ -376,8 +387,6 @@ case "${OMP_ZSH_SERVICE_TIER:-}" in
   [Ff][Ll][Ee][Xx]|[Ss][Ll][Oo][Ww])
     tier_glyph="▽"; tier_color='\033[36m' ;;
 esac
-
-badge="${OMP_ZSH_PROMPT_BADGE:-π}"
 
 show_label=0
 [ "${OMP_ZSH_PROMPT_EFFORT_LABEL:-0}" = "1" ] && show_label=1

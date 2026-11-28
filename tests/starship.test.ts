@@ -350,7 +350,7 @@ describe("omp-starship-model", () => {
         message: { role: "toolResult", toolName: "todo", isError, details: { op, phases: todoPhases(statuses) } },
       });
       append(result(["completed", "pending", "in_progress", "blocked", "abandoned"]));
-      expect(runIndicator(env, ["--todo"], dir)).toBe("☐ 1/4");
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/4");
       for (const ignored of [
         result(["completed"], "view"),
         result(["completed"], "update", true),
@@ -361,12 +361,12 @@ describe("omp-starship-model", () => {
         { type: "reset_boundary" },
       ]) {
         append(ignored);
-        expect(runIndicator(env, ["--todo"], dir)).toBe("☐ 1/4");
+        expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/4");
       }
       append({ type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "pending", "abandoned"]) } });
-      expect(runIndicator(env, ["--todo"], dir)).toBe("☐ 1/2");
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/2");
       append(result(["completed", "abandoned"]));
-      expect(runIndicator(env, ["--todo"], dir)).toBe("✓ 1/1");
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ✓ 1/1");
       append({ type: "custom", customType: "user_todo_edit", data: { phases: [] } });
       expect(runIndicator(env, ["--todo"], dir)).toBe("");
     } finally {
@@ -379,18 +379,30 @@ describe("omp-starship-model", () => {
     try {
       const sessFile = join(dir, "styles.jsonl");
       const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile };
-      for (const [statuses, icon, count, color] of [
-        [["completed", "pending", "blocked"], "☐", "1/3", "1;38;5;214"],
-        [["completed", "completed", "completed"], "✓", "3/3", "2;38;5;244"],
+      for (const [statuses, icon, count, colored, coloredCustom] of [
+        [
+          ["completed", "pending", "blocked"],
+          "☐",
+          "1/3",
+          "\x1b[1;38;5;171mπ\x1b[0m \x1b[1;38;5;214m☐ 1/3\x1b[0m",
+          "\x1b[1;38;5;171mπ\x1b[0m \x1b[1;38;5;214mtasks 1/3\x1b[0m",
+        ],
+        [
+          ["completed", "completed", "completed"],
+          "✓",
+          "3/3",
+          "\x1b[2;38;5;244mπ ✓ 3/3\x1b[0m",
+          "\x1b[2;38;5;244mπ tasks 3/3\x1b[0m",
+        ],
       ] as const) {
         writeFileSync(sessFile, JSON.stringify({
           type: "custom", customType: "user_todo_edit", data: { phases: todoPhases([...statuses]) },
         }) + "\n");
         expect(runIndicator(env, ["--plain"], dir)).toBe("");
-        expect(runIndicator(env, ["--todo"], dir)).toBe(`\x1b[${color}m${icon} ${count}\x1b[0m`);
-        expect(runIndicator({ ...env, NO_COLOR: "1" }, ["--todo"], dir)).toBe(`${icon} ${count}`);
-        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks" }, ["--todo"], dir)).toBe(`\x1b[${color}mtasks ${count}\x1b[0m`);
-        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks", NO_COLOR: "1" }, ["--todo"], dir)).toBe(`tasks ${count}`);
+        expect(runIndicator(env, ["--todo"], dir)).toBe(colored);
+        expect(runIndicator({ ...env, NO_COLOR: "1" }, ["--todo"], dir)).toBe(`π ${icon} ${count}`);
+        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks" }, ["--todo"], dir)).toBe(coloredCustom);
+        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks", NO_COLOR: "1" }, ["--todo"], dir)).toBe(`π tasks ${count}`);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -412,7 +424,8 @@ describe("omp-starship-model", () => {
         const baseline = runIndicator({ ...env, NO_COLOR });
         expect(stripAnsi(baseline)).toBe("π openai/gpt-5 ▆ ⚡");
         const enabled = { ...env, NO_COLOR, OMP_ZSH_PROMPT_TODO: "1" };
-        expect(runIndicator(enabled)).toBe(`${baseline} ${runIndicator(enabled, ["--todo"])}`);
+        const expectedEmbedded = NO_COLOR ? "☐ 1/3" : "\x1b[1;38;5;214m☐ 1/3\x1b[0m";
+        expect(runIndicator(enabled)).toBe(`${baseline} ${expectedEmbedded}`);
         for (const flag of ["--plain", "-p"]) {
           expect(runIndicator(enabled, [flag])).toBe("● openai/gpt-5:high");
         }
@@ -440,12 +453,12 @@ describe("omp-starship-model", () => {
       expect(lines).toHaveLength(7);
       expect(lines[0]).toStartWith("v3:");
       expect(lines.slice(1)).toEqual(["openai/gpt-5", "high", "1000", "0.010000", "1", "2"]);
-      expect(runIndicator(env, ["--todo"])).toBe("☐ 1/2");
+      expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2");
       expect(readFileSync(cacheFile, "utf8")).toBe(cached);
       writeFileSync(sessFile, JSON.stringify({
         type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "completed", "completed"]) },
       }) + "\n", { flag: "a" });
-      expect(runIndicator(env, ["--todo"])).toBe("✓ 3/3");
+      expect(runIndicator(env, ["--todo"])).toBe("π ✓ 3/3");
       expect(runIndicator(env)).toBe("π 1.0k $0.01 openai/gpt-5 ▆ ✓ 3/3");
       const updated = readFileSync(cacheFile, "utf8").trimEnd().split("\n");
       expect(updated[0]).not.toBe(lines[0]);
@@ -478,7 +491,7 @@ describe("omp-starship-model", () => {
       }) + "\n");
       expect(runIndicator({
         PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1",
-      }, ["--todo"], dir)).toBe("☐ 1/3");
+      }, ["--todo"], dir)).toBe("π ☐ 1/3");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
