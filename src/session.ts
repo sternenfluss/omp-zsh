@@ -2,10 +2,13 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -388,6 +391,8 @@ export function writeStateFile(stateFile: string, state: SessionState): void {
   writeFileSync(stateFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
 }
 
+export type ParentSessionKind = "fork" | "rewind";
+
 export interface SessionSummary {
   id: string;
   shortId: string;
@@ -398,8 +403,234 @@ export interface SessionSummary {
   mtimeMs: number;
   turnCount: number;
   pinned?: boolean;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
 }
 
+export interface SessionHeaderInfo {
+  id: string;
+  file: string;
+  cwd: string;
+  timestamp?: string;
+  mtimeMs: number;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
+}
+
+/**
+ * Normalizes `parentSession` from an omp session JSONL header.
+ * - `fork` writes a bare parent session UUID -> kind: `"fork"`.
+ * - `branch` (`/rewind`) writes a `.jsonl` path (`.../<ts>_<uuid>.jsonl`) -> kind: `"rewind"`.
+ */
+export function normalizeParentSessionId(
+  raw: unknown,
+): { id: string; kind: ParentSessionKind } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const looksLikePath =
+    trimmed.endsWith(".jsonl") || trimmed.includes("/") || trimmed.includes("\\");
+  if (looksLikePath) {
+    const normalized = trimmed.replace(/\\/g, "/");
+    const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const stem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
+    const underscoreIdx = stem.lastIndexOf("_");
+    const extracted = underscoreIdx !== -1 ? stem.slice(underscoreIdx + 1) : stem;
+    return extracted ? { id: extracted, kind: "rewind" } : null;
+  }
+  return { id: trimmed, kind: "fork" };
+}
+
+function readFirstLineFast(filePath: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const chunkSize = 4096;
+    let acc = "";
+    const buf = Buffer.allocUnsafe(chunkSize);
+    // Read up to 64 KiB looking for first non-empty line
+    for (let total = 0; total < 65536; total += chunkSize) {
+      const bytes = readSync(fd, buf, 0, chunkSize, total);
+      if (bytes <= 0) break;
+      acc += buf.toString("utf8", 0, bytes);
+      const nl = acc.indexOf("\n");
+      if (nl !== -1) {
+        const lines = acc.split("\n");
+        for (const l of lines) {
+          if (l.trim()) return l.trim();
+        }
+      }
+    }
+    for (const l of acc.split("\n")) {
+      if (l.trim()) return l.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function readSessionHeader(
+  sessionFile: string,
+  mtimeMs?: number,
+): SessionHeaderInfo | null {
+  if (!existsSync(sessionFile)) return null;
+  let resolvedMtime = mtimeMs ?? 0;
+  if (mtimeMs === undefined) {
+    try {
+      resolvedMtime = statSync(sessionFile).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+  const firstLine = readFirstLineFast(sessionFile);
+  let id: string | null = null;
+  let cwd = "";
+  let timestamp: string | undefined;
+  let parentSessionId: string | undefined;
+  let parentSessionKind: ParentSessionKind | undefined;
+
+  if (firstLine) {
+    try {
+      const obj = JSON.parse(firstLine) as Record<string, unknown>;
+      if (obj && obj.type === "session") {
+        if (typeof obj.id === "string" && obj.id) id = obj.id;
+        if (typeof obj.cwd === "string") cwd = obj.cwd;
+        if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
+        const parent = normalizeParentSessionId(obj.parentSession);
+        if (parent) {
+          parentSessionId = parent.id;
+          parentSessionKind = parent.kind;
+        }
+      }
+    } catch {
+      // fall through to filename extraction
+    }
+  }
+
+  if (!id) {
+    const base = basename(sessionFile);
+    const idx = base.lastIndexOf("_");
+    if (idx !== -1 && base.endsWith(".jsonl")) {
+      id = base.slice(idx + 1, -".jsonl".length);
+    }
+  }
+  if (!id) return null;
+
+  return {
+    id,
+    file: sessionFile,
+    cwd,
+    ...(timestamp ? { timestamp } : {}),
+    mtimeMs: resolvedMtime,
+    ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+  };
+}
+
+export function discoverSessionFamily(
+  activeSessionId: string,
+  opts: { activeSessionFile?: string; agentDir?: string } = {},
+): SessionHeaderInfo[] {
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const sessionsRoot = join(agentDir, "sessions");
+  const byId = new Map<string, SessionHeaderInfo>();
+
+  const addHeader = (hdr: SessionHeaderInfo | null): void => {
+    if (!hdr) return;
+    const existing = byId.get(hdr.id);
+    if (!existing || hdr.mtimeMs >= existing.mtimeMs) {
+      byId.set(hdr.id, hdr);
+    }
+  };
+
+  if (opts.activeSessionFile && existsSync(opts.activeSessionFile)) {
+    addHeader(readSessionHeader(opts.activeSessionFile));
+  }
+
+  if (existsSync(sessionsRoot)) {
+    for (const dirEntry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!dirEntry.isDirectory()) continue;
+      const subDir = join(sessionsRoot, dirEntry.name);
+      let entries: ReturnType<typeof readdirSync>;
+      try {
+        entries = readdirSync(subDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
+        if (!name.endsWith(".jsonl") || name.startsWith(".")) continue;
+        const fullPath = join(subDir, name);
+        try {
+          const st = statSync(fullPath);
+          addHeader(readSessionHeader(fullPath, st.mtimeMs));
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+  }
+
+  // Resolve active ID (exact or prefix)
+  let seedId = byId.has(activeSessionId) ? activeSessionId : "";
+  if (!seedId) {
+    for (const id of byId.keys()) {
+      if (id.startsWith(activeSessionId)) {
+        seedId = id;
+        break;
+      }
+    }
+  }
+  if (!seedId) return [];
+
+  // Build undirected adjacency across parentSessionId links
+  const childrenByParent = new Map<string, string[]>();
+  for (const hdr of byId.values()) {
+    if (hdr.parentSessionId) {
+      const list = childrenByParent.get(hdr.parentSessionId) ?? [];
+      list.push(hdr.id);
+      childrenByParent.set(hdr.parentSessionId, list);
+    }
+  }
+
+  // Collect full connected component via BFS
+  const visited = new Set<string>();
+  const queue: string[] = [seedId];
+  visited.add(seedId);
+  while (queue.length > 0) {
+    const curId = queue.shift()!;
+    const cur = byId.get(curId);
+    if (cur?.parentSessionId && byId.has(cur.parentSessionId) && !visited.has(cur.parentSessionId)) {
+      visited.add(cur.parentSessionId);
+      queue.push(cur.parentSessionId);
+    }
+    for (const childId of childrenByParent.get(curId) ?? []) {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+
+  const family = [...visited].map((id) => byId.get(id)!).filter(Boolean);
+  // Stable chronological order (creation timestamp if available, else mtime ascending)
+  family.sort((a, b) => {
+    const ta = a.timestamp ? Date.parse(a.timestamp) : a.mtimeMs;
+    const tb = b.timestamp ? Date.parse(b.timestamp) : b.mtimeMs;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+  return family;
+}
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
@@ -438,7 +669,8 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
   let thinkingLevel: string | null = null;
   let assistantModel: string | null = null;
   let turnCount = 0;
-
+  let parentSessionId: string | undefined;
+  let parentSessionKind: ParentSessionKind | undefined;
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
     let obj: Record<string, unknown>;
@@ -453,6 +685,11 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     } else if (type === "session") {
       if (typeof obj.id === "string" && obj.id) id = obj.id;
       if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
+      const parent = normalizeParentSessionId(obj.parentSession);
+      if (parent) {
+        parentSessionId = parent.id;
+        parentSessionKind = parent.kind;
+      }
     } else if (type === "model_change" && typeof obj.model === "string" && obj.model) {
       model = obj.model;
     } else if (type === "thinking_level_change") {
@@ -498,6 +735,7 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     model: resolvedModel,
     mtimeMs: resolvedMtime,
     turnCount,
+    ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
   };
 }
 

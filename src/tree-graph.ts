@@ -1,0 +1,1495 @@
+import { existsSync, readFileSync } from "node:fs";
+import { StreamingMarkdownRenderer } from "./markdown.ts";
+import {
+  normalizeParentSessionId,
+  readSessionHeader,
+  truncateText,
+  type ParentSessionKind,
+  type SessionHeaderInfo,
+} from "./session.ts";
+
+const RESET = "\x1b[0m";
+const BOLD = "\x1b[1m";
+const DIM = "\x1b[2m";
+const GREEN = "\x1b[32m";
+const YELLOW = "\x1b[33m";
+const BLUE = "\x1b[34m";
+const MAGENTA = "\x1b[35m";
+const CYAN = "\x1b[36m";
+const BRIGHT_CYAN = "\x1b[96m";
+
+const LANE_COLORS = [CYAN, YELLOW, MAGENTA, BLUE, GREEN, BRIGHT_CYAN] as const;
+
+export type TreeViewMode = "family-compact" | "family-expanded" | "current-full";
+
+export type GraphEntryKind =
+  | "user"
+  | "assistant"
+  | "bash"
+  | "summary"
+  | "compact"
+  | "clear"
+  | "other"
+  | "tip"
+  | "run";
+
+export interface ParsedEntry {
+  id: string;
+  parentId: string | null;
+  type: string;
+  timestamp?: string;
+  kind: Exclude<GraphEntryKind, "tip" | "run">;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  visibleByDefault: boolean;
+  isUserMessage: boolean;
+}
+
+export interface ParsedSessionTree {
+  id: string;
+  shortId: string;
+  file: string;
+  cwd: string;
+  title: string;
+  model: string | null;
+  timestamp?: string;
+  mtimeMs: number;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
+  entries: ParsedEntry[];
+  leafId: string | null;
+  labels: Record<string, string>;
+}
+
+export interface ForkEdgeMeta {
+  fromSessionId: string;
+  toSessionId: string;
+  kind: ParentSessionKind;
+  branchPointEntryId?: string;
+}
+
+export interface UnifiedNode {
+  key: string;
+  entryId: string;
+  ownerSessionId: string;
+  memberSessionIds: string[];
+  parentKey: string | null;
+  childKeys: string[];
+  kind: Exclude<GraphEntryKind, "run">;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  timestamp?: string;
+  label?: string;
+  isUserMessage: boolean;
+  visibleByDefault: boolean;
+  isSyntheticTip?: boolean;
+  forkMeta?: ForkEdgeMeta;
+  leafForSessionIds: string[];
+}
+
+export interface SessionMetaSummary {
+  id: string;
+  shortId: string;
+  tagId: string;
+  file: string;
+  cwd: string;
+  title: string;
+  model: string | null;
+  timestamp?: string;
+  mtimeMs: number;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
+  effectiveLeafKey: string | null;
+  colorIdx: number;
+}
+
+export interface UnifiedTreeModel {
+  activeSessionId: string;
+  activeHeadKey: string | null;
+  activePathKeys: string[];
+  rootKeys: string[];
+  nodesByKey: Record<string, UnifiedNode>;
+  sessionsById: Record<string, SessionMetaSummary>;
+  sessionOrder: string[];
+  showAll: boolean;
+}
+
+export interface GraphRow {
+  key: string;
+  kind: GraphEntryKind;
+  entryId: string;
+  sessionId: string;
+  sessionShortId: string;
+  sessionTagId: string;
+  inCurrentSession: boolean;
+  isActive: boolean;
+  onActivePath: boolean;
+  isBranchPoint: boolean;
+  isSessionTip: boolean;
+  isSyntheticTip: boolean;
+  isSessionStart: boolean;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  timestamp?: string;
+  label?: string;
+  isUserMessage: boolean;
+  forkMeta?: ForkEdgeMeta;
+  lane: number;
+  colorIdx: number;
+  graphPlain: string;
+  graphAnsi: string;
+  graphWidth: number;
+  /** Populated for collapsed run rows (`kind === "run"`). */
+  runNodeKeys?: string[];
+  turnCount?: number;
+  entryCount?: number;
+  /** Populated on expanded rows that came from a collapsible run so Tab can collapse back. */
+  sourceRunId?: string;
+  /** Child node keys in the underlying unified DAG (for preview branch list). */
+  childKeys: string[];
+}
+
+export interface TreePickerState {
+  mode: TreeViewMode;
+  expandedRuns: string[];
+  model: UnifiedTreeModel;
+  rows: GraphRow[];
+}
+
+function laneColor(colorIdx: number): string {
+  return LANE_COLORS[((colorIdx % LANE_COLORS.length) + LANE_COLORS.length) % LANE_COLORS.length]!;
+}
+
+function extractContentText(content: unknown): { text: string; toolNames: string[] } {
+  if (typeof content === "string") return { text: content.trim(), toolNames: [] };
+  if (!Array.isArray(content)) return { text: "", toolNames: [] };
+  const parts: string[] = [];
+  const toolNames: string[] = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      if (item.trim()) parts.push(item.trim());
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+        parts.push(rec.text.trim());
+      } else if (
+        (rec.type === "toolCall" || rec.type === "tool_use") &&
+        typeof rec.name === "string" &&
+        rec.name
+      ) {
+        toolNames.push(rec.name);
+      }
+    }
+  }
+  return { text: parts.join("\n").trim(), toolNames };
+}
+
+export function classifyRawEntry(
+  entry: Record<string, unknown>,
+  label?: string,
+): {
+  visibleByDefault: boolean;
+  kind: Exclude<GraphEntryKind, "tip" | "run">;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  isUserMessage: boolean;
+} {
+  const type = typeof entry.type === "string" ? entry.type : "";
+  if (type === "message") {
+    const msg =
+      entry.message && typeof entry.message === "object"
+        ? (entry.message as Record<string, unknown>)
+        : {};
+    const role = typeof msg.role === "string" ? msg.role : "";
+    if (role === "user") {
+      const { text } = extractContentText(msg.content);
+      const body = text || "(empty user message)";
+      return {
+        visibleByDefault: true,
+        kind: "user",
+        roleLabel: "user",
+        summary: truncateText(body.replace(/\s+/g, " "), 56),
+        fullText: body,
+        isUserMessage: true,
+      };
+    }
+    if (role === "assistant") {
+      const { text, toolNames } = extractContentText(msg.content);
+      const body =
+        text || (toolNames.length ? `[tools: ${toolNames.join(", ")}]` : "(assistant turn)");
+      return {
+        visibleByDefault: true,
+        kind: "assistant",
+        roleLabel: "asst",
+        summary: truncateText(body.replace(/\s+/g, " "), 56),
+        fullText: body,
+        isUserMessage: false,
+      };
+    }
+    if (role === "bashExecution") {
+      const cmd = typeof msg.command === "string" ? msg.command.trim() : "";
+      const out = typeof msg.output === "string" ? msg.output.trim() : "";
+      const body = [cmd ? `$ ${cmd}` : "", out].filter(Boolean).join("\n") || "(bash execution)";
+      return {
+        visibleByDefault: true,
+        kind: "bash",
+        roleLabel: "bash",
+        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 56),
+        fullText: body,
+        isUserMessage: false,
+      };
+    }
+    const toolName = typeof msg.toolName === "string" ? msg.toolName : role || "message";
+    const { text } = extractContentText(msg.content);
+    return {
+      visibleByDefault: Boolean(label),
+      kind: "other",
+      roleLabel: toolName,
+      summary: truncateText((text || toolName).replace(/\s+/g, " "), 52),
+      fullText: text || JSON.stringify(entry, null, 2),
+      isUserMessage: false,
+    };
+  }
+  if (type === "branch_summary") {
+    const body =
+      typeof entry.summary === "string" && entry.summary.trim()
+        ? entry.summary.trim()
+        : "(branch summary)";
+    return {
+      visibleByDefault: true,
+      kind: "summary",
+      roleLabel: "summary",
+      summary: truncateText(body.replace(/\s+/g, " "), 56),
+      fullText: body,
+      isUserMessage: false,
+    };
+  }
+  if (type === "compaction") {
+    const body =
+      typeof entry.summary === "string" && entry.summary.trim()
+        ? entry.summary.trim()
+        : "(compacted context)";
+    return {
+      visibleByDefault: true,
+      kind: "compact",
+      roleLabel: "compact",
+      summary: truncateText(body.replace(/\s+/g, " "), 56),
+      fullText: body,
+      isUserMessage: false,
+    };
+  }
+  if (type === "reset_boundary") {
+    return {
+      visibleByDefault: true,
+      kind: "clear",
+      roleLabel: "clear",
+      summary: "Context cleared (/clear)",
+      fullText: "Context reset boundary (/clear)",
+      isUserMessage: false,
+    };
+  }
+  const labelText =
+    type === "custom" && typeof entry.customType === "string"
+      ? entry.customType
+      : type || "entry";
+  return {
+    visibleByDefault: Boolean(label),
+    kind: "other",
+    roleLabel: labelText,
+    summary: truncateText(labelText, 52),
+    fullText: JSON.stringify(entry, null, 2),
+    isUserMessage: false,
+  };
+}
+
+/**
+ * Parses a persisted session JSONL file into a `ParsedSessionTree` (entries, labels, leafId,
+ * parentSession linkage, title, and model).
+ */
+export function parseSessionFileTree(
+  sessionFile: string,
+  headerHint?: SessionHeaderInfo,
+): ParsedSessionTree | null {
+  if (!existsSync(sessionFile)) return null;
+  let content: string;
+  try {
+    content = readFileSync(sessionFile, "utf8");
+  } catch {
+    return null;
+  }
+
+  const hdr = headerHint ?? readSessionHeader(sessionFile);
+  let id = hdr?.id ?? "";
+  let cwd = hdr?.cwd ?? "";
+  let timestamp = hdr?.timestamp;
+  let parentSessionId = hdr?.parentSessionId;
+  let parentSessionKind = hdr?.parentSessionKind;
+  const mtimeMs = hdr?.mtimeMs ?? 0;
+
+  let title = "";
+  let firstUserPrompt = "";
+  let model: string | null = null;
+  let thinkingLevel: string | null = null;
+  let assistantModel: string | null = null;
+  const labels: Record<string, string> = {};
+  const rawEntries: Array<Record<string, unknown>> = [];
+  let leafId: string | null = null;
+
+  for (const line of content.split("\n")) {
+    if (!line.trim()) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const type = typeof obj.type === "string" ? obj.type : "";
+    if (type === "session") {
+      if (typeof obj.id === "string" && obj.id) id = obj.id;
+      if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
+      if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
+      const parent = normalizeParentSessionId(obj.parentSession);
+      if (parent) {
+        parentSessionId = parent.id;
+        parentSessionKind = parent.kind;
+      }
+      continue;
+    }
+    if ((type === "title" || type === "title_change") && typeof obj.title === "string" && obj.title.trim()) {
+      title = obj.title.trim();
+      continue;
+    }
+    if (type === "label") {
+      const targetId = typeof obj.targetId === "string" ? obj.targetId : "";
+      if (targetId) {
+        const lbl = typeof obj.label === "string" ? obj.label.trim() : "";
+        if (lbl) labels[targetId] = lbl;
+        else delete labels[targetId];
+      }
+      // Label entries also carry id/parentId in some versions; do not move leafId to a label entry
+      continue;
+    }
+    if (type === "model_change" && typeof obj.model === "string" && obj.model) {
+      model = obj.model;
+    } else if (type === "thinking_level_change") {
+      thinkingLevel =
+        typeof obj.thinkingLevel === "string" && obj.thinkingLevel.length > 0
+          ? obj.thinkingLevel
+          : null;
+    } else if (type === "message" && obj.message && typeof obj.message === "object") {
+      const msg = obj.message as Record<string, unknown>;
+      if (msg.role === "user" && !firstUserPrompt) {
+        const { text } = extractContentText(msg.content);
+        if (text) firstUserPrompt = text;
+      } else if (msg.role === "assistant" && typeof msg.model === "string" && msg.model) {
+        assistantModel =
+          typeof msg.provider === "string" && msg.provider
+            ? `${msg.provider}/${msg.model}`
+            : msg.model;
+      }
+    }
+
+    if (typeof obj.id === "string" && obj.id) {
+      rawEntries.push(obj);
+      leafId = obj.id;
+    }
+  }
+
+  if (!id) return null;
+
+  const entries: ParsedEntry[] = [];
+  const seenIds = new Set<string>();
+  for (const raw of rawEntries) {
+    const eid = String(raw.id);
+    if (seenIds.has(eid)) continue;
+    seenIds.add(eid);
+    const info = classifyRawEntry(raw, labels[eid]);
+    entries.push({
+      id: eid,
+      parentId: typeof raw.parentId === "string" && raw.parentId ? raw.parentId : null,
+      type: typeof raw.type === "string" ? raw.type : "",
+      timestamp: typeof raw.timestamp === "string" ? raw.timestamp : undefined,
+      kind: info.kind,
+      roleLabel: info.roleLabel,
+      summary: info.summary,
+      fullText: info.fullText,
+      visibleByDefault: info.visibleByDefault,
+      isUserMessage: info.isUserMessage,
+    });
+  }
+
+  const baseModel = model || assistantModel;
+  const resolvedModel =
+    baseModel && thinkingLevel && !baseModel.includes(":")
+      ? `${baseModel}:${thinkingLevel}`
+      : baseModel;
+  const cleanTitle = (title || firstUserPrompt || "(empty session)").replace(/\s+/g, " ").trim();
+
+  return {
+    id,
+    shortId: id.slice(0, 8),
+    file: sessionFile,
+    cwd,
+    title: cleanTitle,
+    model: resolvedModel,
+    timestamp,
+    mtimeMs,
+    ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    entries,
+    leafId,
+    labels,
+  };
+}
+
+interface RawRpcTreeNode {
+  entry: Record<string, unknown>;
+  children: RawRpcTreeNode[];
+  label?: string;
+}
+
+function parseRpcTreeNode(raw: unknown): RawRpcTreeNode | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const entry =
+    rec.entry && typeof rec.entry === "object" ? (rec.entry as Record<string, unknown>) : null;
+  if (!entry || typeof entry.id !== "string" || !entry.id) return null;
+  const rawChildren = Array.isArray(rec.children) ? rec.children : [];
+  const children: RawRpcTreeNode[] = [];
+  for (const child of rawChildren) {
+    const parsed = parseRpcTreeNode(child);
+    if (parsed) children.push(parsed);
+  }
+  const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined;
+  return { entry, children, label };
+}
+
+/**
+ * Overlays authoritative RPC `get_tree` data (entries, labels, active `leafId`) onto a
+ * `ParsedSessionTree` (or builds one from scratch if the JSONL hasn't been flushed yet).
+ */
+export function overlayRpcTree(
+  base: ParsedSessionTree | null,
+  activeSessionId: string,
+  rpcTreeData: unknown,
+  fallbackMeta?: { file?: string; cwd?: string },
+): ParsedSessionTree {
+  const rec = rpcTreeData && typeof rpcTreeData === "object"
+    ? (rpcTreeData as Record<string, unknown>)
+    : {};
+  const rawRoots = Array.isArray(rec.tree) ? rec.tree : [];
+  const roots: RawRpcTreeNode[] = [];
+  for (const r of rawRoots) {
+    const parsed = parseRpcTreeNode(r);
+    if (parsed) roots.push(parsed);
+  }
+  const rpcLeafId = typeof rec.leafId === "string" && rec.leafId ? rec.leafId : null;
+
+  const entries: ParsedEntry[] = [];
+  const labels: Record<string, string> = {};
+  const seen = new Set<string>();
+  let firstUserPrompt = "";
+
+  function walk(nodes: RawRpcTreeNode[], parentId: string | null): void {
+    for (const node of nodes) {
+      const eid = String(node.entry.id);
+      if (node.label) labels[eid] = node.label;
+      if (!seen.has(eid)) {
+        seen.add(eid);
+        const info = classifyRawEntry(node.entry, node.label);
+        if (info.isUserMessage && !firstUserPrompt) {
+          firstUserPrompt = info.fullText;
+        }
+        const entryParent =
+          typeof node.entry.parentId === "string" && node.entry.parentId
+            ? node.entry.parentId
+            : parentId;
+        entries.push({
+          id: eid,
+          parentId: entryParent,
+          type: typeof node.entry.type === "string" ? node.entry.type : "",
+          timestamp: typeof node.entry.timestamp === "string" ? node.entry.timestamp : undefined,
+          kind: info.kind,
+          roleLabel: info.roleLabel,
+          summary: info.summary,
+          fullText: info.fullText,
+          visibleByDefault: info.visibleByDefault,
+          isUserMessage: info.isUserMessage,
+        });
+      }
+      walk(node.children, eid);
+    }
+  }
+  walk(roots, null);
+
+  const id = base?.id || activeSessionId;
+  const title =
+    base?.title && base.title !== "(empty session)"
+      ? base.title
+      : (firstUserPrompt || "(empty session)").replace(/\s+/g, " ").trim();
+
+  return {
+    id,
+    shortId: id.slice(0, 8),
+    file: base?.file ?? fallbackMeta?.file ?? "",
+    cwd: base?.cwd ?? fallbackMeta?.cwd ?? "",
+    title,
+    model: base?.model ?? null,
+    timestamp: base?.timestamp,
+    mtimeMs: base?.mtimeMs ?? Date.now(),
+    ...(base?.parentSessionId
+      ? { parentSessionId: base.parentSessionId, parentSessionKind: base.parentSessionKind }
+      : {}),
+    entries: entries.length > 0 ? entries : (base?.entries ?? []),
+    leafId: rpcLeafId ?? base?.leafId ?? null,
+    labels: Object.keys(labels).length > 0 || entries.length > 0 ? labels : (base?.labels ?? {}),
+  };
+}
+
+interface FilteredSessionView {
+  session: ParsedSessionTree;
+  visibleEntries: ParsedEntry[];
+  visibleParentById: Map<string, string | null>;
+  effectiveLeafId: string | null;
+  activePathIds: Set<string>;
+}
+
+function buildFilteredSessionView(
+  session: ParsedSessionTree,
+  showAll: boolean,
+): FilteredSessionView {
+  const entryById = new Map<string, ParsedEntry>();
+  const childrenByParent = new Map<string | null, ParsedEntry[]>();
+
+  for (const e of session.entries) {
+    entryById.set(e.id, e);
+  }
+  for (const e of session.entries) {
+    const pid = e.parentId && entryById.has(e.parentId) ? e.parentId : null;
+    const list = childrenByParent.get(pid) ?? [];
+    list.push(e);
+    childrenByParent.set(pid, list);
+  }
+
+  const isVisible = (e: ParsedEntry): boolean =>
+    showAll || e.visibleByDefault || Boolean(session.labels[e.id]);
+
+  // Walk in topological parent-before-child order, collapsing hidden nodes
+  const visibleEntries: ParsedEntry[] = [];
+  const visibleParentById = new Map<string, string | null>();
+  const visited = new Set<string>();
+
+  function dfs(parentId: string | null, nearestVisibleAncestor: string | null): void {
+    const kids = childrenByParent.get(parentId) ?? [];
+    for (const child of kids) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      if (isVisible(child)) {
+        visibleEntries.push(child);
+        visibleParentById.set(child.id, nearestVisibleAncestor);
+        dfs(child.id, child.id);
+      } else {
+        dfs(child.id, nearestVisibleAncestor);
+      }
+    }
+  }
+  dfs(null, null);
+
+  // Safety pass for any cyclic/orphan entries not reached from root
+  for (const e of session.entries) {
+    if (!visited.has(e.id) && isVisible(e)) {
+      visited.add(e.id);
+      visibleEntries.push(e);
+      visibleParentById.set(e.id, null);
+    }
+  }
+
+  // Resolve effective visible leaf & active path
+  let effectiveLeafId: string | null = null;
+  const activePathIds = new Set<string>();
+  let cursor = session.leafId;
+  const guard = new Set<string>();
+  while (cursor && !guard.has(cursor)) {
+    guard.add(cursor);
+    const entry = entryById.get(cursor);
+    if (!entry) break;
+    if (isVisible(entry)) {
+      if (!effectiveLeafId) effectiveLeafId = entry.id;
+      activePathIds.add(entry.id);
+    }
+    cursor = entry.parentId;
+  }
+  if (!effectiveLeafId && visibleEntries.length > 0) {
+    effectiveLeafId = visibleEntries[visibleEntries.length - 1]!.id;
+    let c: string | null = effectiveLeafId;
+    const g2 = new Set<string>();
+    while (c && !g2.has(c)) {
+      g2.add(c);
+      activePathIds.add(c);
+      c = visibleParentById.get(c) ?? null;
+    }
+  }
+
+  return {
+    session,
+    visibleEntries,
+    visibleParentById,
+    effectiveLeafId,
+    activePathIds,
+  };
+}
+
+function topologicalSortSessions(sessions: ParsedSessionTree[]): ParsedSessionTree[] {
+  const byId = new Map<string, ParsedSessionTree>();
+  for (const s of sessions) byId.set(s.id, s);
+
+  const depthMemo = new Map<string, number>();
+  function getDepth(id: string, stack = new Set<string>()): number {
+    if (depthMemo.has(id)) return depthMemo.get(id)!;
+    if (stack.has(id)) return 0;
+    stack.add(id);
+    const s = byId.get(id);
+    const d =
+      s?.parentSessionId && byId.has(s.parentSessionId)
+        ? 1 + getDepth(s.parentSessionId, stack)
+        : 0;
+    depthMemo.set(id, d);
+    return d;
+  }
+
+  return [...sessions].sort((a, b) => {
+    const da = getDepth(a.id);
+    const db = getDepth(b.id);
+    if (da !== db) return da - db;
+    const ta = a.timestamp ? Date.parse(a.timestamp) : a.mtimeMs;
+    const tb = b.timestamp ? Date.parse(b.timestamp) : b.mtimeMs;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/**
+ * Merges a family of sessions (root, forks, rewinds, grandchildren) AND their in-session
+ * `navigate_tree` branches into one unified canonical DAG.
+ *
+ * Shared prefix entries copied by `fork` or `branch` (`/rewind`) are deduplicated onto
+ * the parent's canonical nodes so the exact divergence turn becomes a single branch point.
+ */
+export function buildUnifiedTreeModel(
+  sessions: ParsedSessionTree[],
+  activeSessionId: string,
+  opts: { showAll?: boolean } = {},
+): UnifiedTreeModel {
+  const showAll = Boolean(opts.showAll);
+  const ordered = topologicalSortSessions(sessions);
+
+  const nodesByKey: Record<string, UnifiedNode> = {};
+  const rootKeys: string[] = [];
+  const sessionsById: Record<string, SessionMetaSummary> = {};
+  const sessionOrder: string[] = [];
+  const sessionEntryToNodeKey = new Map<string, Map<string, string>>();
+  const sessionViews = new Map<string, FilteredSessionView>();
+
+  for (let i = 0; i < ordered.length; i++) {
+    const s = ordered[i]!;
+    sessionOrder.push(s.id);
+    sessionsById[s.id] = {
+      id: s.id,
+      shortId: s.shortId,
+      tagId: s.id.slice(0, 4),
+      file: s.file,
+      cwd: s.cwd,
+      title: s.title,
+      model: s.model,
+      timestamp: s.timestamp,
+      mtimeMs: s.mtimeMs,
+      ...(s.parentSessionId
+        ? { parentSessionId: s.parentSessionId, parentSessionKind: s.parentSessionKind }
+        : {}),
+      effectiveLeafKey: null,
+      colorIdx: i % LANE_COLORS.length,
+    };
+    sessionViews.set(s.id, buildFilteredSessionView(s, showAll));
+  }
+
+  for (const s of ordered) {
+    const view = sessionViews.get(s.id)!;
+    const curMap = new Map<string, string>();
+    sessionEntryToNodeKey.set(s.id, curMap);
+
+    const parentSessionId =
+      s.parentSessionId && sessionEntryToNodeKey.has(s.parentSessionId)
+        ? s.parentSessionId
+        : undefined;
+    const parentEntryMap = parentSessionId ? sessionEntryToNodeKey.get(parentSessionId)! : null;
+
+    let lastSharedKey: string | null = null;
+    let lastSharedEntryId: string | undefined;
+    let uniqueNodeCount = 0;
+
+    for (const entry of view.visibleEntries) {
+      const visParentId = view.visibleParentById.get(entry.id) ?? null;
+      const parentIsSharedOrRoot =
+        visParentId === null ||
+        Boolean(parentEntryMap && parentEntryMap.has(visParentId) && curMap.get(visParentId) === parentEntryMap.get(visParentId));
+
+      if (parentEntryMap && parentEntryMap.has(entry.id) && parentIsSharedOrRoot) {
+        const canonicalKey = parentEntryMap.get(entry.id)!;
+        const existing = nodesByKey[canonicalKey]!;
+        if (!existing.memberSessionIds.includes(s.id)) {
+          existing.memberSessionIds.push(s.id);
+        }
+        const sessionLabel = s.labels[entry.id];
+        if (sessionLabel && (!existing.label || s.id === activeSessionId)) {
+          existing.label = sessionLabel;
+        }
+        curMap.set(entry.id, canonicalKey);
+        lastSharedKey = canonicalKey;
+        lastSharedEntryId = entry.id;
+        continue;
+      }
+
+      // Unique node belonging to session `s`
+      const key = `${s.id}:${entry.id}`;
+      const parentKey = visParentId ? (curMap.get(visParentId) ?? null) : null;
+      const parentNode = parentKey ? nodesByKey[parentKey] : undefined;
+      const crossesSession =
+        Boolean(parentSessionId) &&
+        ((parentNode && parentNode.ownerSessionId !== s.id) || (parentKey === null && uniqueNodeCount === 0));
+
+      const forkMeta: ForkEdgeMeta | undefined = crossesSession
+        ? {
+            fromSessionId: parentSessionId!,
+            toSessionId: s.id,
+            kind: s.parentSessionKind ?? "fork",
+            ...(lastSharedEntryId ? { branchPointEntryId: lastSharedEntryId } : {}),
+          }
+        : undefined;
+
+      const node: UnifiedNode = {
+        key,
+        entryId: entry.id,
+        ownerSessionId: s.id,
+        memberSessionIds: [s.id],
+        parentKey,
+        childKeys: [],
+        kind: entry.kind,
+        roleLabel: entry.roleLabel,
+        summary: entry.summary,
+        fullText: entry.fullText,
+        timestamp: entry.timestamp,
+        label: s.labels[entry.id],
+        isUserMessage: entry.isUserMessage,
+        visibleByDefault: entry.visibleByDefault,
+        ...(forkMeta ? { forkMeta } : {}),
+        leafForSessionIds: [],
+      };
+      nodesByKey[key] = node;
+      curMap.set(entry.id, key);
+      uniqueNodeCount++;
+
+      if (parentNode) {
+        if (!parentNode.childKeys.includes(key)) parentNode.childKeys.push(key);
+      } else if (!rootKeys.includes(key)) {
+        rootKeys.push(key);
+      }
+    }
+
+    // Freshly forked/rewound session with 0 unique visible turns: attach a synthetic tip node
+    if (parentSessionId && uniqueNodeCount === 0) {
+      const tipKey = `${s.id}:__tip__`;
+      const attachParentKey = lastSharedKey;
+      const attachParent = attachParentKey ? nodesByKey[attachParentKey] : undefined;
+      const relLabel = s.parentSessionKind === "rewind" ? "rewind" : "fork";
+      const summary = attachParentKey
+        ? `(new ${relLabel}, no turns yet)`
+        : `(empty ${relLabel} from start)`;
+      const tipNode: UnifiedNode = {
+        key: tipKey,
+        entryId: lastSharedEntryId ?? "",
+        ownerSessionId: s.id,
+        memberSessionIds: [s.id],
+        parentKey: attachParentKey,
+        childKeys: [],
+        kind: "tip",
+        roleLabel: relLabel,
+        summary,
+        fullText: attachParentKey
+          ? `Session ${s.shortId} (${s.title}) was created via ${relLabel} from ${parentSessionId.slice(0, 8)} at ${lastSharedEntryId?.slice(0, 8) ?? "start"} and has no new turns yet.`
+          : `Session ${s.shortId} (${s.title}) was created via ${relLabel} from the start of ${parentSessionId.slice(0, 8)} and has no turns yet.`,
+        timestamp: s.timestamp,
+        isUserMessage: false,
+        visibleByDefault: true,
+        isSyntheticTip: true,
+        forkMeta: {
+          fromSessionId: parentSessionId,
+          toSessionId: s.id,
+          kind: s.parentSessionKind ?? "fork",
+          ...(lastSharedEntryId ? { branchPointEntryId: lastSharedEntryId } : {}),
+        },
+        leafForSessionIds: [s.id],
+      };
+      nodesByKey[tipKey] = tipNode;
+      if (attachParent) {
+        attachParent.childKeys.push(tipKey);
+      } else {
+        rootKeys.push(tipKey);
+      }
+      sessionsById[s.id]!.effectiveLeafKey = tipKey;
+    } else if (view.effectiveLeafId) {
+      const leafKey = curMap.get(view.effectiveLeafId) ?? null;
+      if (leafKey && nodesByKey[leafKey]) {
+        if (!nodesByKey[leafKey]!.leafForSessionIds.includes(s.id)) {
+          nodesByKey[leafKey]!.leafForSessionIds.push(s.id);
+        }
+        sessionsById[s.id]!.effectiveLeafKey = leafKey;
+      }
+    }
+  }
+
+  // Compute active head & active ancestor path
+  const activeSessionMeta = sessionsById[activeSessionId];
+  const activeHeadKey = activeSessionMeta?.effectiveLeafKey ?? null;
+  const activePathSet = new Set<string>();
+  let cursor = activeHeadKey;
+  const guard = new Set<string>();
+  while (cursor && !guard.has(cursor)) {
+    guard.add(cursor);
+    activePathSet.add(cursor);
+    cursor = nodesByKey[cursor]?.parentKey ?? null;
+  }
+
+  // Order children at every branch point:
+  // primary child (index 0) continues the parent's own session trunk;
+  // secondary children (index 1..) are forks/rewinds/side-branches sorted chronologically.
+  for (const node of Object.values(nodesByKey)) {
+    if (node.childKeys.length <= 1) continue;
+    node.childKeys.sort((ka, kb) => {
+      const a = nodesByKey[ka]!;
+      const b = nodesByKey[kb]!;
+      const aSame = a.ownerSessionId === node.ownerSessionId ? 0 : 1;
+      const bSame = b.ownerSessionId === node.ownerSessionId ? 0 : 1;
+      if (aSame !== bSame) return aSame - bSame;
+      // Within same-session branches, prefer the non-active branch as secondary so trunk stays steady,
+      // or prefer earlier entry timestamp on trunk.
+      const ta = a.timestamp ? Date.parse(a.timestamp) : Number.MAX_SAFE_INTEGER;
+      const tb = b.timestamp ? Date.parse(b.timestamp) : Number.MAX_SAFE_INTEGER;
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return ka.localeCompare(kb);
+    });
+  }
+
+  return {
+    activeSessionId,
+    activeHeadKey,
+    activePathKeys: [...activePathSet],
+    rootKeys,
+    nodesByKey,
+    sessionsById,
+    sessionOrder,
+    showAll,
+  };
+}
+
+interface DisplayTreeNode {
+  key: string;
+  kind: GraphEntryKind;
+  entryId: string;
+  sessionId: string;
+  inCurrentSession: boolean;
+  isActive: boolean;
+  onActivePath: boolean;
+  isSessionTip: boolean;
+  isSyntheticTip: boolean;
+  isSessionStart: boolean;
+  roleLabel: string;
+  summary: string;
+  fullText: string;
+  timestamp?: string;
+  label?: string;
+  isUserMessage: boolean;
+  forkMeta?: ForkEdgeMeta;
+  runNodeKeys?: string[];
+  turnCount?: number;
+  entryCount?: number;
+  sourceRunId?: string;
+  underlyingChildKeys: string[];
+  children: DisplayTreeNode[];
+}
+
+/**
+ * Renders a `UnifiedTreeModel` into flat `GraphRow[]` with crossing-free git-log rails,
+ * color-coded vertical lanes, and optional collapsed linear runs.
+ */
+export function renderUnifiedTreeRows(
+  model: UnifiedTreeModel,
+  opts: { mode?: TreeViewMode; expandedRuns?: Set<string> | string[] } = {},
+): GraphRow[] {
+  const mode: TreeViewMode = opts.mode ?? "family-compact";
+  const expandedRuns =
+    opts.expandedRuns instanceof Set
+      ? opts.expandedRuns
+      : new Set<string>(opts.expandedRuns ?? []);
+  const activePathSet = new Set(model.activePathKeys);
+  const currentOnly = mode === "current-full";
+  const compact = mode === "family-compact";
+
+  // Helper to get effective roots & children for the selected scope
+  const inScope = (node: UnifiedNode): boolean =>
+    !currentOnly || node.memberSessionIds.includes(model.activeSessionId);
+
+  const scopedChildren = (key: string): UnifiedNode[] => {
+    const node = model.nodesByKey[key];
+    if (!node) return [];
+    return node.childKeys
+      .map((ck) => model.nodesByKey[ck]!)
+      .filter((child) => Boolean(child) && inScope(child));
+  };
+
+  // Collect scoped roots
+  const scopedRoots: UnifiedNode[] = [];
+  if (!currentOnly) {
+    for (const rk of model.rootKeys) {
+      const n = model.nodesByKey[rk];
+      if (n) scopedRoots.push(n);
+    }
+  } else {
+    const visited = new Set<string>();
+    function findRoots(keys: string[]): void {
+      for (const k of keys) {
+        if (visited.has(k)) continue;
+        visited.add(k);
+        const n = model.nodesByKey[k];
+        if (!n) continue;
+        if (inScope(n)) {
+          scopedRoots.push(n);
+        } else {
+          findRoots(n.childKeys);
+        }
+      }
+    }
+    findRoots(model.rootKeys);
+  }
+
+  const isAnchor = (node: UnifiedNode, kids: UnifiedNode[]): boolean => {
+    if (node.key === model.activeHeadKey) return true;
+    if (node.leafForSessionIds.length > 0) return true;
+    if (kids.length !== 1) return true;
+    if (node.label) return true;
+    if (
+      node.kind === "summary" ||
+      node.kind === "compact" ||
+      node.kind === "clear" ||
+      node.kind === "tip"
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const makeLeafDisplayNode = (
+    node: UnifiedNode,
+    children: DisplayTreeNode[],
+    sourceRunId?: string,
+  ): DisplayTreeNode => {
+    const ownerId = currentOnly ? model.activeSessionId : node.ownerSessionId;
+    const isSessionStart =
+      Boolean(node.forkMeta) ||
+      node.parentKey === null ||
+      (node.parentKey !== null &&
+        model.nodesByKey[node.parentKey]?.ownerSessionId !== node.ownerSessionId);
+    return {
+      key: node.key,
+      kind: node.kind,
+      entryId: node.entryId,
+      sessionId: ownerId,
+      inCurrentSession: node.memberSessionIds.includes(model.activeSessionId),
+      isActive: node.key === model.activeHeadKey,
+      onActivePath: activePathSet.has(node.key),
+      isSessionTip: node.leafForSessionIds.length > 0,
+      isSyntheticTip: Boolean(node.isSyntheticTip),
+      isSessionStart,
+      roleLabel: node.roleLabel,
+      summary: node.summary,
+      fullText: node.fullText,
+      timestamp: node.timestamp,
+      label: node.label,
+      isUserMessage: node.isUserMessage,
+      forkMeta: node.forkMeta,
+      sourceRunId,
+      underlyingChildKeys: node.childKeys,
+      children,
+    };
+  };
+
+  function buildDisplaySubtree(node: UnifiedNode): DisplayTreeNode {
+    const kids = scopedChildren(node.key);
+    if (!compact || isAnchor(node, kids)) {
+      return makeLeafDisplayNode(
+        node,
+        kids.map((c) => buildDisplaySubtree(c)),
+      );
+    }
+
+    // Collect maximal non-anchor linear chain on the same session
+    const chain: UnifiedNode[] = [node];
+    let cur = node;
+    let curKids = kids;
+    while (curKids.length === 1) {
+      const next = curKids[0]!;
+      const nextKids = scopedChildren(next.key);
+      if (next.ownerSessionId !== node.ownerSessionId) break;
+      if (next.forkMeta) break;
+      if (isAnchor(next, nextKids)) break;
+      chain.push(next);
+      cur = next;
+      curKids = nextKids;
+    }
+
+    const tailChildren = curKids.map((c) => buildDisplaySubtree(c));
+    if (chain.length < 2) {
+      return makeLeafDisplayNode(node, tailChildren);
+    }
+
+    const runId = `run:${chain[0]!.key}..${chain[chain.length - 1]!.key}`;
+    if (expandedRuns.has(runId)) {
+      // Render expanded individual nodes tagged with `sourceRunId` so Tab collapses back
+      let nextNodes = tailChildren;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        nextNodes = [makeLeafDisplayNode(chain[i]!, nextNodes, runId)];
+      }
+      return nextNodes[0]!;
+    }
+
+    const userMsgs = chain.filter((n) => n.isUserMessage);
+    const turnCount = userMsgs.length > 0 ? userMsgs.length : Math.ceil(chain.length / 2);
+    const firstTitle = userMsgs[0]?.summary ?? chain[0]!.summary;
+    const ownerId = node.ownerSessionId;
+    const isSessionStart =
+      Boolean(node.forkMeta) ||
+      node.parentKey === null ||
+      (node.parentKey !== null &&
+        model.nodesByKey[node.parentKey]?.ownerSessionId !== node.ownerSessionId);
+
+    return {
+      key: runId,
+      kind: "run",
+      entryId: chain[0]!.entryId,
+      sessionId: ownerId,
+      inCurrentSession: chain.every((n) => n.memberSessionIds.includes(model.activeSessionId)),
+      isActive: false,
+      onActivePath: chain.some((n) => activePathSet.has(n.key)),
+      isSessionTip: false,
+      isSyntheticTip: false,
+      isSessionStart,
+      roleLabel: "run",
+      summary: truncateText(firstTitle, 44),
+      fullText: chain.map((n) => `[${n.roleLabel}] ${n.summary}`).join("\n"),
+      timestamp: chain[0]!.timestamp,
+      isUserMessage: false,
+      forkMeta: node.forkMeta,
+      runNodeKeys: chain.map((n) => n.key),
+      turnCount,
+      entryCount: chain.length,
+      underlyingChildKeys: cur.childKeys,
+      children: tailChildren,
+    };
+  }
+
+  const displayRoots = scopedRoots.map((r) => buildDisplaySubtree(r));
+
+  // Crossing-free git-graph lane layout:
+  // Invariant: active node is ALWAYS on the rightmost occupied lane `L`.
+  // Secondary children spawn to lanes `L+1..L+k` and are traversed right-to-left (L+k down to L+1)
+  // before the primary child continues down lane `L`.
+  const rows: GraphRow[] = [];
+  const activeLaneColors: number[] = [];
+
+  function chooseColorForChild(
+    child: DisplayTreeNode,
+    parentColorIdx: number,
+    secondaryIndex: number,
+  ): number {
+    const sessColor = model.sessionsById[child.sessionId]?.colorIdx;
+    if (sessColor !== undefined && child.forkMeta) {
+      return sessColor;
+    }
+    return (parentColorIdx + secondaryIndex + 1) % LANE_COLORS.length;
+  }
+
+  function layoutNode(node: DisplayTreeNode, lane: number): void {
+    const colorIdx = activeLaneColors[lane] ?? 0;
+    const colAnsi = laneColor(colorIdx);
+    const isBranchPoint = node.children.length > 1;
+
+    // Choose glyph (all width-1 monospace Unicode)
+    let glyphPlain: string;
+    let glyphAnsi: string;
+    if (node.isActive && isBranchPoint) {
+      glyphPlain = "◆";
+      glyphAnsi = `${BOLD}${GREEN}◆${RESET}`;
+    } else if (node.isActive) {
+      glyphPlain = "●";
+      glyphAnsi = `${BOLD}${GREEN}●${RESET}`;
+    } else if (isBranchPoint) {
+      glyphPlain = "◇";
+      glyphAnsi = `${BOLD}${YELLOW}◇${RESET}`;
+    } else if (node.kind === "run") {
+      glyphPlain = "┆";
+      glyphAnsi = `${colAnsi}┆${RESET}`;
+    } else if (node.isSessionTip || node.isSessionStart || node.isUserMessage) {
+      glyphPlain = "○";
+      glyphAnsi = `${colAnsi}○${RESET}`;
+    } else {
+      glyphPlain = "◦";
+      glyphAnsi = `${DIM}${colAnsi}◦${RESET}`;
+    }
+
+    // Build prefix rails for lanes 0..lane-1
+    let graphPlain = "";
+    let graphAnsi = "";
+    for (let k = 0; k < lane; k++) {
+      const kColor = laneColor(activeLaneColors[k] ?? 0);
+      graphPlain += "│ ";
+      graphAnsi += `${kColor}│${RESET} `;
+    }
+    graphPlain += glyphPlain;
+    graphAnsi += glyphAnsi;
+
+    // Prepare secondary lane colors & branch-out connectors on this row
+    const secondaries = node.children.slice(1);
+    const secondaryColors: number[] = [];
+    if (secondaries.length > 0) {
+      for (let j = 0; j < secondaries.length; j++) {
+        const sc = chooseColorForChild(secondaries[j]!, colorIdx, j);
+        secondaryColors.push(sc);
+        const scAnsi = laneColor(sc);
+        const seg = j === secondaries.length - 1 ? "─╮" : "─┬";
+        graphPlain += seg;
+        graphAnsi += `${scAnsi}${seg}${RESET}`;
+      }
+    }
+
+    const sessMeta = model.sessionsById[node.sessionId];
+    rows.push({
+      key: node.key,
+      kind: node.kind,
+      entryId: node.entryId,
+      sessionId: node.sessionId,
+      sessionShortId: sessMeta?.shortId ?? node.sessionId.slice(0, 8),
+      sessionTagId: sessMeta?.tagId ?? node.sessionId.slice(0, 4),
+      inCurrentSession: node.inCurrentSession,
+      isActive: node.isActive,
+      onActivePath: node.onActivePath,
+      isBranchPoint,
+      isSessionTip: node.isSessionTip,
+      isSyntheticTip: node.isSyntheticTip,
+      isSessionStart: node.isSessionStart,
+      roleLabel: node.roleLabel,
+      summary: node.summary,
+      fullText: node.fullText,
+      timestamp: node.timestamp,
+      label: node.label,
+      isUserMessage: node.isUserMessage,
+      forkMeta: node.forkMeta,
+      lane,
+      colorIdx,
+      graphPlain,
+      graphAnsi,
+      graphWidth: graphPlain.length,
+      runNodeKeys: node.runNodeKeys,
+      turnCount: node.turnCount,
+      entryCount: node.entryCount,
+      sourceRunId: node.sourceRunId,
+      childKeys: node.underlyingChildKeys,
+    });
+
+    if (node.children.length === 0) return;
+    if (node.children.length === 1) {
+      layoutNode(node.children[0]!, lane);
+      return;
+    }
+
+    // Push secondary lanes onto stack, traverse right-to-left so active lane stays rightmost
+    for (const sc of secondaryColors) {
+      activeLaneColors.push(sc);
+    }
+    for (let j = secondaries.length - 1; j >= 0; j--) {
+      layoutNode(secondaries[j]!, lane + 1 + j);
+      activeLaneColors.pop();
+    }
+    // Finally continue primary child down `lane`
+    layoutNode(node.children[0]!, lane);
+  }
+
+  for (const root of displayRoots) {
+    const rootColor = model.sessionsById[root.sessionId]?.colorIdx ?? 0;
+    activeLaneColors.push(rootColor);
+    layoutNode(root, 0);
+    activeLaneColors.pop();
+  }
+
+  return rows;
+}
+
+export function getTreeViewModeLabel(mode: TreeViewMode, sessionCount: number): string {
+  if (sessionCount <= 1) {
+    return mode === "family-compact" ? "Compact" : "Full";
+  }
+  switch (mode) {
+    case "family-compact":
+      return "Family · Compact";
+    case "family-expanded":
+      return "Family · Expanded";
+    case "current-full":
+      return "Session · Full";
+  }
+}
+
+export function nextTreeViewMode(mode: TreeViewMode, sessionCount: number): TreeViewMode {
+  if (sessionCount <= 1) {
+    return mode === "family-compact" ? "current-full" : "family-compact";
+  }
+  switch (mode) {
+    case "family-compact":
+      return "family-expanded";
+    case "family-expanded":
+      return "current-full";
+    case "current-full":
+      return "family-compact";
+  }
+}
+
+export function formatTreePrompt(mode: TreeViewMode, sessionCount: number): string {
+  return `tree [${getTreeViewModeLabel(mode, sessionCount)}]> `;
+}
+
+export function formatTreeHeader(sessionCount: number): string {
+  const familyHint =
+    sessionCount > 1
+      ? `● HEAD · ${sessionCount} sessions in family`
+      : "● HEAD";
+  return `${familyHint}  |  Enter: switch/expand  ·  Tab: expand run  ·  Ctrl-G: view mode  ·  Ctrl-F: rewind new  ·  Ctrl-B: summarize  ·  Ctrl-L: label  ·  Ctrl-O: :tui`;
+}
+
+export function formatGraphRow(
+  row: GraphRow,
+  maxGraphWidth: number,
+  opts: { useColor?: boolean; multiSession?: boolean; prevSessionId?: string } = {},
+): string {
+  const useColor = opts.useColor ?? true;
+  const multiSession = opts.multiSession ?? false;
+  const pad = " ".repeat(Math.max(1, maxGraphWidth - row.graphWidth + 1));
+  const rail = `${useColor ? row.graphAnsi : row.graphPlain}${pad}`;
+  const sessColor = laneColor(row.colorIdx);
+
+  const parts: string[] = [];
+
+  if (row.isActive) {
+    parts.push(useColor ? `${BOLD}${GREEN}HEAD${RESET}` : "HEAD");
+  }
+
+  // Show compact 4-char session ID when multi-session and on session starts, forks, tips, or session transitions
+  const showSessionTag =
+    multiSession &&
+    (row.isSessionStart ||
+      Boolean(row.forkMeta) ||
+      row.isSessionTip ||
+      row.sessionId !== opts.prevSessionId);
+  if (showSessionTag) {
+    parts.push(useColor ? `${sessColor}${row.sessionTagId}${RESET}` : row.sessionTagId);
+  }
+
+  if (row.forkMeta) {
+    const tag = `[${row.forkMeta.kind}]`;
+    parts.push(useColor ? `${DIM}${sessColor}${tag}${RESET}` : tag);
+  }
+
+  if (row.label) {
+    parts.push(useColor ? `${YELLOW}#${row.label}${RESET}` : `#${row.label}`);
+  }
+
+  if (row.kind === "run") {
+    const turns = row.turnCount ?? 1;
+    const runBadge = `${turns} ${turns === 1 ? "turn" : "turns"}`;
+    parts.push(useColor ? `${DIM}${runBadge}${RESET}` : runBadge);
+    parts.push(useColor ? `${DIM}${row.summary}${RESET}` : row.summary);
+    return `${rail}${parts.join(" ")}`;
+  }
+
+  if (row.isSyntheticTip) {
+    parts.push(useColor ? `${DIM}${row.summary}${RESET}` : row.summary);
+    return `${rail}${parts.join(" ")}`;
+  }
+
+  const roleColor =
+    row.kind === "user"
+      ? CYAN
+      : row.kind === "assistant"
+        ? GREEN
+        : row.kind === "summary" || row.kind === "compact"
+          ? YELLOW
+          : DIM;
+  const roleTag = useColor ? `${roleColor}[${row.roleLabel}]${RESET}` : `[${row.roleLabel}]`;
+  parts.push(roleTag);
+
+  const summaryText = truncateText(row.summary, multiSession ? 44 : 52);
+  parts.push(row.isActive && useColor ? `${BOLD}${summaryText}${RESET}` : summaryText);
+  return `${rail}${parts.join(" ")}`;
+}
+
+function formatRelativeAge(ts: string): string {
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return ts;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+export function formatGraphPreview(
+  row: GraphRow,
+  model: UnifiedTreeModel,
+  useColor = true,
+): string {
+  const lines: string[] = [];
+  const sess = model.sessionsById[row.sessionId];
+  const multiSession = model.sessionOrder.length > 1;
+
+  if (row.kind === "run") {
+    const turns = row.turnCount ?? 1;
+    const count = row.entryCount ?? (row.runNodeKeys?.length ?? 0);
+    const head = `COLLAPSED RUN  ${turns} ${turns === 1 ? "turn" : "turns"} (${count} entries)${
+      multiSession ? ` · session ${row.sessionShortId}` : ""
+    }`;
+    lines.push(useColor ? `${BOLD}${CYAN}${head}${RESET}` : head);
+    const sub: string[] = [];
+    if (sess?.parentSessionId) {
+      const rel = sess.parentSessionKind === "rewind" ? "Rewound" : "Forked";
+      sub.push(`${rel} from ${sess.parentSessionId.slice(0, 8)}`);
+    } else if (multiSession) {
+      sub.push("Root session");
+    }
+    if (row.timestamp) sub.push(formatRelativeAge(row.timestamp));
+    sub.push("Enter or Tab to expand in-place");
+    lines.push(useColor ? `${DIM}${sub.join("  ·  ")}${RESET}` : sub.join("  ·  "));
+    lines.push("");
+
+    const runNodes = (row.runNodeKeys ?? [])
+      .map((k) => model.nodesByKey[k])
+      .filter((n): n is UnifiedNode => Boolean(n));
+    const maxShown = 18;
+    for (let i = 0; i < Math.min(runNodes.length, maxShown); i++) {
+      const n = runNodes[i]!;
+      const rColor = n.kind === "user" ? CYAN : n.kind === "assistant" ? GREEN : YELLOW;
+      const prefix = useColor
+        ? `${rColor}[${n.roleLabel}]${RESET} ${DIM}${n.entryId.slice(0, 6)}${RESET}`
+        : `[${n.roleLabel}] ${n.entryId.slice(0, 6)}`;
+      lines.push(`${prefix}  ${truncateText(n.fullText.replace(/\s+/g, " "), 120)}`);
+    }
+    if (runNodes.length > maxShown) {
+      const more = `… +${runNodes.length - maxShown} more entries`;
+      lines.push(useColor ? `${DIM}${more}${RESET}` : more);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  // Single entry or synthetic tip preview
+  const idPart = row.entryId ? row.entryId.slice(0, 8) : row.sessionShortId;
+  const title = `${row.roleLabel.toUpperCase()}  ${idPart}${
+    multiSession ? ` · session ${row.sessionShortId}` : ""
+  }`;
+  lines.push(useColor ? `${BOLD}${CYAN}${title}${RESET}` : title);
+
+  const meta: string[] = [];
+  if (row.isActive) meta.push(useColor ? `${GREEN}● active HEAD${RESET}` : "active HEAD");
+  else if (row.isSessionTip) meta.push("session tip");
+  else if (row.onActivePath) meta.push("on active path");
+  else meta.push("sibling branch");
+
+  if (row.isBranchPoint) {
+    meta.push(
+      useColor
+        ? `${YELLOW}◇ branch point (${row.childKeys.length})${RESET}`
+        : `branch point (${row.childKeys.length})`,
+    );
+  }
+  if (row.label) meta.push(useColor ? `${YELLOW}#${row.label}${RESET}` : `#${row.label}`);
+  if (row.timestamp) meta.push(formatRelativeAge(row.timestamp));
+  if (meta.length) {
+    lines.push(useColor ? `${DIM}${meta.join("  ·  ")}${RESET}` : meta.join("  ·  "));
+  }
+
+  if (multiSession && sess) {
+    const lineage: string[] = [];
+    if (sess.parentSessionId) {
+      const rel = sess.parentSessionKind === "rewind" ? "Rewound" : "Forked";
+      const bp = row.forkMeta?.branchPointEntryId
+        ? ` @ ${row.forkMeta.branchPointEntryId.slice(0, 8)}`
+        : "";
+      lineage.push(`${rel} from ${sess.parentSessionId.slice(0, 8)}${bp}`);
+    } else {
+      lineage.push("Root session");
+    }
+    if (sess.title) lineage.push(truncateText(sess.title, 48));
+    if (sess.model) lineage.push(sess.model);
+    lines.push(useColor ? `${DIM}${lineage.join("  ·  ")}${RESET}` : lineage.join("  ·  "));
+  }
+
+  lines.push("");
+  if (useColor) {
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+    lines.push((md.push(row.fullText + "\n") + md.flush()).trimEnd());
+  } else {
+    lines.push(row.fullText);
+  }
+
+  if (row.childKeys.length > 1) {
+    lines.push("");
+    lines.push(useColor ? `${BOLD}Branches from here:${RESET}` : "Branches from here:");
+    for (const ck of row.childKeys) {
+      const child = model.nodesByKey[ck];
+      if (!child) continue;
+      const cSess = model.sessionsById[child.ownerSessionId];
+      const badge = child.forkMeta
+        ? `${cSess?.tagId ?? child.ownerSessionId.slice(0, 4)} [${child.forkMeta.kind}]`
+        : `[${child.roleLabel}] ${child.entryId.slice(0, 6)}`;
+      const line = `  → ${badge}  ${truncateText(child.summary, 52)}`;
+      lines.push(useColor ? `${DIM}${line}${RESET}` : line);
+    }
+  }
+
+  lines.push("");
+  const actionHint = !row.inCurrentSession
+    ? row.isSessionTip || row.isSyntheticTip
+      ? `Enter: attach session ${row.sessionShortId}`
+      : `Enter: attach session ${row.sessionShortId} & switch to ${row.entryId.slice(0, 8)}`
+    : row.isActive
+      ? "Already at active HEAD"
+      : `Enter: switch current session here (${row.entryId.slice(0, 8)})`;
+  lines.push(useColor ? `${DIM}${actionHint}${RESET}` : actionHint);
+
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatGraphFzfLines(
+  rows: GraphRow[],
+  multiSession: boolean,
+  useColor = true,
+): string[] {
+  const maxGraphWidth = rows.reduce((m, r) => Math.max(m, r.graphWidth), 2);
+  let prevSessionId: string | undefined;
+  return rows.map((row) => {
+    const display = formatGraphRow(row, maxGraphWidth, {
+      useColor,
+      multiSession,
+      prevSessionId,
+    });
+    prevSessionId = row.sessionId;
+    return `${row.key}\t${display}`;
+  });
+}

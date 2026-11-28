@@ -92,7 +92,7 @@ _omp_zsh_print_help() {
   print -r -- "  :shake [mode]         Prune heavy history (elide|images|thinking)"
   print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
-  print -r -- "  :tree [--all] [id]    Interactive fzf session tree browser (Enter switch, Ctrl-B summarize, Ctrl-F new-session rewind, Ctrl-L label)"
+  print -r -- "  :tree [--all|-e|-c] [id] Interactive git-graph session family tree (Enter switch/attach/expand, Tab expand, Ctrl-G mode, Ctrl-F rewind, Ctrl-B summarize, Ctrl-L label)"
   print -r -- "  :branch [-i] [id|#N]  Rewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)"
   print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
@@ -678,6 +678,7 @@ _omp_zsh_apply_session_state() {
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       local note=""
       [[ "$OMP_ZSH_SESSION_FALLBACK" == "1" ]] && note=" [latest global]"
+      [[ -n "$OMP_ZSH_TREE_MSG" ]] && note="${note} (${OMP_ZSH_TREE_MSG})"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
         _omp_zsh_dim "Attached to ${short_id} (${OMP_ZSH_MODEL:-default})${note}: ${OMP_ZSH_SESSION_TITLE}"
       else
@@ -1239,6 +1240,7 @@ _omp_zsh_dispatch() {
         local rpc_sub="$cmd"
         [[ "$rpc_sub" == "rewind" ]] && rpc_sub="branch"
         local -a tb_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        [[ -n "$OMP_ZSH_SESSION_FILE" ]] && tb_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
         if [[ -n "$arg" ]]; then
           local -a parsed_tb=("${(Q)${(z)arg}[@]}")
           tb_args+=(-- "${parsed_tb[@]}")
