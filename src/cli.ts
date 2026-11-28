@@ -10,8 +10,12 @@ import {
   splitModelSpec,
 } from "./models.ts";
 import {
+  appendResetBoundary,
   checkSessionLease,
+  copyToClipboard,
   deleteSessionFiles,
+  dumpSessionTranscript,
+  extractCopyItems,
   extractSessionIdFromFile,
   findSessionFile,
   formatSessionDisplay,
@@ -20,6 +24,8 @@ import {
   readSessionModel,
   readSessionSummary,
   renderSessionPreview,
+  setSessionPinned,
+  type CopyKind,
   type SessionSummary,
 } from "./session.ts";
 
@@ -721,6 +727,222 @@ function cmdSessionPreview(argv: string[]): number {
   return 0;
 }
 
+function cmdEffort(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const active = strFlag(flags, "--active") || "";
+  const stateFile = strFlag(flags, "--state-file");
+  const rawArg = positional.join(" ").trim().toLowerCase();
+
+  const { model: activeBase, thinking: activeThinking } = splitModelSpec(active.replace(/^●\s*/, ""));
+  const baseModel = activeBase || readConfigDefaultModel() || "";
+
+  if (!rawArg) {
+    process.stdout.write(
+      `effort: ${activeThinking || "<default>"}${baseModel ? ` (${baseModel})` : ""}\n`,
+    );
+    process.stdout.write(`${DIM}valid:  ${THINKING_LEVELS.join(", ")}${RESET}\n`);
+    return 0;
+  }
+
+  if (rawArg === "reset" || rawArg === "default") {
+    writeVars(stateFile, { OMP_ZSH_ACTION: "reset" });
+    return 0;
+  }
+
+  if (rawArg === "pick") {
+    if (!baseModel) {
+      process.stderr.write(`${RED}No active or default model found. Pick a model with :model first.${RESET}\n`);
+      return 1;
+    }
+    if (!Bun.which("fzf") || !process.stderr.isTTY) {
+      process.stderr.write(`${DIM}Usage: :effort <${THINKING_LEVELS.join("|")}|reset>${RESET}\n`);
+      return 1;
+    }
+    const chosen = pickThinkingLevel(baseModel);
+    if (chosen === null) return 0;
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: "set",
+      OMP_ZSH_MODEL_OVERRIDE: chosen ? `${baseModel}:${chosen}` : baseModel,
+    });
+    return 0;
+  }
+
+  const level = rawArg.startsWith(":") ? rawArg.slice(1) : rawArg;
+  if (!isThinkingLevel(level)) {
+    process.stderr.write(
+      `${RED}Invalid thinking level "${rawArg}". Expected: ${THINKING_LEVELS.join(", ")}, or reset.${RESET}\n`,
+    );
+    return 1;
+  }
+
+  if (!baseModel) {
+    process.stderr.write(
+      `${RED}No active or default model found. Use :model <provider/model>:${level}.${RESET}\n`,
+    );
+    return 1;
+  }
+
+  writeVars(stateFile, {
+    OMP_ZSH_ACTION: "set",
+    OMP_ZSH_MODEL_OVERRIDE: `${baseModel}:${level}`,
+  });
+  return 0;
+}
+
+function cmdSessionClear(argv: string[]): number {
+  const { flags } = parseFlags(argv);
+  const active = strFlag(flags, "--active") || "";
+  const activeFile = strFlag(flags, "--active-file") || "";
+  const force = Boolean(flags["--force"]);
+
+  const file = activeFile && existsSync(activeFile) ? activeFile : active ? findSessionFile(active) : null;
+  if (!file || !existsSync(file)) {
+    process.stderr.write(`${RED}No active persisted session to clear.${RESET}\n`);
+    return 1;
+  }
+  const id = extractSessionIdFromFile(file) || active;
+  if (!force && id) {
+    const lease = checkSessionLease(id);
+    if (lease === "held") {
+      process.stderr.write(
+        `${RED}Session ${id.slice(0, 8)} is currently open in a running omp process. Close it or pass -f.${RESET}\n`,
+      );
+      return 1;
+    }
+  }
+  appendResetBoundary(file);
+  process.stdout.write(`${DIM}Cleared live context for session ${id.slice(0, 8)} (history preserved on disk).${RESET}\n`);
+  return 0;
+}
+
+function cmdSessionCopy(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const active = strFlag(flags, "--active") || "";
+  const activeFile = strFlag(flags, "--active-file") || "";
+  const kindRaw = (positional[0] || "text").toLowerCase();
+  const validKinds: Record<string, CopyKind> = {
+    text: "text",
+    reply: "text",
+    code: "code",
+    cmd: "cmd",
+    command: "cmd",
+    link: "link",
+    url: "link",
+    local: "local",
+  };
+  const kind = validKinds[kindRaw];
+  if (!kind) {
+    process.stderr.write(`${RED}Usage: :copy [code|cmd|link|local]${RESET}\n`);
+    return 1;
+  }
+
+  const file = activeFile && existsSync(activeFile) ? activeFile : active ? findSessionFile(active) : null;
+  if (!file || !existsSync(file)) {
+    process.stderr.write(`${RED}No active session to copy from.${RESET}\n`);
+    return 1;
+  }
+
+  const items = extractCopyItems(file, kind);
+  if (items.length === 0) {
+    process.stderr.write(`${DIM}No ${kind} entries found in current session.${RESET}\n`);
+    return 1;
+  }
+
+  let chosen = items[0];
+  if (items.length > 1 && Bun.which("fzf") && process.stderr.isTTY) {
+    const lines = items.map((it, idx) => `${idx}\t${it.label}`);
+    const res = runFzf(lines, [
+      "--delimiter=\t",
+      "--with-nth=2..",
+      "--layout=reverse",
+      "--height=60%",
+      "--border=rounded",
+      `--prompt=copy (${kind})> `,
+      "--header=Enter: copy to clipboard  Esc: cancel",
+    ]);
+    if (res.code !== 0 || !res.stdout.trim()) return 0;
+    const idx = Number.parseInt(res.stdout.trim().split("\t")[0] || "0", 10);
+    if (Number.isInteger(idx) && items[idx]) chosen = items[idx];
+  }
+
+  const cp = copyToClipboard(chosen.value);
+  if (!cp.ok) {
+    process.stderr.write(`${RED}${cp.error}${RESET}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `${DIM}Copied ${kind} (${chosen.value.length} chars) via ${cp.tool}.${RESET}\n`,
+  );
+  return 0;
+}
+
+function cmdSessionDump(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const active = strFlag(flags, "--active") || "";
+  const activeFile = strFlag(flags, "--active-file") || "";
+  const includeAll = Boolean(flags["--all"]) || positional.includes("all");
+
+  const file = activeFile && existsSync(activeFile) ? activeFile : active ? findSessionFile(active) : null;
+  if (!file || !existsSync(file)) {
+    process.stderr.write(`${RED}No active session to dump.${RESET}\n`);
+    return 1;
+  }
+  process.stdout.write(dumpSessionTranscript(file, includeAll));
+  return 0;
+}
+
+function cmdSessionPin(argv: string[], pinned: boolean): number {
+  const { flags, positional } = parseFlags(argv);
+  const active = strFlag(flags, "--active") || "";
+  const target = positional.join(" ").trim();
+
+  let id = "";
+  let title = "";
+  if (target) {
+    const direct = findSessionFile(target);
+    if (direct) {
+      const summary = readSessionSummary(direct);
+      id = summary?.id || extractSessionIdFromFile(direct) || "";
+      title = summary?.title || "";
+    } else {
+      const matches = listSessions({ query: target, limit: 10 });
+      if (matches.length === 1) {
+        id = matches[0].id;
+        title = matches[0].title;
+      } else if (matches.length > 1) {
+        process.stderr.write(`${DIM}Multiple sessions match "${target}":${RESET}\n`);
+        for (const m of matches) {
+          process.stderr.write(`  ${formatSessionDisplay(m, active, Boolean(process.stderr.isTTY))}\n`);
+        }
+        return 1;
+      } else {
+        process.stderr.write(`${RED}No session found matching "${target}".${RESET}\n`);
+        return 1;
+      }
+    }
+  } else if (active) {
+    id = active;
+    const f = findSessionFile(active);
+    if (f) title = readSessionSummary(f)?.title || "";
+  } else {
+    process.stderr.write(`${RED}No active session. Pass a session ID/query or attach one first.${RESET}\n`);
+    return 1;
+  }
+
+  const res = setSessionPinned(id, pinned);
+  const label = title ? `${id.slice(0, 8)} (${title})` : id.slice(0, 8);
+  if (pinned) {
+    process.stdout.write(
+      `${DIM}${res.changed ? "Pinned" : "Already pinned"} session ${label}.${RESET}\n`,
+    );
+  } else {
+    process.stdout.write(
+      `${DIM}${res.changed ? "Unpinned" : "Not pinned"} session ${label}.${RESET}\n`,
+    );
+  }
+  return 0;
+}
+
 function main(): number {
   const [sub, ...rest] = process.argv.slice(2);
   switch (sub) {
@@ -744,6 +966,18 @@ function main(): number {
       return cmdSessionInspect(rest);
     case "session-preview":
       return cmdSessionPreview(rest);
+    case "effort":
+      return cmdEffort(rest);
+    case "session-clear":
+      return cmdSessionClear(rest);
+    case "session-copy":
+      return cmdSessionCopy(rest);
+    case "session-dump":
+      return cmdSessionDump(rest);
+    case "session-pin":
+      return cmdSessionPin(rest, true);
+    case "session-unpin":
+      return cmdSessionPin(rest, false);
     default:
       process.stderr.write(`${RED}Unknown cli command: ${sub ?? "(none)"}${RESET}\n`);
       return 1;

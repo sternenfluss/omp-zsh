@@ -55,17 +55,34 @@ _omp_zsh_print_help() {
   print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
   print -r -- "  :model reset          Clear shell model override"
+  print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
   print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
+  print -r -- "  :pin / :unpin [id|q]  Pin or unpin active (or matching) session at top of session lists"
   print -r -- "  :delete [-f] [id|q]   Delete active (or named/picked) session and its artifacts (aliases: :del, :rm)"
   print -r -- "  :new                  Clear current shell session so the next ':' starts fresh"
+  print -r -- "  :clear [-f]           Clear live model context in-place (append reset_boundary, keep session)"
+  print -r -- "  :compact [mode] [msg] Compact session context (optional mode: soft|remote|snapcompact|handoff)"
+  print -r -- "  :handoff [focus]      Generate a handoff summary for the current session"
+  print -r -- "  :shake [mode]         Prune heavy history (elide|images|thinking)"
+  print -r -- "  :rename [title]       Rename current session (omit title to auto-generate)"
+  print -r -- "  :fork                 Fork current session into a new session and switch to it"
+  print -r -- "  :btw [question]       Ask an off-transcript side question (omit question to view /btw history)"
+  print -r -- "  :copy [kind]          Copy last reply, code, cmd, link, or local artifact to clipboard"
+  print -r -- "  :export [--themes] [p] Export active session to HTML"
+  print -r -- "  :share [--gist]       Share active session via encrypted link"
+  print -r -- "  :dump [all|anon]      Print Markdown transcript (all includes pre-/clear) or anonymize"
+  print -r -- "  :context              Show context window token usage breakdown for active session"
+  print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
+  print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
+  print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
   print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
-  print -r -- "  :ctx [clear|on|off]   Inspect pending shell context commands, clear buffer, or toggle capture (alias: :context)"
+  print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
   print -r -- "  :status               Show current shell session ID, file, and active model"
   print -r -- "  :help                 Show this help"
-  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/model) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/compact) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -553,6 +570,15 @@ _omp_zsh_apply_session_state() {
         _omp_zsh_dim "Attached to ${short_id} (${OMP_ZSH_MODEL:-default})${note}"
       fi
       ;;
+    fork)
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
+      if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
+        _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
+      else
+        _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default})"
+      fi
+      ;;
     tui)
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       _omp_zsh_open_tui
@@ -789,6 +815,156 @@ _omp_zsh_dispatch() {
         _omp_zsh_run_delete "$arg"
         return $?
         ;;
+      effort)
+        current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a eff_args=(--active "$current" --state-file "$state_file")
+        [[ -n "$arg" ]] && eff_args+=(-- "$arg")
+        bun "$cli" effort "${eff_args[@]}"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_model_state "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      compact|handoff|shake|rename|btw|context)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
+          return 1
+        fi
+        local -a rpc_args=("$cmd" --session "$OMP_ZSH_SESSION_ID")
+        if [[ -n "$arg" ]]; then
+          local -a parsed_args=("${(Q)${(z)arg}[@]}")
+          rpc_args+=(-- "${parsed_args[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
+        return $?
+        ;;
+      fork)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell to fork."
+          return 1
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fork --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      clear)
+        _omp_zsh_prune_stale_session || true
+        local -a clr_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE")
+        [[ "$arg" == "-f" || "$arg" == "--force" ]] && clr_args+=(--force)
+        bun "$cli" session-clear "${clr_args[@]}"
+        return $?
+        ;;
+      copy)
+        _omp_zsh_prune_stale_session || true
+        local -a cp_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE")
+        [[ -n "$arg" ]] && cp_args+=(-- "$arg")
+        bun "$cli" session-copy "${cp_args[@]}"
+        return $?
+        ;;
+      export)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_FILE" || ! -f "$OMP_ZSH_SESSION_FILE" ]]; then
+          _omp_zsh_err "No active persisted session file to export."
+          return 1
+        fi
+        if [[ "$arg" == "--themes"* ]]; then
+          local rest_exp="${arg#--themes}"
+          rest_exp="${rest_exp#"${rest_exp%%[![:space:]]*}"}"
+          local -a exp_rpc=(export-themes --session "$OMP_ZSH_SESSION_ID")
+          [[ -n "$rest_exp" ]] && exp_rpc+=(-- "$rest_exp")
+          bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${exp_rpc[@]}"
+          return $?
+        fi
+        if [[ -n "$arg" ]]; then
+          local -a exp_parts=("${(Q)${(z)arg}[@]}")
+          command omp --export "$OMP_ZSH_SESSION_FILE" "${exp_parts[@]}"
+        else
+          command omp --export "$OMP_ZSH_SESSION_FILE"
+        fi
+        return $?
+        ;;
+      share)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_FILE" || ! -f "$OMP_ZSH_SESSION_FILE" ]]; then
+          _omp_zsh_err "No active persisted session file to share."
+          return 1
+        fi
+        if [[ -n "$arg" ]]; then
+          local -a sh_parts=("${(Q)${(z)arg}[@]}")
+          command omp share "$OMP_ZSH_SESSION_FILE" "${sh_parts[@]}"
+        else
+          command omp share "$OMP_ZSH_SESSION_FILE"
+        fi
+        return $?
+        ;;
+      dump)
+        _omp_zsh_prune_stale_session || true
+        local dsub="${arg%%[[:space:]]*}"
+        local drest="${arg#"$dsub"}"
+        drest="${drest#"${drest%%[![:space:]]*}"}"
+        if [[ "$dsub" == "anon" || "$dsub" == "anonymize" ]]; then
+          if [[ -z "$OMP_ZSH_SESSION_FILE" || ! -f "$OMP_ZSH_SESSION_FILE" ]]; then
+            _omp_zsh_err "No active persisted session file to anonymize."
+            return 1
+          fi
+          if [[ -n "$drest" ]]; then
+            local -a an_parts=("${(Q)${(z)drest}[@]}")
+            command omp anonymize "$OMP_ZSH_SESSION_FILE" "${an_parts[@]}"
+          else
+            command omp anonymize "$OMP_ZSH_SESSION_FILE"
+          fi
+          return $?
+        fi
+        local -a dmp_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE")
+        [[ "$dsub" == "all" || "$dsub" == "--all" ]] && dmp_args+=(--all)
+        bun "$cli" session-dump "${dmp_args[@]}"
+        return $?
+        ;;
+      usage|stats)
+        if [[ -n "$arg" ]]; then
+          local -a pass_parts=("${(Q)${(z)arg}[@]}")
+          command omp "$cmd" "${pass_parts[@]}"
+        else
+          command omp "$cmd"
+        fi
+        return $?
+        ;;
+      commit)
+        if [[ -z "$arg" ]]; then
+          command omp commit
+        elif [[ "$arg" == -* ]]; then
+          local -a cm_parts=("${(Q)${(z)arg}[@]}")
+          command omp commit "${cm_parts[@]}"
+        else
+          command omp commit -c "$arg"
+        fi
+        return $?
+        ;;
+      pin)
+        _omp_zsh_prune_stale_session || true
+        local -a pin_args=(--active "$OMP_ZSH_SESSION_ID")
+        [[ -n "$arg" ]] && pin_args+=(-- "$arg")
+        bun "$cli" session-pin "${pin_args[@]}"
+        return $?
+        ;;
+      unpin)
+        _omp_zsh_prune_stale_session || true
+        local -a unpin_args=(--active "$OMP_ZSH_SESSION_ID")
+        [[ -n "$arg" ]] && unpin_args+=(-- "$arg")
+        bun "$cli" session-unpin "${unpin_args[@]}"
+        return $?
+        ;;
       status)
         _omp_zsh_prune_stale_session || true
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
@@ -798,7 +974,7 @@ _omp_zsh_dispatch() {
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
         return 0
         ;;
-      ctx|context)
+      ctx)
         _omp_zsh_ctx_cmd "$arg"
         return $?
         ;;
@@ -1016,7 +1192,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|ctx|context|status|help)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -1085,14 +1261,49 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$norm_cmd" == (ctx|context) ]]; then
+      elif [[ "$norm_cmd" == "ctx" ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (status|list|ls|clear|reset|on|enable|off|disable) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
+      elif [[ "$norm_cmd" == "effort" ]]; then
+        local eff_tok="${token#:}"
+        if (( arg_idx == 1 )) && [[ "$eff_tok" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-effort
+        elif (( arg_idx == 1 )) && [[ "$token" == (reset|default|pick) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
+        fi
+      elif [[ "$norm_cmd" == "compact" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (soft|remote|snapcompact|handoff) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == "shake" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (elide|images|thinking) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
+        fi
+      elif [[ "$norm_cmd" == "copy" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (text|reply|code|cmd|command|link|url|local) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
+        fi
+      elif [[ "$norm_cmd" == "dump" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (all|anon|anonymize) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
       else
-        if [[ "$token" == --* ]]; then
+        if [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg

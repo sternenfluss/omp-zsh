@@ -142,6 +142,7 @@ refresh_exec_perms() {
     "$ROOT_DIR/bin/omp-zsh" \
     "$ROOT_DIR/bin/omp-starship-model" \
     "$ROOT_DIR/src/runner.ts" \
+    "$ROOT_DIR/src/rpc-cmd.ts" \
     "$ROOT_DIR/src/cli.ts" \
     "$ROOT_DIR/install.sh" \
     "$ROOT_DIR/uninstall.sh"; do

@@ -109,17 +109,33 @@ omp-zsh uninstall
 | `:model <spec\|query>` | Switch directly (`provider/model[:effort]`, `:effort` shorthand, unique match, or pre-filtered `fzf` picker) |
 | `:model list [query]` | List configured models (add `--all` for full catalog; alias: `:models`) |
 | `:model reset` | Clear shell model override |
+| `:effort [level\|reset\|pick]` | Show or set thinking effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`, `reset`, or `pick`) |
 | `:sessions [query]` | Open interactive `fzf` session picker with live conversation preview (`Enter` attach, `Ctrl-O` open TUI, `Ctrl-D` delete, `Ctrl-L` this dir, `Ctrl-A` all dirs, `Ctrl-N` new; aliases: `:session`, `:s`) |
-| `:sessions list [q]` | Print recent sessions (add `--cwd` to filter to current directory) |
+| `:sessions list [q]` | Print recent sessions (add `--cwd` to filter to current directory; pinned sessions sort first with `★`) |
 | `:resume [id\|query]` | Attach by session ID prefix, search query, or interactive picker (no arg) |
 | `:continue [--any]` | Attach to the most recent session in current directory (falls back to latest global; alias: `:c`) |
+| `:pin [id\|query]` / `:unpin [id\|query]` | Pin or unpin the active (or matching) session at the top of `:sessions` and `omp` TUI resume lists |
 | `:delete [-f] [id\|query]` | Delete the active session (or a matching/picked session) plus its artifacts & lockfile; refuses sessions held by a running `omp` unless `-f`/`--force` (aliases: `:del`, `:rm`, `:sessions delete`) |
 | `:new` | Clear current shell session so the next `:` starts fresh |
+| `:clear [-f]` | Clear live model context in-place (appends `reset_boundary`, keeps session ID and history on disk) |
+| `:compact [mode] [focus]` | Compact active session context (optional mode: `soft`, `remote`, `snapcompact`, `handoff`) |
+| `:handoff [focus]` | Generate a handoff summary for the active session |
+| `:shake [elide\|images\|thinking]` | Mechanically prune heavy tool results, images, or thinking blocks from active session |
+| `:rename [title]` | Rename active session (omit title to auto-generate) |
+| `:fork` | Fork active session into a new session file and switch this shell to it |
+| `:btw [question]` | Ask an off-transcript side question over current context (omit question to view `/btw` history) |
+| `:copy [code\|cmd\|link\|local]` | Copy latest (or `fzf`-picked) reply, code block, shell command, URL, or `local://` artifact to clipboard |
+| `:export [--themes] [path]` | Export active session to HTML |
+| `:share [--gist]` | Share active session via encrypted link (or secret gist) |
+| `:dump [all\|anon] [args]` | Print Markdown transcript (`all` includes pre-`/clear` entries) or anonymize (`anon`) |
+| `:context` | Show context window token usage breakdown for active session |
+| `:usage [args]` | Show provider usage & rate limits (`omp usage`) |
+| `:stats [args]` | Launch or print usage statistics (`omp stats`) |
+| `:commit [instructions\|flags]` | Generate commit message and commit changes (`omp commit`) |
 | `:tui` | Open current shell session in full interactive `omp` TUI |
-| `:ctx [clear\|on\|off]` | Inspect pending shell context commands, clear the shell ring buffer, or toggle capture (alias: `:context`) |
+| `:ctx [clear\|on\|off]` | Inspect pending shell command context, clear the shell ring buffer, or toggle capture |
 | `:status` | Show current shell session ID, file, model, and override |
 | `:help` | Show inline command reference |
-
 Commands come directly after `:` with no space (`:model`); the `:/` form (`:/model`) is also supported as an alias. Chat text requires at least one space after `:` (`: explain this`, `: /review`). Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly.
 
 ## Syntax Highlighting Styles

@@ -1,5 +1,16 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -200,6 +211,7 @@ export interface SessionSummary {
   model: string | null;
   mtimeMs: number;
   turnCount: number;
+  pinned?: boolean;
 }
 
 function extractMessageText(content: unknown): string {
@@ -350,11 +362,13 @@ export function listSessions(opts: ListSessionsOptions = {}): SessionSummary[] {
     .filter(Boolean);
 
   const targetCwd = opts.cwd ? opts.cwd.replace(/\/+$/, "") : "";
+  const pinnedIds = loadPinnedSessionIds(agentDir);
   const results: SessionSummary[] = [];
 
   for (const cand of candidates) {
     const summary = readSessionSummary(cand.file, cand.mtimeMs);
     if (!summary) continue;
+    if (pinnedIds.has(summary.id)) summary.pinned = true;
 
     if (targetCwd) {
       const sessCwd = summary.cwd.replace(/\/+$/, "");
@@ -368,10 +382,14 @@ export function listSessions(opts: ListSessionsOptions = {}): SessionSummary[] {
     }
 
     results.push(summary);
-    if (opts.limit && results.length >= opts.limit) break;
   }
 
-  return results;
+  const ordered =
+    pinnedIds.size > 0
+      ? [...results.filter((s) => s.pinned), ...results.filter((s) => !s.pinned)]
+      : results;
+
+  return opts.limit && ordered.length > opts.limit ? ordered.slice(0, opts.limit) : ordered;
 }
 
 export function formatRelativeTime(mtimeMs: number, nowMs: number = Date.now()): string {
@@ -412,8 +430,17 @@ export function formatSessionDisplay(
   const GREEN = "\x1b[32m";
   const MAGENTA = "\x1b[35m";
 
+  const YELLOW = "\x1b[33m";
   const isActive = Boolean(activeSessionId && s.id === activeSessionId);
-  const badge = isActive ? (useColor ? `${GREEN}●${RESET}` : "*") : " ";
+  const badge = isActive
+    ? useColor
+      ? `${GREEN}●${RESET}`
+      : "*"
+    : s.pinned
+      ? useColor
+        ? `${YELLOW}★${RESET}`
+        : "★"
+      : " ";
   const age = formatRelativeTime(s.mtimeMs).padStart(4);
   const cwdShort = truncateText(shortenPath(s.cwd), 24).padEnd(24);
   const title = truncateText(s.title, 44).padEnd(44);
@@ -694,4 +721,311 @@ export function readTerminalBreadcrumb(breadcrumbFile: string): TerminalBreadcru
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Session pins (compatible with omp's <agentDir>/session-pins.json)
+// ---------------------------------------------------------------------------
+
+export function getSessionPinsPath(agentDir: string = getAgentDir()): string {
+  return join(agentDir, "session-pins.json");
+}
+
+export function loadPinnedSessionIds(agentDir: string = getAgentDir()): Set<string> {
+  const file = getSessionPinsPath(agentDir);
+  if (!existsSync(file)) return new Set();
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((x): x is string => typeof x === "string" && x.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+export function setSessionPinned(
+  sessionId: string,
+  pinned: boolean,
+  agentDir: string = getAgentDir(),
+): { pinned: boolean; changed: boolean } {
+  const id = sessionId.trim();
+  if (!id) return { pinned: false, changed: false };
+  mkdirSync(agentDir, { recursive: true });
+  const target = getSessionPinsPath(agentDir);
+  const ids = loadPinnedSessionIds(agentDir);
+  const had = ids.has(id);
+  if (pinned) {
+    ids.add(id);
+  } else {
+    ids.delete(id);
+  }
+  const changed = had !== pinned;
+  if (changed) {
+    const tmpFile = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmpFile, JSON.stringify([...ids], null, "\t"), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmpFile, target);
+    } catch (err) {
+      try {
+        rmSync(tmpFile, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+  return { pinned, changed };
+}
+
+// ---------------------------------------------------------------------------
+// In-place context reset (/clear -> reset_boundary JSONL entry)
+// ---------------------------------------------------------------------------
+
+export function appendResetBoundary(sessionFile: string): { id: string; parentId: string | null } {
+  if (!existsSync(sessionFile)) {
+    throw new Error(`Session file not found: ${sessionFile}`);
+  }
+  const content = readFileSync(sessionFile, "utf8");
+  let lastId: string | null = null;
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      if (obj.type !== "session" && typeof obj.id === "string" && obj.id) {
+        lastId = obj.id;
+      }
+    } catch {
+      // ignore malformed line
+    }
+  }
+
+  const entryId = randomBytes(4).toString("hex");
+  const entry = {
+    type: "reset_boundary",
+    id: entryId,
+    parentId: lastId,
+    timestamp: new Date().toISOString(),
+  };
+  const prefix = content.length > 0 && !content.endsWith("\n") ? "\n" : "";
+  appendFileSync(sessionFile, `${prefix}${JSON.stringify(entry)}\n`, "utf8");
+  return { id: entryId, parentId: lastId };
+}
+
+// ---------------------------------------------------------------------------
+// Copy extraction & transcript dump (:copy / :dump)
+// ---------------------------------------------------------------------------
+
+export type CopyKind = "text" | "code" | "cmd" | "link" | "local";
+
+export interface CopyItem {
+  label: string;
+  value: string;
+}
+
+function parseSessionEntries(sessionFile: string, includeBeforeReset: boolean): Array<Record<string, unknown>> {
+  if (!existsSync(sessionFile)) return [];
+  const raw = readFileSync(sessionFile, "utf8");
+  const entries: Array<Record<string, unknown>> = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object") entries.push(obj as Record<string, unknown>);
+    } catch {
+      // skip malformed line
+    }
+  }
+  if (includeBeforeReset) return entries;
+  let lastReset = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].type === "reset_boundary") lastReset = i;
+  }
+  return lastReset >= 0 ? entries.slice(lastReset + 1) : entries;
+}
+
+function extractRichText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item);
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        parts.push(rec.text);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function oneLinePreview(text: string, max = 96): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+export function extractCopyItems(sessionFile: string, kind: CopyKind = "text"): CopyItem[] {
+  const entries = parseSessionEntries(sessionFile, false);
+  const items: CopyItem[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (label: string, value: string) => {
+    const clean = value.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    items.push({ label, value: clean });
+  };
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.type !== "message" || !e.message || typeof e.message !== "object") continue;
+    const msg = e.message as Record<string, unknown>;
+    if (msg.role !== "assistant") continue;
+
+    const text = extractRichText(msg.content);
+
+    if (kind === "text") {
+      if (text) pushUnique(oneLinePreview(text), text);
+    } else if (kind === "code") {
+      const blocks: Array<{ lang: string; body: string }> = [];
+      const re = /```([^\n`]*)\n([\s\S]*?)```/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        blocks.push({ lang: m[1].trim() || "code", body: m[2].trim() });
+      }
+      for (let b = blocks.length - 1; b >= 0; b--) {
+        pushUnique(`[${blocks[b].lang}] ${oneLinePreview(blocks[b].body)}`, blocks[b].body);
+      }
+    } else if (kind === "cmd") {
+      if (Array.isArray(msg.content)) {
+        for (let c = msg.content.length - 1; c >= 0; c--) {
+          const block = msg.content[c] as Record<string, unknown> | undefined;
+          if (
+            block &&
+            (block.type === "toolCall" || block.type === "tool_use") &&
+            typeof block.name === "string" &&
+            block.name.endsWith("bash")
+          ) {
+            const args = (block.arguments ?? block.input) as Record<string, unknown> | undefined;
+            if (args && typeof args.command === "string") {
+              pushUnique(`[bash] ${oneLinePreview(args.command)}`, args.command);
+            }
+          }
+        }
+      }
+      const re = /```(?:sh|bash|zsh|shell)\n([\s\S]*?)```/gi;
+      const blocks: string[] = [];
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        blocks.push(m[1].trim());
+      }
+      for (let b = blocks.length - 1; b >= 0; b--) {
+        pushUnique(`[sh] ${oneLinePreview(blocks[b])}`, blocks[b]);
+      }
+    } else if (kind === "link") {
+      const re = /https?:\/\/[^\s<>()[\]"'`]+/g;
+      const matches = text.match(re) ?? [];
+      for (let m = matches.length - 1; m >= 0; m--) {
+        const cleaned = matches[m].replace(/[.,;:!?]+$/, "");
+        pushUnique(cleaned, cleaned);
+      }
+    } else if (kind === "local") {
+      const re = /local:\/\/[^\s<>()[\]"'`]+/g;
+      const matches = text.match(re) ?? [];
+      for (let m = matches.length - 1; m >= 0; m--) {
+        const cleaned = matches[m].replace(/[.,;:!?]+$/, "");
+        pushUnique(cleaned, cleaned);
+      }
+    }
+  }
+
+  if (kind === "local" && sessionFile.endsWith(".jsonl")) {
+    const artDir = sessionFile.slice(0, -".jsonl".length);
+    if (existsSync(artDir)) {
+      try {
+        for (const entry of readdirSync(artDir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const full = join(artDir, entry.name);
+          pushUnique(`local://${entry.name} (${full})`, full);
+        }
+      } catch {
+        // ignore unreadable artifact dir
+      }
+    }
+  }
+
+  return items;
+}
+
+export function copyToClipboard(text: string): { ok: boolean; tool?: string; error?: string } {
+  const isWsl =
+    Boolean(process.env.WSL_DISTRO_NAME) ||
+    (existsSync("/proc/version") &&
+      readFileSync("/proc/version", "utf8").toLowerCase().includes("microsoft"));
+
+  const candidates: Array<{ cmd: string; args: string[] }> = [];
+  if (process.platform === "darwin") {
+    candidates.push({ cmd: "pbcopy", args: [] });
+  }
+  if (isWsl) {
+    candidates.push({ cmd: "clip.exe", args: [] });
+  }
+  candidates.push(
+    { cmd: "wl-copy", args: [] },
+    { cmd: "xclip", args: ["-selection", "clipboard"] },
+    { cmd: "xsel", args: ["--clipboard", "--input"] },
+  );
+
+  for (const cand of candidates) {
+    if (!Bun.which(cand.cmd)) continue;
+    const res = spawnSync(cand.cmd, cand.args, {
+      input: text,
+      encoding: "utf8",
+    });
+    if (res.status === 0) {
+      return { ok: true, tool: cand.cmd };
+    }
+  }
+  return {
+    ok: false,
+    error: "No clipboard utility found (tried pbcopy, clip.exe, wl-copy, xclip, xsel).",
+  };
+}
+
+export function dumpSessionTranscript(sessionFile: string, includeAll = false): string {
+  const summary = readSessionSummary(sessionFile);
+  const entries = parseSessionEntries(sessionFile, includeAll);
+  const lines: string[] = [];
+
+  if (summary) {
+    lines.push(`# ${summary.title}`);
+    lines.push(`- Session: \`${summary.id}\``);
+    if (summary.model) lines.push(`- Model: \`${summary.model}\``);
+    if (summary.cwd) lines.push(`- Directory: \`${summary.cwd}\``);
+    lines.push("");
+  }
+
+  for (const e of entries) {
+    if (e.type === "reset_boundary") {
+      lines.push("---", "_Context cleared (`/clear`)_", "---", "");
+      continue;
+    }
+    if (e.type === "compaction") {
+      lines.push("---", "_Context compacted (`/compact`)_", "---", "");
+      continue;
+    }
+    if (e.type !== "message" || !e.message || typeof e.message !== "object") continue;
+    const msg = e.message as Record<string, unknown>;
+    const role = typeof msg.role === "string" ? msg.role : "";
+    if (role !== "user" && role !== "assistant") continue;
+    const text = extractRichText(msg.content);
+    if (!text) continue;
+    lines.push(role === "user" ? "## User" : "## Assistant", "", text, "");
+  }
+
+  return lines.join("\n").trimEnd() + "\n";
 }
