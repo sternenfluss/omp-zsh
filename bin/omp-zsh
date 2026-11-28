@@ -53,8 +53,7 @@ print_starship_snippet() {
 [custom.omp]
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
-format = '[\[omp: $output\]]($style)'
-style = '242'
+format = '$output'
 EOF
 }
 
@@ -85,7 +84,7 @@ cmd_doctor() {
   check_cmd "omp" "omp" 1 "install Oh My Pi (omp)" || missing=1
 
   printf '\nOptional:\n'
-  check_cmd "fzf" "fzf" 0 "enables interactive :/model and :/sessions pickers"
+  check_cmd "fzf" "fzf" 0 "enables interactive :model and :sessions pickers"
   check_cmd "bat" "bat" 0 "enables syntax-highlighted code blocks in replies"
   check_cmd "starship" "starship" 0 "enables live [omp: model] prompt indicator"
 

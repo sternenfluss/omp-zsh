@@ -286,8 +286,7 @@ if [ "$should_edit_starship" -eq 1 ]; then
 [custom.omp]
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
-format = '[\[omp: $output\]]($style)'
-style = '242'
+format = '$output'
 EOF
 )
     upsert_marked_block "$STARSHIP_CFG" "$starship_block"
