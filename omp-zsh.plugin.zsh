@@ -15,6 +15,24 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_MODEL_OVERRIDE=""
 fi
 
+# Shell-local terminal command context ring buffer (Tier 1: metadata only).
+# Kept non-exported so each shell maintains its own isolated history & watermarks.
+zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null || true
+if (( ! ${+_OMP_ZSH_TERM_SEQ} )); then
+  typeset -g _OMP_ZSH_TERM_SEQ=0
+  typeset -ga _OMP_ZSH_TERM_SEQS=()
+  typeset -ga _OMP_ZSH_TERM_COMMANDS=()
+  typeset -ga _OMP_ZSH_TERM_EXIT_CODES=()
+  typeset -ga _OMP_ZSH_TERM_CWDS=()
+  typeset -ga _OMP_ZSH_TERM_ROOTS=()
+  typeset -ga _OMP_ZSH_TERM_TIMESTAMPS=()
+  typeset -gA _OMP_ZSH_TERM_SENT_SEQ=()
+  typeset -g _OMP_ZSH_TERM_PENDING_CMD=""
+  typeset -g _OMP_ZSH_TERM_PENDING_CWD=""
+  typeset -g _OMP_ZSH_TERM_PENDING_ROOT=""
+  typeset -g _OMP_ZSH_TERM_PENDING_TS=""
+fi
+
 _omp_zsh_dim() {
   print -r -- $'\e[2;38;5;245m'"$1"$'\e[0m'
 }
@@ -44,6 +62,7 @@ _omp_zsh_print_help() {
   print -r -- "  :delete [-f] [id|q]   Delete active (or named/picked) session and its artifacts (aliases: :del, :rm)"
   print -r -- "  :new                  Clear current shell session so the next ':' starts fresh"
   print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
+  print -r -- "  :ctx [clear|on|off]   Inspect pending shell context commands, clear buffer, or toggle capture (alias: :context)"
   print -r -- "  :status               Show current shell session ID, file, and active model"
   print -r -- "  :help                 Show this help"
   print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/model) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
@@ -181,6 +200,231 @@ _omp_zsh_sync_from_tui() {
   fi
 }
 
+_omp_zsh_now_epoch() {
+  if [[ -n "${EPOCHSECONDS:-}" ]]; then
+    print -r -- "$EPOCHSECONDS"
+  else
+    date +%s
+  fi
+}
+
+_omp_zsh_find_repo_root() {
+  local dir="${1:-$PWD}"
+  while [[ -n "$dir" && "$dir" != "/" ]]; do
+    if [[ -e "${dir}/.git" ]]; then
+      print -r -- "$dir"
+      return 0
+    fi
+    dir="${dir:h}"
+  done
+  [[ -e "/.git" ]] && print -r -- "/"
+  return 0
+}
+
+_omp_zsh_term_is_sensitive() {
+  emulate -L zsh
+  setopt localoptions nocasematch
+  local raw="$1"
+  [[ "$raw" == [[:space:]]* ]] && return 0
+  [[ "$raw" =~ '(^|[[:space:];(&|])(export[[:space:]]+|typeset[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*)?[A-Za-z0-9_]*(API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|AUTH_TOKEN|CREDENTIALS|CLIENT_SECRET|SESSION_SECRET)[[:space:]]*=' ]] && return 0
+  [[ "$raw" =~ 'Authorization[[:space:]]*:[[:space:]]*(Bearer|Basic|Token)' ]] && return 0
+  [[ "$raw" =~ '[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]:@]+:[^/[:space:]@]+@' ]] && return 0
+  [[ "$raw" =~ '^[[:space:]]*(gh[[:space:]]+auth|omp[[:space:]]+(auth|login|token)|op[[:space:]]+|pass([[:space:]]|$)|aws[[:space:]]+configure|docker[[:space:]]+login|npm[[:space:]]+login|bun[[:space:]]+login|ssh-add|gpg[[:space:]]+.*--passphrase|security[[:space:]]+add-)' ]] && return 0
+  [[ "$raw" =~ '(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})' ]] && return 0
+  return 1
+}
+
+_omp_zsh_term_is_noisy() {
+  emulate -L zsh
+  local raw="$1"
+  local code="${2:-0}"
+  local trimmed="${raw#"${raw%%[![:space:]]*}"}"
+  [[ -z "$trimmed" ]] && return 0
+  local first="${trimmed%%[[:space:]]*}"
+  case "$first" in
+    :*|omp|clear|reset|cls|exit|logout|history)
+      return 0
+      ;;
+    command)
+      local rest="${trimmed#command}"
+      rest="${rest#"${rest%%[![:space:]]*}"}"
+      [[ "${rest%%[[:space:]]*}" == "omp" ]] && return 0
+      ;;
+  esac
+  if [[ "$code" == "0" ]]; then
+    case "$first" in
+      pwd|ls|ll|la|l|lsd|cd|z|pushd|popd|fg|bg|jobs)
+        return 0
+        ;;
+    esac
+  fi
+  return 1
+}
+
+_omp_zsh_term_collect_delta() {
+  local session_id="$1"
+  _OMP_ZSH_DELTA_COUNT=0
+  _OMP_ZSH_DELTA_SEQS=""
+  _OMP_ZSH_DELTA_COMMANDS=""
+  _OMP_ZSH_DELTA_EXIT_CODES=""
+  _OMP_ZSH_DELTA_CWDS=""
+  _OMP_ZSH_DELTA_ROOTS=""
+  _OMP_ZSH_DELTA_TIMESTAMPS=""
+  _OMP_ZSH_DELTA_CWD="$PWD"
+  _OMP_ZSH_DELTA_ROOT="$(_omp_zsh_find_repo_root "$PWD")"
+
+  [[ "${OMP_ZSH_TERM_CONTEXT:-1}" == "1" ]] || return 1
+  (( ${#_OMP_ZSH_TERM_COMMANDS[@]} > 0 )) || return 1
+
+  local watermark=0
+  [[ -n "$session_id" ]] && watermark="${_OMP_ZSH_TERM_SENT_SEQ[$session_id]:-0}"
+  local ttl="${OMP_ZSH_TERM_TTL_SECONDS:-900}"
+  local max_cmds="${OMP_ZSH_TERM_MAX_COMMANDS:-5}"
+  local now="$(_omp_zsh_now_epoch)"
+
+  local -a d_seqs=() d_cmds=() d_codes=() d_cwds=() d_roots=() d_ts=()
+  local i total=${#_OMP_ZSH_TERM_COMMANDS[@]}
+  local seq cmd code cwd root ts
+  for (( i = 1; i <= total; i++ )); do
+    seq="${_OMP_ZSH_TERM_SEQS[$i]}"
+    (( seq > watermark )) || continue
+    ts="${_OMP_ZSH_TERM_TIMESTAMPS[$i]}"
+    if (( ttl > 0 && ts > 0 && (now - ts) > ttl )); then
+      continue
+    fi
+    cwd="${_OMP_ZSH_TERM_CWDS[$i]}"
+    root="${_OMP_ZSH_TERM_ROOTS[$i]}"
+    if [[ -n "$_OMP_ZSH_DELTA_ROOT" ]]; then
+      if [[ -n "$root" ]]; then
+        [[ "$root" == "$_OMP_ZSH_DELTA_ROOT" ]] || continue
+      else
+        [[ "$cwd" == "$_OMP_ZSH_DELTA_CWD" ]] || continue
+      fi
+    else
+      [[ -z "$root" && "$cwd" == "$_OMP_ZSH_DELTA_CWD" ]] || continue
+    fi
+    cmd="${_OMP_ZSH_TERM_COMMANDS[$i]}"
+    code="${_OMP_ZSH_TERM_EXIT_CODES[$i]}"
+    d_seqs+=("$seq")
+    d_cmds+=("$cmd")
+    d_codes+=("$code")
+    d_cwds+=("$cwd")
+    d_roots+=("$root")
+    d_ts+=("$ts")
+  done
+
+  local count=${#d_cmds[@]}
+  (( count > 0 )) || return 1
+
+  if (( count > max_cmds )); then
+    local start=$(( count - max_cmds + 1 ))
+    d_seqs=("${d_seqs[@]:$((start - 1))}")
+    d_cmds=("${d_cmds[@]:$((start - 1))}")
+    d_codes=("${d_codes[@]:$((start - 1))}")
+    d_cwds=("${d_cwds[@]:$((start - 1))}")
+    d_roots=("${d_roots[@]:$((start - 1))}")
+    d_ts=("${d_ts[@]:$((start - 1))}")
+    count=${#d_cmds[@]}
+  fi
+
+  local _old_ifs="$IFS" _sep=$'\x1f'
+  IFS="$_sep"
+  _OMP_ZSH_DELTA_SEQS="${d_seqs[*]}"
+  _OMP_ZSH_DELTA_COMMANDS="${d_cmds[*]}"
+  _OMP_ZSH_DELTA_EXIT_CODES="${d_codes[*]}"
+  _OMP_ZSH_DELTA_CWDS="${d_cwds[*]}"
+  _OMP_ZSH_DELTA_ROOTS="${d_roots[*]}"
+  _OMP_ZSH_DELTA_TIMESTAMPS="${d_ts[*]}"
+  IFS="$_old_ifs"
+  _OMP_ZSH_DELTA_COUNT=$count
+  return 0
+}
+
+_omp_zsh_term_apply_ack() {
+  local ack_file="$1"
+  local fallback_sid="$2"
+  [[ -n "$ack_file" && -s "$ack_file" ]] || return 0
+  local -a lines=("${(@f)$(<"$ack_file")}")
+  local ack_seq="${lines[1]:-0}"
+  local ack_sid="${lines[2]:-$fallback_sid}"
+  if [[ "$ack_seq" == <-> && -n "$ack_sid" ]]; then
+    local prev="${_OMP_ZSH_TERM_SENT_SEQ[$ack_sid]:-0}"
+    if (( ack_seq > prev )); then
+      _OMP_ZSH_TERM_SENT_SEQ[$ack_sid]="$ack_seq"
+    fi
+  fi
+}
+
+_omp_zsh_term_clear() {
+  _OMP_ZSH_TERM_SEQS=()
+  _OMP_ZSH_TERM_COMMANDS=()
+  _OMP_ZSH_TERM_EXIT_CODES=()
+  _OMP_ZSH_TERM_CWDS=()
+  _OMP_ZSH_TERM_ROOTS=()
+  _OMP_ZSH_TERM_TIMESTAMPS=()
+}
+
+_omp_zsh_ctx_cmd() {
+  local sub="$1"
+  case "$sub" in
+    clear|reset)
+      _omp_zsh_term_clear
+      _omp_zsh_dim "Cleared shell command context buffer."
+      return 0
+      ;;
+    off|disable)
+      export OMP_ZSH_TERM_CONTEXT=0
+      _omp_zsh_dim "Disabled shell command context capture for this shell."
+      return 0
+      ;;
+    on|enable)
+      export OMP_ZSH_TERM_CONTEXT=1
+      _omp_zsh_dim "Enabled shell command context capture for this shell."
+      return 0
+      ;;
+    ""|status|list|ls)
+      local enabled="yes"
+      [[ "${OMP_ZSH_TERM_CONTEXT:-1}" != "1" ]] && enabled="no"
+      local tui_enabled="yes"
+      [[ "${OMP_ZSH_TERM_CONTEXT_TUI:-1}" != "1" ]] && tui_enabled="no"
+      local cur_root="$(_omp_zsh_find_repo_root "$PWD")"
+      local wm="0"
+      [[ -n "$OMP_ZSH_SESSION_ID" ]] && wm="${_OMP_ZSH_TERM_SENT_SEQ[$OMP_ZSH_SESSION_ID]:-0}"
+      print -r -- "context:  ${enabled} (tui: ${tui_enabled}, max: ${OMP_ZSH_TERM_MAX_COMMANDS:-5}, ttl: ${OMP_ZSH_TERM_TTL_SECONDS:-900}s)"
+      print -r -- "scope:    ${cur_root:-$PWD}"
+      print -r -- "buffered: ${#_OMP_ZSH_TERM_COMMANDS[@]} (seq: ${_OMP_ZSH_TERM_SEQ}, sent watermark: ${wm})"
+      if _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+        print -r -- "pending (${_OMP_ZSH_DELTA_COUNT}):"
+        local -a p_cmds=("${(@s:$'\x1f':)_OMP_ZSH_DELTA_COMMANDS}")
+        local -a p_codes=("${(@s:$'\x1f':)_OMP_ZSH_DELTA_EXIT_CODES}")
+        local -a p_cwds=("${(@s:$'\x1f':)_OMP_ZSH_DELTA_CWDS}")
+        local k
+        for (( k = 1; k <= ${#p_cmds[@]}; k++ )); do
+          local suffix=""
+          [[ -n "${p_cwds[$k]}" && "${p_cwds[$k]}" != "$PWD" ]] && suffix=" (${p_cwds[$k]})"
+          print -r -- "  [exit ${p_codes[$k]}] ${p_cmds[$k]}${suffix}"
+        done
+      else
+        print -r -- "pending:  <none>"
+      fi
+      return 0
+      ;;
+    *)
+      _omp_zsh_err "Usage: :ctx [status|clear|on|off]"
+      return 1
+      ;;
+  esac
+}
+
+_omp_zsh_is_omp_subcommand() {
+  case "$1" in
+    acp|agents|anonymize|auth|auth-broker|auth-gateway|bash|bench|browser-relay|cleanse|clip|collab|commit|completions|compress|config|dry-balance|find|gallery|gc|git|grep|grievances|if-bench|images|install|join|login|models|play|plugin|predict|ps|read|render|say|search|session|setup|sh|share|shell|skill|ssh|stats|stream|tiny-models|token|toks|ttsr|update|usage|worktree|zsh|help)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 _omp_zsh_run_omp_interactive() {
   local was_tui="$1"
   shift
@@ -192,10 +436,40 @@ _omp_zsh_run_omp_interactive() {
     sig=$(_omp_zsh_breadcrumb_sig "$p") && before_sigs[$p]="$sig"
   done
 
-  command omp "$@"
-  local rc=$?
+  local skip_ext=0 a
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      --no-extensions|--no-tools) skip_ext=1; break ;;
+    esac
+  done
+
+  local ack_file="" rc
+  if (( ! skip_ext )) && [[ "${OMP_ZSH_TERM_CONTEXT:-1}" == "1" && "${OMP_ZSH_TERM_CONTEXT_TUI:-1}" == "1" ]] \
+    && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+    ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
+    local ext_path="${_OMP_ZSH_DIR}/src/term-context-ext.ts"
+    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+    local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
+    command omp -e "$ext_path" "$@"
+    rc=$?
+  else
+    command omp "$@"
+    rc=$?
+  fi
 
   _omp_zsh_sync_from_tui "$was_tui" "${(@kv)before_sigs}"
+  if [[ -n "$ack_file" ]]; then
+    _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
+    rm -f "$ack_file"
+  fi
   return $rc
 }
 
@@ -221,6 +495,10 @@ _omp_zsh_open_tui() {
 # Set OMP_ZSH_INHERIT_TUI=0 to disable wrapping plain `omp`.
 omp() {
   if [[ "${OMP_ZSH_INHERIT_TUI:-1}" != "1" || ! -t 0 || ! -t 1 ]]; then
+    command omp "$@"
+    return $?
+  fi
+  if (( $# > 0 )) && _omp_zsh_is_omp_subcommand "$1"; then
     command omp "$@"
     return $?
   fi
@@ -520,6 +798,10 @@ _omp_zsh_dispatch() {
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
         return 0
         ;;
+      ctx|context)
+        _omp_zsh_ctx_cmd "$arg"
+        return $?
+        ;;
       help)
         _omp_zsh_print_help
         return 0
@@ -547,12 +829,32 @@ _omp_zsh_dispatch() {
   fi
   runner_args+=(-- "$prompt")
 
-  bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
-  local rc=$?
+  local ack_file="" rc
+  if _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+    ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
+    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+    local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  else
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  fi
 
   if [[ -s "$state_file" ]]; then
     source "$state_file"
     export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+  fi
+  if [[ -n "$ack_file" ]]; then
+    _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
+    rm -f "$ack_file"
   fi
   rm -f "$state_file"
   return $rc
@@ -563,8 +865,55 @@ typeset -g _OMP_ZSH_SAVED_PROMPT=""
 typeset -g _OMP_ZSH_SAVED_RPROMPT=""
 typeset -g _OMP_ZSH_HIDE_PROMPT=0
 
+_omp_zsh_term_preexec() {
+  [[ "${OMP_ZSH_TERM_CONTEXT:-1}" != "1" ]] && return 0
+  local raw="$1"
+  [[ -z "$raw" ]] && return 0
+  if _omp_zsh_term_is_sensitive "$raw"; then
+    _OMP_ZSH_TERM_PENDING_CMD=""
+    return 0
+  fi
+  if _omp_zsh_term_is_noisy "$raw" 1; then
+    _OMP_ZSH_TERM_PENDING_CMD=""
+    return 0
+  fi
+  _OMP_ZSH_TERM_PENDING_CMD="$raw"
+  _OMP_ZSH_TERM_PENDING_CWD="$PWD"
+  _OMP_ZSH_TERM_PENDING_ROOT="$(_omp_zsh_find_repo_root "$PWD")"
+  _OMP_ZSH_TERM_PENDING_TS="$(_omp_zsh_now_epoch)"
+}
+
 _omp_zsh_precmd() {
+  local _omp_last_exit=$?
   (( $+functions[_omp_zsh_orig_main_paint] )) || _omp_zsh_install_highlighter
+  if [[ -n "$_OMP_ZSH_TERM_PENDING_CMD" ]]; then
+    local _pcmd="$_OMP_ZSH_TERM_PENDING_CMD"
+    local _pcwd="$_OMP_ZSH_TERM_PENDING_CWD"
+    local _proot="$_OMP_ZSH_TERM_PENDING_ROOT"
+    local _pts="$_OMP_ZSH_TERM_PENDING_TS"
+    _OMP_ZSH_TERM_PENDING_CMD=""
+    _OMP_ZSH_TERM_PENDING_CWD=""
+    _OMP_ZSH_TERM_PENDING_ROOT=""
+    _OMP_ZSH_TERM_PENDING_TS=""
+    if [[ "${OMP_ZSH_TERM_CONTEXT:-1}" == "1" ]] && ! _omp_zsh_term_is_noisy "$_pcmd" "$_omp_last_exit"; then
+      (( _OMP_ZSH_TERM_SEQ++ ))
+      _OMP_ZSH_TERM_SEQS+=("$_OMP_ZSH_TERM_SEQ")
+      _OMP_ZSH_TERM_COMMANDS+=("$_pcmd")
+      _OMP_ZSH_TERM_EXIT_CODES+=("$_omp_last_exit")
+      _OMP_ZSH_TERM_CWDS+=("$_pcwd")
+      _OMP_ZSH_TERM_ROOTS+=("$_proot")
+      _OMP_ZSH_TERM_TIMESTAMPS+=("$_pts")
+      local _buf_max="${OMP_ZSH_TERM_BUFFER_SIZE:-20}"
+      while (( ${#_OMP_ZSH_TERM_COMMANDS[@]} > _buf_max )); do
+        shift _OMP_ZSH_TERM_SEQS
+        shift _OMP_ZSH_TERM_COMMANDS
+        shift _OMP_ZSH_TERM_EXIT_CODES
+        shift _OMP_ZSH_TERM_CWDS
+        shift _OMP_ZSH_TERM_ROOTS
+        shift _OMP_ZSH_TERM_TIMESTAMPS
+      done
+    fi
+  fi
   if (( _OMP_ZSH_HIDE_PROMPT )); then
     PROMPT="$_OMP_ZSH_SAVED_PROMPT"
     RPROMPT="$_OMP_ZSH_SAVED_RPROMPT"
@@ -579,7 +928,8 @@ _omp_zsh_precmd() {
   fi
 }
 
-# Run before prompt_starship_precmd so Starship sees updated session model and duration
+# Run before prompt_starship_precmd so Starship sees updated session model/duration and we capture true $?
+preexec_functions=("${(@)preexec_functions:#_omp_zsh_term_preexec}" _omp_zsh_term_preexec)
 precmd_functions=(_omp_zsh_precmd "${(@)precmd_functions:#_omp_zsh_precmd}")
 
 _omp_zsh_accept_line() {
@@ -666,7 +1016,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|status|help)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|ctx|context|status|help)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -732,6 +1082,12 @@ _omp_zsh_highlight_paint() {
       elif [[ "$norm_cmd" == (continue|c) ]]; then
         if [[ "$token" == (--any|--all|-a) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (ctx|context) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (status|list|ls|clear|reset|on|enable|off|disable) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi

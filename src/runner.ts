@@ -1,12 +1,21 @@
 #!/usr/bin/env bun
+import { fileURLToPath } from "node:url";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
+import {
+  RpcFrameDecoder,
+  extractPromptImages,
+  handleExtensionUiRequest,
+  isFireAndForgetUiMethod,
+  type RpcExtensionUIRequest,
+} from "./rpc-ui.ts";
 import {
   extractSessionIdFromFile,
   findSessionFile,
   readSessionModel,
   writeStateFile,
 } from "./session.ts";
+import { ENV_TERM_COMMANDS } from "./term-context.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -20,6 +29,7 @@ interface CliArgs {
   model?: string;
   stateFile?: string;
   resolveSession?: string;
+  approvalMode?: string;
   allowHome: boolean;
   prompt: string;
 }
@@ -45,6 +55,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.stateFile = argv[++i];
     } else if (arg === "--resolve-session" && i + 1 < argv.length) {
       result.resolveSession = argv[++i];
+    } else if (arg === "--approval-mode" && i + 1 < argv.length) {
+      result.approvalMode = argv[++i];
     } else if (arg === "--allow-home") {
       result.allowHome = true;
     } else {
@@ -58,7 +70,7 @@ function parseArgs(argv: string[]): CliArgs {
 
 class StatusSpinner {
   private readonly enabled: boolean;
-  private timer: NodeJS.Timeout | null = null;
+  private timer: ReturnType<typeof setInterval> | undefined;
   private frame = 0;
   private label = "Working...";
   private italic = false;
@@ -94,10 +106,8 @@ class StatusSpinner {
   }
 
   stop(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
+    clearInterval(this.timer);
+    this.timer = undefined;
     if (this.enabled && this.active) {
       process.stderr.write("\r\x1b[2K");
     }
@@ -133,6 +143,20 @@ function summarizeToolArgs(toolName: string, args: unknown): string {
   return toolName === "bash" ? "" : "";
 }
 
+function formatStateModel(data: Record<string, unknown>): string | undefined {
+  const modelObj = data.model as Record<string, unknown> | undefined;
+  if (!modelObj || typeof modelObj.id !== "string" || !modelObj.id) return undefined;
+  const base =
+    typeof modelObj.provider === "string" && modelObj.provider
+      ? `${modelObj.provider}/${modelObj.id}`
+      : modelObj.id;
+  const thinking =
+    (typeof data.configuredThinkingLevel === "string" && data.configuredThinkingLevel) ||
+    (typeof data.thinkingLevel === "string" && data.thinkingLevel) ||
+    "";
+  return thinking && !base.includes(":") ? `${base}:${thinking}` : base;
+}
+
 async function run(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
 
@@ -155,7 +179,7 @@ async function run(): Promise<number> {
     return 0;
   }
 
-  const ompCmd = ["omp", "-p", "--mode", "json"];
+  const ompCmd = ["omp", "--mode", "rpc"];
   if (args.sessionId) {
     ompCmd.push("--resume", args.sessionId);
   }
@@ -167,7 +191,14 @@ async function run(): Promise<number> {
   if (args.allowHome || process.env.OMP_ZSH_ALLOW_HOME === "1") {
     ompCmd.push("--allow-home");
   }
-  ompCmd.push("--", args.prompt);
+  const approvalMode = args.approvalMode || process.env.OMP_ZSH_APPROVAL_MODE?.trim();
+  if (approvalMode) {
+    ompCmd.push("--approval-mode", approvalMode);
+  }
+  if (process.env[ENV_TERM_COMMANDS]) {
+    const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
+    ompCmd.push("-e", extPath);
+  }
 
   const isStdoutTTY = Boolean(process.stdout.isTTY);
   const isStderrTTY = Boolean(process.stderr.isTTY);
@@ -175,23 +206,66 @@ async function run(): Promise<number> {
 
   const spinner = new StatusSpinner(isStderrTTY);
   const renderer = new StreamingMarkdownRenderer({ isTTY: isStdoutTTY });
+  const decoder = new RpcFrameDecoder();
 
   let capturedSessionId: string | undefined = args.sessionId;
+  let capturedSessionFile: string | undefined;
   let capturedModel: string | undefined;
   let emittedText = false;
+  let printedError = false;
   let thinkingLineBuf = "";
   let inThinkingStream = false;
   let interrupted = false;
+  let sigintCount = 0;
+  let promptDone = false;
+  let stateRequested = false;
+  let stdinClosed = false;
+  let promptExitCode = 0;
+  let closeSafetyTimer: ReturnType<typeof setTimeout> | undefined;
+  let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const activeUiAborts = new Map<string, AbortController>();
+  let uiChain: Promise<void> = Promise.resolve();
 
   const proc = Bun.spawn(ompCmd, {
-    stdin: "ignore",
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
 
+  const sendFrame = (frame: Record<string, unknown>) => {
+    if (stdinClosed) return;
+    try {
+      proc.stdin.write(`${JSON.stringify(frame)}\n`);
+    } catch {
+      stdinClosed = true;
+    }
+  };
+
+  const closeStdin = () => {
+    clearTimeout(closeSafetyTimer);
+    closeSafetyTimer = undefined;
+    if (stdinClosed) return;
+    stdinClosed = true;
+    try {
+      proc.stdin.end();
+    } catch {
+      // ignore if already closed
+    }
+  };
+
+  const requestFinalState = () => {
+    if (stateRequested) return;
+    stateRequested = true;
+    sendFrame({ id: "state-final", type: "get_state" });
+    closeSafetyTimer = setTimeout(() => {
+      closeStdin();
+    }, 3000);
+  };
+
   const persistState = () => {
     if (!args.stateFile || !capturedSessionId) return;
-    const sessionFile = findSessionFile(capturedSessionId) || undefined;
+    const sessionFile = capturedSessionFile || findSessionFile(capturedSessionId) || undefined;
     const modelFromFile = sessionFile ? readSessionModel(sessionFile) : null;
     writeStateFile(args.stateFile, {
       sessionId: capturedSessionId,
@@ -201,19 +275,38 @@ async function run(): Promise<number> {
   };
 
   const onSigint = () => {
+    sigintCount++;
     interrupted = true;
     spinner.stop();
-    try {
-      proc.kill("SIGINT");
-    } catch {
-      // ignore if already exited
+    for (const ctrl of activeUiAborts.values()) {
+      ctrl.abort();
+    }
+    activeUiAborts.clear();
+
+    if (sigintCount === 1 && !stdinClosed) {
+      sendFrame({ id: "abort-1", type: "abort" });
+      forceKillTimer = setTimeout(() => {
+        closeStdin();
+        try {
+          proc.kill("SIGINT");
+        } catch {
+          // ignore
+        }
+      }, 2000);
+    } else {
+      closeStdin();
+      try {
+        proc.kill("SIGINT");
+      } catch {
+        // ignore if already exited
+      }
     }
   };
   process.on("SIGINT", onSigint);
 
   spinner.start("Working...");
 
-  // Collect stderr in background in case omp fails outside JSON
+  // Collect stderr in background in case omp fails outside RPC JSON
   const stderrChunks: string[] = [];
   const stderrPromise = (async () => {
     const reader = proc.stderr.getReader();
@@ -227,6 +320,163 @@ async function run(): Promise<number> {
 
   const handleJsonEvent = (obj: Record<string, unknown>) => {
     const type = obj.type;
+
+    if (type === "ready") {
+      const supported = Array.isArray(obj.supportedProtocolVersions)
+        ? obj.supportedProtocolVersions
+        : [];
+      if (supported.includes(2)) {
+        sendFrame({ id: "proto-1", type: "negotiate_protocol", protocolVersion: 2 });
+      }
+      const { message, images } = extractPromptImages(args.prompt);
+      const promptCmd: Record<string, unknown> = {
+        id: "prompt-1",
+        type: "prompt",
+        message,
+      };
+      if (images.length > 0) {
+        promptCmd.images = images;
+      }
+      sendFrame(promptCmd);
+      return;
+    }
+
+    if (type === "response") {
+      const id = obj.id;
+      if (id === "prompt-1") {
+        if (obj.success === false) {
+          spinner.stop();
+          const msg = typeof obj.error === "string" && obj.error ? obj.error : "Prompt failed";
+          process.stderr.write(`${RED}${msg}${RESET}\n`);
+          printedError = true;
+          promptExitCode = 1;
+          promptDone = true;
+          requestFinalState();
+        } else {
+          const data = obj.data as Record<string, unknown> | undefined;
+          if (data && data.agentInvoked === false) {
+            promptDone = true;
+            requestFinalState();
+          }
+        }
+        return;
+      }
+      if (id === "state-final") {
+        if (obj.success === true && obj.data && typeof obj.data === "object") {
+          const data = obj.data as Record<string, unknown>;
+          if (typeof data.sessionId === "string" && data.sessionId) {
+            capturedSessionId = data.sessionId;
+          }
+          if (typeof data.sessionFile === "string" && data.sessionFile) {
+            capturedSessionFile = data.sessionFile;
+          }
+          const stateModel = formatStateModel(data);
+          if (stateModel) {
+            capturedModel = stateModel;
+          }
+        }
+        closeStdin();
+        return;
+      }
+      return;
+    }
+
+    if (type === "prompt_result") {
+      if (obj.id && obj.id !== "prompt-1") return;
+      promptDone = true;
+      spinner.stop();
+      if (obj.status === "error") {
+        promptExitCode = 1;
+        if (!printedError && typeof obj.error === "string" && obj.error) {
+          const flushed = renderer.flush();
+          if (flushed) {
+            process.stdout.write(flushed);
+            emittedText = true;
+          }
+          process.stderr.write(`${RED}${obj.error}${RESET}\n`);
+          printedError = true;
+        }
+      } else if (obj.status === "aborted") {
+        promptExitCode = 130;
+      }
+      if (obj.sessionSettled !== false) {
+        requestFinalState();
+      }
+      return;
+    }
+
+    if (type === "session_settled") {
+      if (promptDone) {
+        requestFinalState();
+      }
+      return;
+    }
+
+    if (type === "command_output") {
+      const text =
+        typeof obj.output === "string"
+          ? obj.output
+          : typeof obj.text === "string"
+            ? obj.text
+            : typeof obj.content === "string"
+              ? obj.content
+              : "";
+      if (text) {
+        spinner.stop();
+        const flushed = renderer.flush();
+        if (flushed) process.stdout.write(flushed);
+        process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
+        emittedText = true;
+      }
+      return;
+    }
+
+    if (type === "extension_ui_request") {
+      const req = obj as unknown as RpcExtensionUIRequest;
+      if (req.method === "cancel") {
+        if (typeof req.targetId === "string") {
+          const ctrl = activeUiAborts.get(req.targetId);
+          if (ctrl) {
+            ctrl.abort();
+            activeUiAborts.delete(req.targetId);
+          }
+        }
+        return;
+      }
+
+      if (isFireAndForgetUiMethod(req.method)) {
+        void handleExtensionUiRequest(req);
+        return;
+      }
+
+      const ctrl = new AbortController();
+      activeUiAborts.set(req.id, ctrl);
+
+      uiChain = uiChain.then(async () => {
+        if (ctrl.signal.aborted || stdinClosed) {
+          activeUiAborts.delete(req.id);
+          return;
+        }
+        spinner.stop();
+        const flushed = renderer.flush();
+        if (flushed) {
+          process.stdout.write(flushed);
+          emittedText = true;
+        }
+        try {
+          const resp = await handleExtensionUiRequest(req, { signal: ctrl.signal });
+          if (resp && !stdinClosed && !ctrl.signal.aborted) {
+            sendFrame(resp as unknown as Record<string, unknown>);
+          }
+        } finally {
+          activeUiAborts.delete(req.id);
+          if (!promptDone && !interrupted && !stdinClosed) {
+            spinner.start("Working...");
+          }
+        }
+      });
+      return;
+    }
 
     if (type === "session" && typeof obj.id === "string") {
       capturedSessionId = obj.id;
@@ -247,6 +497,7 @@ async function run(): Promise<number> {
           const flushed = renderer.flush();
           if (flushed) process.stdout.write(flushed);
           process.stderr.write(`${RED}${msg.errorMessage}${RESET}\n`);
+          printedError = true;
         }
       }
       return;
@@ -272,7 +523,6 @@ async function run(): Promise<number> {
         } else {
           thinkingLineBuf += ev.delta;
           const lines = thinkingLineBuf.split("\n");
-          // Pick the latest non-empty line as a compact greyed-out preview
           for (let i = lines.length - 1; i >= 0; i--) {
             const candidate = lines[i].replace(/\*\*/g, "").trim();
             if (candidate.length >= 4) {
@@ -346,6 +596,17 @@ async function run(): Promise<number> {
     }
   };
 
+  const processLine = (line: string) => {
+    if (!line.startsWith("{")) return;
+    try {
+      const raw = JSON.parse(line) as Record<string, unknown>;
+      const frame = decoder.push(raw);
+      if (frame) handleJsonEvent(frame);
+    } catch {
+      // ignore non-JSON or malformed frame line
+    }
+  };
+
   // Stream stdout NDJSON lines
   const stdoutReader = proc.stdout.getReader();
   const dec = new TextDecoder();
@@ -362,23 +623,21 @@ async function run(): Promise<number> {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        if (line.startsWith("{")) {
-          try {
-            handleJsonEvent(JSON.parse(line));
-          } catch {
-            // ignore non-JSON debug line
-          }
-        }
+        processLine(line);
       }
     }
-    if (buf.trim().startsWith("{")) {
-      try {
-        handleJsonEvent(JSON.parse(buf.trim()));
-      } catch {
-        // ignore
-      }
+    if (buf.trim()) {
+      processLine(buf.trim());
     }
   } finally {
+    clearTimeout(closeSafetyTimer);
+    clearTimeout(forceKillTimer);
+    for (const ctrl of activeUiAborts.values()) {
+      ctrl.abort();
+    }
+    activeUiAborts.clear();
+    await uiChain;
+    closeStdin();
     spinner.stop();
     process.off("SIGINT", onSigint);
   }
@@ -397,14 +656,14 @@ async function run(): Promise<number> {
     return 130;
   }
 
-  if (exitCode !== 0 && !emittedText) {
+  if ((promptExitCode !== 0 || exitCode !== 0) && !emittedText && !printedError) {
     const errText = stderrChunks.join("").trim();
     if (errText) {
       process.stderr.write(`${RED}${errText}${RESET}\n`);
     }
   }
 
-  return exitCode;
+  return promptExitCode !== 0 ? promptExitCode : exitCode;
 }
 
 const code = await run();
