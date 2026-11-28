@@ -40,6 +40,10 @@ omp-zsh uninstall         # clean removal
 |---|---|
 | `: <prompt>` / `:ask <prompt>` | Send prompt inline (or read-only Q&A via `:ask` / `:sage`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
 | `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
+| `:ok [extra]` | Tell `omp` to go ahead with its proposed changes |
+| `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
+| `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
+| `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
 | `:model` / `:cm [--project]` | Switch shell model (`:model`), persist global/project default (`:changemodel`/`:cm`), or set effort (`:effort`) |
 | `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell command trace) |
@@ -47,6 +51,8 @@ omp-zsh uninstall         # clean removal
 | `:copy` / `:dump` / `:export` / `:share` | Extract replies/code/cmds/links/artifacts, print Markdown, export HTML, or share |
 | `:tools` / `:login` / `:logout` / `:usage` / `:stats` / `:commit` | Inspect active tools, manage provider auth, view usage/stats, or generate commits |
 | `:tui` / `:doctor` / `:status` / `:help` | Open current session in `omp` TUI, check dependencies, inspect shell state, or show help |
+
+Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/aider.ts` handles check detection, failure formatting, and clipboard access.
 
 Both `:<cmd>` and `:/<cmd>` work for meta-commands. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
 

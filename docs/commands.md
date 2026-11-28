@@ -17,11 +17,29 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:suggest <desc>` *(alias `:?`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
 | `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
+| `:ok [extra]` | Send `Ok, please go ahead and make those changes.` as an inline prompt. Appends `[extra]` after a space when provided. |
+| `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/init`, `/review`, `/green`, `/ratchet`, `/skill:<name>`, custom `.omp/commands/*.md`) through to the active session. |
 | `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
 | `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
 
 **Interactive approvals:** When a tool requires approval (`always-ask`, `always-ask-cached`, `write`, `tools.restrictedFolders`, critical `bash` overrides), `omp-zsh` renders the approval prompt directly on `/dev/tty` with arrow-key selection (`↑`/`↓`/`j`/`k`), `Enter` confirm, `Esc`/`Ctrl-C` cancel, and optional editor input.
+
+**Clipboard support:** `:paste` uses `powershell.exe` on WSL, `wl-paste` on Wayland, `xclip` or `xsel` on X11, and `pngpaste`, `osascript`, or `pbpaste` on macOS, depending on what is installed. Supported images (PNG, JPEG, WebP, GIF) are attached from a temporary file that is removed after the turn. If no image is available, clipboard text is sent instead. An empty or unavailable clipboard reports an error without starting a turn.
+
+---
+
+## Local Checks & Session Commands
+
+| Command | Action |
+|---|---|
+| `:test [cmd]` | Run a test command locally and stream its combined stdout and stderr. |
+| `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
+| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>`, `:! <cmd>`, and `:/!<cmd>`. |
+
+For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/aider.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
+
+`:run` requires an active session and asks for `[Y/n]` confirmation in a terminal. Use `-y` or `--yes` to skip confirmation; non-interactive calls also skip it. Output is recorded in the session as a native `bashExecution` entry. Use `--no-context` or `--exclude` to keep it out of future model context. Before the command, `--` ends option parsing; flags after the command name are passed to that command. The command's exit status is returned, or `130` on cancellation and `124` on timeout.
 
 ---
 

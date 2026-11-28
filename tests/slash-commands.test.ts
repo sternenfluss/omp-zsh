@@ -7,6 +7,7 @@ import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
   extractToolParameters,
+  formatBashExecutionFooter,
   formatBtwHistory,
   formatBtwList,
   formatBtwThread,
@@ -23,6 +24,7 @@ import {
   normalizeLogoutAccounts,
   parseBtwInvocation,
   parseMountedCommandDocs,
+  parseRunArgs,
   parseToolsCommandOutput,
   resolveBtwRecord,
   sortLoginProviders,
@@ -36,6 +38,53 @@ import {
   loadPinnedSessionIds,
   setSessionPinned,
 } from "../src/session.ts";
+
+describe("Bash RPC helpers", () => {
+  test("parseRunArgs stops at the command and preserves its flags and spelling", () => {
+    expect(parseRunArgs(["pwd"])).toEqual({ yes: false, exclude: false, command: "pwd" });
+    expect(parseRunArgs(["ls", "-la"])).toEqual({ yes: false, exclude: false, command: "ls -la" });
+    expect(parseRunArgs(["git log -n 5 --yes"])).toEqual({ yes: false, exclude: false, command: "git log -n 5 --yes" });
+    expect(parseRunArgs([" -e\tfoo  "])).toEqual({ yes: false, exclude: false, command: "-e\tfoo" });
+  });
+
+  test("parseRunArgs consumes only leading runner flags from raw and split input", () => {
+    expect(parseRunArgs(["-y ls -la"])).toEqual({ yes: true, exclude: false, command: "ls -la" });
+    expect(parseRunArgs(["--no-context git status"])).toEqual({ yes: false, exclude: true, command: "git status" });
+    const expected = { yes: true, exclude: true, command: "printf  '%s' 'a b'" };
+    expect(parseRunArgs(["  --yes\t--no-context  printf  '%s' 'a b'  "])).toEqual(expected);
+    expect(parseRunArgs(["--exclude", "--yes", "printf", " '%s' 'a b'"])).toEqual(expected);
+  });
+
+  test("parseRunArgs honors the delimiter and handles missing commands", () => {
+    expect(parseRunArgs(["--", "--yes", "ls"])).toEqual({ yes: false, exclude: false, command: "--yes ls" });
+    expect(parseRunArgs(["-y --\t--exclude ls"])).toEqual({ yes: true, exclude: false, command: "--exclude ls" });
+    expect(parseRunArgs([])).toEqual({ yes: false, exclude: false, command: "" });
+    expect(parseRunArgs(["  \t "])).toEqual({ yes: false, exclude: false, command: "" });
+    expect(parseRunArgs(["--yes --no-context -- "])).toEqual({ yes: true, exclude: true, command: "" });
+  });
+
+  test("formatBashExecutionFooter reports success, line counts, and context exclusion", () => {
+    expect(formatBashExecutionFooter({ exitCode: 0, totalLines: 12, outputLines: 2 }, true, false))
+      .toBe("✓ Added output to session context (exit 0, 12 lines)");
+    expect(formatBashExecutionFooter({ exitCode: 0, outputLines: 1 }, true, false))
+      .toBe("✓ Added output to session context (exit 0, 1 line)");
+    expect(formatBashExecutionFooter({ exitCode: 0 }, false, false))
+      .toBe("✓ Executed without adding to context (exit 0)");
+    expect(formatBashExecutionFooter({}, false))
+      .toBe("\x1b[2;38;5;245m✓ Executed without adding to context\x1b[0m");
+  });
+
+  test("formatBashExecutionFooter reports failures, truncation, cancellation, and timeout", () => {
+    expect(formatBashExecutionFooter({ exitCode: 1, totalLines: 45, truncated: true, artifactId: "abc" }, true, false))
+      .toBe("✗ Command exited 1 — output added to session context (45 lines, truncated, artifact abc)");
+    expect(formatBashExecutionFooter({ exitCode: 2 }, false, false))
+      .toBe("✗ Command exited 2 — output not added to context");
+    expect(formatBashExecutionFooter({ cancelled: true, exitCode: 1 }, true, false))
+      .toBe("✗ Command cancelled — output added to session context");
+    expect(formatBashExecutionFooter({ timedOut: true, exitCode: 1 }, false, false))
+      .toBe("✗ Command timed out — output not added to context");
+  });
+});
 
 describe("Wave 1 slash command helpers", () => {
   test("pins and unpins sessions in omp-compatible session-pins.json and sorts pinned sessions first", () => {

@@ -57,6 +57,11 @@ _omp_zsh_print_help() {
   print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?)"
   print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
   print -r -- "  :retry                Retry the last turn in the active session (alias: :r)"
+  print -r -- "  :ok [extra]           Send a quick go-ahead prompt"
+  print -r -- "  :test [cmd]           Run tests locally; send failures to omp"
+  print -r -- "  :lint [cmd]           Run lint locally; send failures to omp"
+  print -r -- "  :run [-y] [--no-context] <cmd>  Run in the active session without a model turn (alias: :!<cmd>)"
+  print -r -- "  :paste [prompt]       Send clipboard image or text with an optional prompt"
   print -r -- "  :model                Interactive model picker (fzf: Enter select, Ctrl-T +effort, Ctrl-A all)"
   print -r -- "  :model <spec|query>   Switch model (provider/model[:effort], :effort shorthand, or search)"
   print -r -- "  :model list [query]   List configured models (add --all for full catalog; alias: :models)"
@@ -835,6 +840,35 @@ _omp_zsh_run_prompt() {
   return $rc
 }
 
+_omp_zsh_run_check_cmd() {
+  setopt localoptions no_pipefail 2>/dev/null
+  local kind="$1" cmd="$2" tmp_out rc
+  if [[ -z "$cmd" ]]; then
+    if ! cmd=$(bun "${_OMP_ZSH_DIR}/src/aider.ts" "detect-${kind}" --cwd "$PWD") || [[ -z "$cmd" ]]; then
+      _omp_zsh_err "Usage: :${kind} <command> (or set OMP_ZSH_${kind:u}_CMD)"
+      return 1
+    fi
+  fi
+
+  tmp_out=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-${kind}.XXXXXX") || return 1
+  _omp_zsh_dim "Running ${kind}: ${cmd}"
+  { eval "$cmd" 2>&1; } | tee -- "$tmp_out"
+  rc=${pipestatus[1]}
+
+  if (( rc == 0 )); then
+    rm -f -- "$tmp_out"
+    print -P "%F{green}✓%f %F{245}${kind:u} passed (0 tokens used)%f"
+    return 0
+  fi
+
+  _omp_zsh_dim "✗ ${(C)kind} failed (exit ${rc}) — sending output to omp…"
+  local fix_prompt format_rc=0
+  fix_prompt=$(bun "${_OMP_ZSH_DIR}/src/aider.ts" format-failure --kind "$kind" --cmd "$cmd" --exit "$rc" --cwd "$PWD" --output-file "$tmp_out") || format_rc=$?
+  rm -f -- "$tmp_out"
+  (( format_rc == 0 )) || return $format_rc
+  _omp_zsh_run_prompt -- "$fix_prompt"
+}
+
 _omp_zsh_dispatch() {
   local raw="$1"
   local body="${raw#:}"
@@ -842,11 +876,19 @@ _omp_zsh_dispatch() {
   # Meta-commands come directly after `:` (`:new`, `:model`; `:/new` alias also supported).
   # Chat prompts start with at least one space after `:` (`: explain this`, `: /review`).
   if [[ -n "$body" && "$body" != [[:space:]]* ]]; then
-    local raw_cmd="${body%%[[:space:]]*}"
+    local cmd_body="${body#/}" raw_cmd arg
+    if [[ "$cmd_body" == '!'* ]]; then
+      raw_cmd="!"
+      arg="${cmd_body#!}"
+    else
+      raw_cmd="${body%%[[:space:]]*}"
+      arg="${body#"$raw_cmd"}"
+    fi
     local cmd="${raw_cmd#/}"
-    local arg="${body#"$raw_cmd"}"
     arg="${arg#"${arg%%[![:space:]]*}"}"
-    arg="${arg%"${arg##*[![:space:]]}"}"
+    if [[ "$cmd" != (run|'!'|test|lint) ]]; then
+      arg="${arg%"${arg##*[![:space:]]}"}"
+    fi
 
     local cli="${_OMP_ZSH_DIR}/src/cli.ts"
     local state_file rc current
@@ -1284,6 +1326,51 @@ _omp_zsh_dispatch() {
         _omp_zsh_run_prompt --no-term-context "/retry"
         return $?
         ;;
+      ok)
+        local ok_prompt="Ok, please go ahead and make those changes."
+        [[ -n "$arg" ]] && ok_prompt="${ok_prompt} ${arg}"
+        _omp_zsh_run_prompt -- "$ok_prompt"
+        return $?
+        ;;
+      test|lint)
+        _omp_zsh_run_check_cmd "$cmd" "$arg"
+        return $?
+        ;;
+      run|'!')
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_err "Usage: :run [-y] [--no-context] <command> (alias: :!<command>)"
+          return 1
+        fi
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
+          return 1
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" bash --session "$OMP_ZSH_SESSION_ID" -- "$arg"
+        return $?
+        ;;
+      paste)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-paste.XXXXXX") || return 1
+        local -a paste_args=(paste --state-file "$state_file")
+        [[ -n "$arg" ]] && paste_args+=(-- "$arg")
+        rc=0
+        bun "${_OMP_ZSH_DIR}/src/aider.ts" "${paste_args[@]}" || rc=$?
+        if (( rc != 0 )); then
+          rm -f -- "$state_file"
+          return $rc
+        fi
+        local OMP_ZSH_PASTE_PROMPT="" OMP_ZSH_PASTE_CLEANUP="" OMP_ZSH_PASTE_SUMMARY=""
+        [[ -s "$state_file" ]] && source "$state_file"
+        rm -f -- "$state_file"
+        if [[ -z "$OMP_ZSH_PASTE_PROMPT" ]]; then
+          [[ -n "$OMP_ZSH_PASTE_CLEANUP" ]] && rm -f -- "$OMP_ZSH_PASTE_CLEANUP"
+          return 1
+        fi
+        [[ -n "$OMP_ZSH_PASTE_SUMMARY" ]] && _omp_zsh_dim "${OMP_ZSH_PASTE_SUMMARY} → sending to omp…"
+        _omp_zsh_run_prompt -- "$OMP_ZSH_PASTE_PROMPT" || rc=$?
+        [[ -n "$OMP_ZSH_PASTE_CLEANUP" ]] && rm -f -- "$OMP_ZSH_PASTE_CLEANUP"
+        return $rc
+        ;;
       doctor)
         "${_OMP_ZSH_DIR}/bin/omp-zsh" doctor
         return $?
@@ -1470,6 +1557,11 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?)'
   print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
   print -r -- $'retry\tRetry the last turn in the active session (alias: :r)'
+  print -r -- $'ok\tSend a quick go-ahead prompt'
+  print -r -- $'test\tRun tests locally; send failures to omp'
+  print -r -- $'lint\tRun lint locally; send failures to omp'
+  print -r -- $'run\tRun in the active session without a model turn (alias: :!)'
+  print -r -- $'paste\tSend clipboard image or text with an optional prompt'
   print -r -- $'model\tSwitch model or open interactive model picker'
   print -r -- $'models\tList configured models (add --all for full catalog)'
   print -r -- $'changemodel\tPersist default model globally or per-project (alias: :cm)'
@@ -1706,20 +1798,25 @@ _omp_zsh_highlight_paint() {
   _omp_zsh_hl_add 0 1 omp-prefix
   (( len > 1 )) || return
 
-  local -i i j tok_start tok_end arg_idx colon_pos
+  local -i i j tok_start tok_end arg_idx colon_pos run_options=1
   local cmd norm_cmd token base effort ch
 
   # 1. Meta-commands (`:<cmd>` or `:/<cmd>`, no space after `:`)
   if [[ "${buf[2]}" != [[:space:]] ]]; then
     i=2
-    while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
+    [[ "${buf[i]}" == '/' ]] && (( i++ ))
+    if [[ "${buf[i]}" == '!' ]]; then
       (( i++ ))
-    done
+    else
+      while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
+        (( i++ ))
+      done
+    fi
     # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|tools|login|logout)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|effort|compact|handoff|shake|clear|rename|fork|btw|copy|export|share|dump|context|usage|stats|commit|pin|unpin|ctx|status|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|tools|login|logout|ok|test|lint|run|'!'|paste)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -1728,7 +1825,7 @@ _omp_zsh_highlight_paint() {
     esac
 
     case "$norm_cmd" in
-      ask|sage|suggest|'?'|edit|ed)
+      ask|sage|suggest|'?'|edit|ed|ok|paste)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -1750,7 +1847,15 @@ _omp_zsh_highlight_paint() {
       token="${buf[i,j-1]}"
       (( arg_idx++ ))
 
-      if [[ "$norm_cmd" == (model|models|changemodel|cm) ]]; then
+      if [[ "$norm_cmd" == (run|'!') ]]; then
+        if (( run_options )) && [[ "$token" == (-y|--yes|--no-context|--exclude|--) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+          [[ "$token" == -- ]] && run_options=0
+        else
+          run_options=0
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (model|models|changemodel|cm) ]]; then
         if [[ "$token" == (--all|-a) ]] || { [[ "$norm_cmd" == (changemodel|cm) ]] && [[ "$token" == (--project|-p) ]]; }; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         elif [[ "$token" == (list|ls|find|search|reset|default) ]]; then

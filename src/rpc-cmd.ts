@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
@@ -150,6 +150,83 @@ export function formatContextReport(
   }
 
   return lines.join("\n") + "\n";
+}
+
+export function parseRunArgs(argv: string[]): { yes: boolean; exclude: boolean; command: string } {
+  const input = argv.join(" ").trim();
+  const tokens = /\S+\s*/y;
+  let yes = false;
+  let exclude = false;
+  let offset = 0;
+  for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
+    switch (match[0].trimEnd()) {
+      case "-y":
+      case "--yes":
+        yes = true;
+        break;
+      case "--no-context":
+      case "--exclude":
+        exclude = true;
+        break;
+      case "--":
+        return { yes, exclude, command: input.slice(tokens.lastIndex) };
+      default:
+        return { yes, exclude, command: input.slice(offset) };
+    }
+    offset = tokens.lastIndex;
+  }
+  return { yes, exclude, command: "" };
+}
+
+export function formatBashExecutionFooter(
+  res: Record<string, unknown>,
+  includedInContext: boolean,
+  useColor = true,
+): string {
+  const exitCode = typeof res.exitCode === "number" ? res.exitCode : undefined;
+  const status = res.cancelled === true
+    ? "Command cancelled"
+    : res.timedOut === true
+      ? "Command timed out"
+      : exitCode !== undefined && exitCode !== 0
+        ? `Command exited ${exitCode}`
+        : undefined;
+  const details: string[] = [];
+  if (!status && exitCode !== undefined) details.push(`exit ${exitCode}`);
+  const lines = typeof res.totalLines === "number" ? res.totalLines : res.outputLines;
+  if (typeof lines === "number") details.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+  if (res.truncated === true) details.push("truncated");
+  if (typeof res.artifactId === "string" && res.artifactId) details.push(`artifact ${res.artifactId}`);
+
+  const summary = status
+    ? `${status} — ${includedInContext ? "output added to session context" : "output not added to context"}`
+    : includedInContext ? "Added output to session context" : "Executed without adding to context";
+  const footer = `${status ? "✗" : "✓"} ${summary}${details.length ? ` (${details.join(", ")})` : ""}`;
+  return useColor ? `${DIM}${footer}${RESET}` : footer;
+}
+
+function confirmBashInjection(command: string): boolean {
+  let fdIn: number | undefined;
+  let fdOut: number | undefined;
+  try {
+    try {
+      fdIn = openSync("/dev/tty", "r");
+      fdOut = openSync("/dev/tty", "w");
+    } catch {
+      return true;
+    }
+    writeSync(fdOut, `${DIM}Run and add output to session context?${RESET} ${CYAN}${command}${RESET} ${DIM}[Y/n]${RESET} `);
+    const bytes: number[] = [];
+    const buf = Buffer.alloc(1);
+    while (readSync(fdIn, buf, 0, 1, null) > 0 && buf[0] !== 0x0a && buf[0] !== 0x0d) {
+      bytes.push(buf[0]);
+    }
+    const answer = Buffer.from(bytes).toString("utf8").trim().toLowerCase();
+    return answer === "" || answer === "y" || answer === "yes";
+  } finally {
+    if (fdOut !== undefined) closeSync(fdOut);
+    if (fdIn !== undefined) closeSync(fdIn);
+  }
 }
 
 export interface BtwHistoryTurn {
@@ -1733,7 +1810,7 @@ async function main(): Promise<number> {
   const { sub, sessionId, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout> [--session <id>] [-- args...]${RESET}\n`,
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|btw|context|export-themes|tools|login|logout|bash> [--session <id>] [-- args...]${RESET}\n`,
     );
     return 1;
   }
@@ -1802,6 +1879,12 @@ async function main(): Promise<number> {
     }
   }
 
+  const run = sub === "bash" ? parseRunArgs(rest) : undefined;
+  if (run && !run.command) {
+    process.stderr.write(`${RED}Usage: :run [-y] [--no-context] <command> (alias: :!<command>)${RESET}\n`);
+    return 1;
+  }
+
   const sessionOptional = sub === "tools" || sub === "login" || sub === "logout";
   if (!sessionOptional && !sessionId) {
     process.stderr.write(`${RED}No active session in this shell. Start a session or :resume one first.${RESET}\n`);
@@ -1810,6 +1893,12 @@ async function main(): Promise<number> {
 
   let rpc: RpcSessionHandle | null = null;
   try {
+    if (run && !run.yes && !run.exclude && process.stdin.isTTY && process.stdout.isTTY &&
+        !confirmBashInjection(run.command)) {
+      process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
+      return 0;
+    }
+
     const rpcOpts: OpenRpcSessionOptions =
       sub === "login" || sub === "logout"
         ? { noSession: true }
@@ -1831,6 +1920,23 @@ async function main(): Promise<number> {
     }
     if (showSpinner) process.stderr.write("\r\x1b[2K");
     switch (sub) {
+      case "bash": {
+        const { command, exclude } = run!;
+        const resp = await rpc.request({ type: "bash", command, excludeFromContext: exclude }, 300_000);
+        if (!resp.success) {
+          process.stderr.write(`${RED}${resp.error || "Command execution failed"}${RESET}\n`);
+          return 1;
+        }
+        const data = (resp.data || {}) as Record<string, unknown>;
+        if (typeof data.output === "string" && data.output.length > 0) {
+          process.stdout.write(data.output);
+          if (!data.output.endsWith("\n")) process.stdout.write("\n");
+        }
+        process.stderr.write(`${formatBashExecutionFooter(data, !exclude, Boolean(process.stderr.isTTY))}\n`);
+        if (data.cancelled === true) return 130;
+        if (data.timedOut === true) return 124;
+        return typeof data.exitCode === "number" ? data.exitCode : 0;
+      }
       case "compact": {
         const cmd = buildCompactRpcCommand(rest);
         if (cmd.type === "prompt") {
