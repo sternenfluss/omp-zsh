@@ -8,7 +8,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
 - **Interactive pickers & slash commands:** Fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`), and copyable artifacts (`:copy`) via `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
 - **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
-- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, and a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`).
+- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus an optional top-line todo progress badge (`π ☐ 1/3` colored / `π ✓ 3/3` muted via `[custom.omp_todo]`).
 
 ## Documentation
 - [**Inline Command Reference**](docs/commands.md) — every `:` command, aliases, flags, and `fzf` keybindings
@@ -25,13 +25,13 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
 exec zsh
 ```
-This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` to `~/.config/starship.toml` if present.
+This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 0.5.4`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 0.5.5`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 0.5.4)
+omp-zsh update            # update in place (--check, --version 0.5.5)
 omp-zsh uninstall         # clean removal
 ```
 
@@ -40,7 +40,7 @@ omp-zsh uninstall         # clean removal
 |---|---|
 | `: <prompt>` / `:ask <prompt>` | Send prompt inline (or read-only Q&A via `:ask` / `:sage`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
 | `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
-| `:ok [extra]` | Tell `omp` to go ahead with its proposed changes |
+| `:ok [extra]` / `:init` / `:green` | Quick go-ahead (`:ok`), generate `AGENTS.md` (`:init`), or iterate on CI failures (`:green`) |
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
@@ -49,8 +49,8 @@ omp-zsh uninstall         # clean removal
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
 | `:btw` / `:todo` | Off-transcript side questions (`:btw`) and interactive `fzf` session task board (`:todo`) |
 | `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |
-| `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:memory` | Interactive `fzf` browsers for tools, SSH hosts, plugins, and skills; RPC management for MCP, memory, `:forget-approvals`, `:changelog`/`:news` |
-| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` / `:status` | Manage provider auth, view usage/stats, generate commits, open `:tui`, or inspect session/model/tier/dirs status |
+| `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:status` | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`) |
+| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui`, or inspect shell session/model/tier/dirs/todos (`:info` / `:session info`) |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
@@ -60,3 +60,6 @@ Both `:<cmd>` and `:/<cmd>` work for meta-commands. Prefix with a leading space 
 ```sh
 bun test
 ```
+
+## License
+Licensed under the [MIT License](LICENSE).

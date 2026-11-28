@@ -8,13 +8,15 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { FZF_BASE_ARGS, canUseInteractiveFzf, runFzf, shQuote } from "./fzf.ts";
 import { splitModelSpec } from "./models.ts";
 import { getAgentDir, readSessionSummary, resolveConfigPath } from "./session.ts";
@@ -507,15 +509,290 @@ export function parseSkillListJson(raw: string): SkillEntry[] {
   return entries;
 }
 
+interface DiscoveryOptions {
+  agentDir?: string;
+  home?: string;
+}
+
+function discoveryPaths(cwd: string, opts: DiscoveryOptions) {
+  const home = opts.home ?? homedir();
+  const agentDir = opts.agentDir ?? (opts.home ? join(home, ".omp", "agent") : getAgentDir());
+  const roots: { path: string; scope: "project" | "user" }[] = [
+    ...[".omp", ".claude", ".agents"].map((dir) => ({ path: resolve(cwd, dir), scope: "project" as const })),
+    ...[agentDir, join(home, ".claude"), join(home, ".agents")]
+      .map((path) => ({ path: resolve(path), scope: "user" as const })),
+  ];
+  return { agentDir, roots };
+}
+
+function children(path: string): string[] {
+  try {
+    return readdirSync(path).sort().map((name) => join(path, name));
+  } catch {
+    return [];
+  }
+}
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function readDocument(path: string): { metadata: Dict; body: string } {
+  let body: string;
+  try {
+    body = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+  } catch {
+    return { metadata: {}, body: "" };
+  }
+  const frontmatter = body.match(/^---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)(?:\r?\n|$)/);
+  if (!frontmatter) return { metadata: {}, body };
+  body = body.slice(frontmatter[0].length);
+  try {
+    return { metadata: record(Bun.YAML.parse(frontmatter[1])) ?? {}, body };
+  } catch {
+    return { metadata: {}, body };
+  }
+}
+
+function fileSnippet(path: string | undefined, lines: number): string {
+  if (!path || !isFile(path)) return "";
+  return readDocument(path).body.trim().split(/\r?\n/).slice(0, lines)
+    .map((line) => display(line).slice(0, 240)).join("\n");
+}
+
+export function discoverLocalSkills(cwd: string, opts: DiscoveryOptions = {}): SkillEntry[] {
+  const entries: SkillEntry[] = [];
+  const seen = new Set<string>();
+  for (const root of discoveryPaths(cwd, opts).roots) {
+    for (const child of children(join(root.path, "skills"))) {
+      for (const dir of [child, ...children(child)]) {
+        const path = join(dir, "SKILL.md");
+        if (!isFile(path)) continue;
+        const canonical = canonicalPath(path);
+        if (seen.has(canonical)) continue;
+        seen.add(canonical);
+        const { metadata } = readDocument(path);
+        const name = text(metadata.name) ?? basename(dir);
+        entries.push({
+          id: name, name, spec: name, scope: root.scope, source: `local:${root.scope}`,
+          path, description: text(metadata.description),
+        });
+      }
+    }
+  }
+  return entries;
+}
+
+function mergeSkills(entries: SkillEntry[]): SkillEntry[] {
+  const merged: SkillEntry[] = [];
+  const names = new Map<string, number>();
+  const paths = new Map<string, number>();
+  const score = (entry: SkillEntry) => Object.values(entry).filter(Boolean).length
+    + (entry.spec.startsWith("@") ? 2 : 0);
+  for (const entry of entries) {
+    const path = entry.path ? canonicalPath(entry.path) : undefined;
+    const index = (path ? paths.get(path) : undefined) ?? names.get(entry.name);
+    if (index === undefined) {
+      names.set(entry.name, merged.length);
+      if (path) paths.set(path, merged.length);
+      merged.push(entry);
+    } else {
+      const previous = merged[index];
+      const [preferred, fallback] = score(entry) > score(previous) ? [entry, previous] : [previous, entry];
+      merged[index] = { ...fallback, ...Object.fromEntries(Object.entries(preferred).filter(([, value]) => value !== undefined)) };
+      names.set(entry.name, index);
+      if (path) paths.set(path, index);
+    }
+  }
+  return merged;
+}
+
+function optionalOmpJson(args: string[], cwd: string): string {
+  const result = spawnSync("omp", [...args, "--json"], {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 ? result.stdout : "[]";
+}
+
+export type ExtensionKind = "extension" | "plugin" | "skill" | "mcp" | "command" | "rule" | "hook" | "tool" | "context";
+
+export interface ExtensionItem {
+  id: string;
+  kind: ExtensionKind;
+  name: string;
+  scope: "project" | "user";
+  state: "active" | "disabled";
+  description?: string;
+  path?: string;
+  trigger?: string;
+  detail?: string;
+}
+
+const EXTENSION_KINDS: ExtensionKind[] = ["extension", "plugin", "mcp", "skill", "command", "rule", "hook", "tool", "context"];
+
+export function loadDisabledExtensions(cwd: string, opts: DiscoveryOptions = {}): Set<string> {
+  const { agentDir } = discoveryPaths(cwd, opts);
+  const disabled = new Set<string>();
+  for (const dir of [agentDir, join(cwd, ".omp")]) {
+    const list = readConfig(dir).disabledExtensions;
+    if (Array.isArray(list)) {
+      for (const key of list) if (typeof key === "string") disabled.add(key);
+    }
+  }
+  return disabled;
+}
+
+export function discoverExtensions(
+  cwd: string,
+  opts: DiscoveryOptions & { includeCli?: boolean } = {},
+): ExtensionItem[] {
+  const { agentDir, roots } = discoveryPaths(cwd, opts);
+  const disabled = loadDisabledExtensions(cwd, opts);
+  const items: ExtensionItem[] = [];
+  const seen = new Set<string>();
+  function add(item: Omit<ExtensionItem, "id" | "state">, keys: string[], inactive = false): void {
+    const identity = `${item.kind}:${item.path ? canonicalPath(item.path) : item.scope}:${item.name}`;
+    if (seen.has(identity)) return;
+    seen.add(identity);
+    items.push({ ...item, id: identity, state: inactive || keys.some((key) => disabled.has(key)) ? "disabled" : "active" });
+  }
+  for (const root of roots) {
+    for (const kind of ["extension", "command", "rule", "hook", "tool"] as const) {
+      for (const candidate of children(join(root.path, `${kind}s`))) {
+        let path = candidate;
+        let name = basename(candidate, extname(candidate));
+        if (kind === "extension" && !isFile(candidate)) {
+          path = ["index.ts", "index.js"].map((file) => join(candidate, file)).find(isFile) ?? "";
+          name = basename(candidate);
+        } else if (kind === "extension" || kind === "tool") {
+          if (!/\.(ts|js|mjs)$/.test(candidate)) continue;
+        } else if (kind === "command") {
+          if (!candidate.endsWith(".md")) continue;
+        } else if (kind === "rule" && !/\.(md|mdc|txt)$/.test(candidate)) continue;
+        if (!path || !isFile(path)) continue;
+        const document = kind === "command" || kind === "rule" ? readDocument(path) : undefined;
+        const description = document
+          ? text(document.metadata.description, document.body.match(/^\s*#+\s+(.+)$/m)?.[1]) : undefined;
+        const key = kind === "command" ? "slash-command" : kind;
+        add({ kind, name, scope: root.scope, path, description, trigger: kind === "command" ? `/${name}` : undefined },
+          kind === "extension" ? [`extension-module:${name}`, `extension:${name}`] : [`${key}:${name}`]);
+      }
+    }
+  }
+  const localSkills = discoverLocalSkills(cwd, opts);
+  const skills = opts.includeCli === false ? mergeSkills(localSkills)
+    : mergeSkills([...parseSkillListJson(optionalOmpJson(["skill", "list"], cwd)), ...localSkills]);
+  for (const skill of skills) {
+    add({ kind: "skill", name: skill.name, scope: skill.scope === "project" ? "project" : "user",
+      description: skill.description, path: skill.path, trigger: `/skill:${skill.name}`, detail: skill.source },
+    [`skill:${skill.name}`]);
+  }
+  if (opts.includeCli !== false) {
+    for (const plugin of parsePluginListJson(optionalOmpJson(["plugin", "list"], cwd))) {
+      add({ kind: "plugin", name: plugin.name, scope: plugin.scope === "project" ? "project" : "user",
+        description: plugin.description, path: plugin.path, detail: plugin.features.join(", ") || undefined },
+      [`plugin:${plugin.name}`], plugin.enabled === false);
+    }
+  }
+  const mcpFiles: { path: string; scope: "project" | "user" }[] = [
+    { path: resolve(cwd, ".omp/mcp.json"), scope: "project" },
+    { path: resolve(cwd, ".mcp.json"), scope: "project" },
+    { path: resolve(agentDir, "mcp.json"), scope: "user" },
+  ];
+  for (const { path, scope } of mcpFiles) {
+    let config: Dict | undefined;
+    try {
+      config = record(parseJson(readFileSync(path, "utf8")));
+    } catch {
+      continue;
+    }
+    for (const [name, value] of Object.entries(record(config?.mcpServers) ?? {})) {
+      const server = record(value);
+      if (!server) continue;
+      const transport = server.command ? "stdio"
+        : text(server.type, server.transport) === "sse" || /(?:^|\/)sse(?:[/?#]|$)/i.test(text(server.url) ?? "") ? "sse" : "http";
+      add({ kind: "mcp", name, scope, path, trigger: transport, description: text(server.description),
+        detail: text(server.command, server.url) }, [`mcp:${name}`],
+      server.enabled === false || (Array.isArray(config?.disabledServers) && config.disabledServers.includes(name)));
+    }
+  }
+  const contextFiles: { path: string; scope: "project" | "user" }[] = [
+    ...["AGENTS.md", "CLAUDE.md", ".omp/AGENTS.md"].map((file) => ({ path: resolve(cwd, file), scope: "project" as const })),
+    { path: resolve(agentDir, "AGENTS.md"), scope: "user" },
+  ];
+  for (const { path, scope } of contextFiles) {
+    if (!isFile(path)) continue;
+    const name = basename(path);
+    add({ kind: "context", name, scope, path }, [`context-file:${scope}:${name}`]);
+  }
+  return items.sort((a, b) => EXTENSION_KINDS.indexOf(a.kind) - EXTENSION_KINDS.indexOf(b.kind)
+    || Number(a.state === "disabled") - Number(b.state === "disabled")
+    || Number(a.scope === "user") - Number(b.scope === "user") || a.name.localeCompare(b.name)
+    || a.id.localeCompare(b.id));
+}
+
+export function formatExtensionRow(item: ExtensionItem, kindWidth: number, nameWidth: number, useColor = true): string {
+  return `${paint(item.kind.padEnd(kindWidth), CYAN, useColor)}  ${paint(display(item.name).padEnd(nameWidth), BOLD, useColor)}  `
+    + `${paint(item.state.padEnd(8), item.state === "active" ? GREEN : DIM, useColor)}  ${item.scope.padEnd(7)}`
+    + (item.trigger || item.description ? `  ${paint(display([item.trigger, item.description].filter(Boolean).join(" · ")), DIM, useColor)}` : "");
+}
+
+export function formatExtensionPreview(item: ExtensionItem, useColor = true): string {
+  const details = detailPreview(item.name, [
+    ["Kind", item.kind], ["State", item.state], ["Scope", item.scope], ["Trigger", item.trigger],
+    ["Description", item.description], ["Path", item.path], ["Detail", item.detail],
+  ], useColor);
+  const snippet = fileSnippet(item.path, 40);
+  return details + (snippet ? `\n\n${snippet}` : "");
+}
+
+function extensionCounts(items: ExtensionItem[]): string {
+  const active = items.filter((item) => item.state === "active").length;
+  const counts = EXTENSION_KINDS.map((kind) => {
+    const count = items.filter((item) => item.kind === kind).length;
+    return count ? `${count} ${kind}` : "";
+  }).filter(Boolean).join(", ");
+  return `${active} active · ${items.length - active} disabled${counts ? ` (${counts})` : ""}`;
+}
+
+export function formatExtensionsSummary(items: ExtensionItem[], useColor = true): string {
+  const nameWidth = items.reduce((max, item) => Math.max(max, display(item.name).length), 4);
+  const kindWidth = items.reduce((max, item) => Math.max(max, item.kind.length), 4);
+  const groups = EXTENSION_KINDS.map((kind) => items.filter((item) => item.kind === kind)
+    .map((item) => formatExtensionRow(item, kindWidth, nameWidth, useColor)).join("\n")).filter(Boolean);
+  return [paint(extensionCounts(items), BOLD, useColor), "", groups.join("\n\n") || "No extensions found.", "",
+    "Tip: use :info (or :session info) for shell session details; :tui /status to toggle extensions."].join("\n");
+}
+
 export function formatSkillRow(entry: SkillEntry, nameWidth: number, useColor = true): string {
   return row(entry.name, nameWidth, [entry.version, entry.scope, entry.description].filter(Boolean).join(" · "), useColor);
 }
 
-export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
-  return detailPreview(entry.name, [
+function formatSkillDetails(entry: SkillEntry, useColor: boolean, bodyLines: number): string {
+  const document = entry.path && basename(entry.path) === "SKILL.md" ? readDocument(entry.path) : undefined;
+  const details = detailPreview(entry.name, [
     ["Spec", entry.spec], ["Version", entry.version], ["Scope", entry.scope],
-    ["Source", entry.source], ["Path", entry.path], ["Description", entry.description],
+    ["Source", entry.source], ["Path", entry.path], ["Description", entry.description ?? text(document?.metadata.description)],
   ], useColor);
+  const snippet = document?.body.trim().split(/\r?\n/).slice(0, bodyLines)
+    .map((line) => display(line).slice(0, 240)).join("\n");
+  return details + (snippet ? `\n\n${snippet}` : "");
+}
+
+export function formatSkillPreview(entry: SkillEntry, useColor = true): string {
+  return formatSkillDetails(entry, useColor, 20);
 }
 
 const shellQuote = shQuote;
@@ -564,9 +841,9 @@ function hasPicker(): boolean {
   return canUseInteractiveFzf();
 }
 
-function ompJson(args: string[]): string | number {
+function ompJson(args: string[], cwd?: string): string | number {
   const result = spawnSync("omp", [...args, "--json"], {
-    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
   });
   if (result.error) return fail(`omp: ${result.error.message}`);
   return result.status === 0 ? result.stdout : (result.status ?? 1);
@@ -586,6 +863,45 @@ function ask(question: string): string | undefined {
     const length = readSync(fd, buffer, 0, buffer.length, null);
     return length ? buffer.toString("utf8", 0, length).trim() : undefined;
   } finally {
+    closeSync(fd);
+  }
+}
+
+function askOptional(prompt: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync("/dev/tty", "r+");
+  } catch {
+    fail("No controlling terminal available.");
+    return;
+  }
+  let settings: string | undefined;
+  try {
+    const saved = spawnSync("stty", ["-g"], { stdio: [fd, "pipe", "ignore"], encoding: "utf8" });
+    if (saved.status !== 0) return;
+    settings = saved.stdout.trim();
+    if (spawnSync("stty", ["-icanon", "-echo", "-isig", "min", "1", "time", "0"], { stdio: [fd, "ignore", "ignore"] }).status !== 0) return;
+    writeSync(fd, prompt);
+    const buffer = Buffer.allocUnsafe(1);
+    const bytes: number[] = [];
+    while (readSync(fd, buffer, 0, 1, null)) {
+      const byte = buffer[0];
+      if (byte === 3 || byte === 4 || byte === 27) return;
+      if (byte === 10 || byte === 13) return Buffer.from(bytes).toString("utf8").trim();
+      if (byte === 8 || byte === 127) {
+        if (bytes.length) {
+          while (bytes.length && (bytes[bytes.length - 1] & 0xc0) === 0x80) bytes.pop();
+          bytes.pop();
+          writeSync(fd, "\b \b");
+        }
+      } else if (byte >= 32) {
+        bytes.push(byte);
+        writeSync(fd, buffer);
+      }
+    }
+  } finally {
+    if (settings) spawnSync("stty", [settings], { stdio: [fd, "ignore", "ignore"] });
+    writeSync(fd, "\n");
     closeSync(fd);
   }
 }
@@ -877,10 +1193,10 @@ function plugins(args: string[]): number {
   }
 }
 
-function searchSkills(query?: string): number {
+function searchSkills(query?: string, cwd?: string): number {
   const term = query || ask("Search the skill registry (empty to cancel): ");
   if (!term) return 0;
-  const raw = ompJson(["skill", "search", term]);
+  const raw = ompJson(["skill", "search", term], cwd);
   if (typeof raw === "number") return raw;
   const entries = parseSkillListJson(raw);
   if (!entries.length) {
@@ -890,48 +1206,91 @@ function searchSkills(query?: string): number {
   const nameWidth = width(entries, (entry) => entry.name);
   const choice = pick(entries, (entry) => formatSkillRow(entry, nameWidth, USE_COLOR), {
     prompt: "skill search> ", header: "Enter: install  ·  Ctrl-I: info  ·  Esc: cancel",
-    expect: "ctrl-i", preview: "skill-preview",
+    expect: "ctrl-i", preview: "skill-preview", cwd,
   });
   if (!choice?.entry) return 0;
-  return omp("skill", choice.action === "ctrl-i" || choice.action === "tab" ? "info" : "install", choice.entry.spec);
+  return run("omp", ["skill", choice.action === "ctrl-i" || choice.action === "tab" ? "info" : "install", choice.entry.spec], cwd);
 }
 
-function skills(args: string[]): number {
+function skills({ args, cwd, stateFile }: LocalOptions): number {
   const op = args[0];
+  const runSkill = (...args: string[]) => run("omp", ["skill", ...args], cwd);
   if (op === "search") {
     const terms = args.slice(1);
     // Explicit native flags (including --json) must not be consumed as a picker query.
     return hasPicker() && !terms.some((arg) => arg.startsWith("-"))
-      ? searchSkills(terms.join(" ")) : omp("skill", ...args);
+      ? searchSkills(terms.join(" "), cwd) : runSkill(...args);
   }
   if ((op && op !== "installed") || args.length > 1 || !hasPicker()) {
-    return omp("skill", ...(!op || op === "installed" ? ["list", ...args.slice(1)] : args));
+    return runSkill(...(!op || op === "installed" ? ["list", ...args.slice(1)] : args));
   }
-  const raw = ompJson(["skill", "list"]);
-  if (typeof raw === "number") return raw;
-  const entries = parseSkillListJson(raw);
+  const entries = mergeSkills([
+    ...parseSkillListJson(optionalOmpJson(["skill", "list"], cwd)), ...discoverLocalSkills(cwd),
+  ]);
   const nameWidth = width(entries, (entry) => entry.name);
-  const header = "Enter: info  ·  Ctrl-U: update  ·  Ctrl-X: uninstall  ·  Ctrl-F: search registry  ·  Esc: cancel";
+  const header = "Enter: run /skill:<name>  ·  Ctrl-I: info  ·  Ctrl-U: update  ·  Ctrl-X: uninstall  ·  Ctrl-F: search registry  ·  Esc: cancel";
   const choice = pick(entries, (entry) => formatSkillRow(entry, nameWidth, USE_COLOR), {
-    prompt: "skills> ", header: entries.length ? header : `No installed skills.\n${header}`,
-    expect: "ctrl-u,ctrl-x,ctrl-f,ctrl-s", preview: "skill-preview",
+    prompt: "skills> ", header: entries.length ? header : `No skills found. Press Ctrl-F to search registry.\n${header}`,
+    expect: "ctrl-i,ctrl-u,ctrl-x,ctrl-f", preview: "skill-preview", cwd,
   });
-  if (choice?.action === "ctrl-f" || choice?.action === "ctrl-s") return searchSkills();
+  if (choice?.action === "ctrl-f") return searchSkills(undefined, cwd);
   if (!choice?.entry) return 0;
   const { entry, action } = choice;
+  if (action === "") {
+    const args = askOptional(`Args for /skill:${display(entry.name)} (optional, Enter to run): `);
+    if (args === undefined) return 0;
+    const skillPrompt = `/skill:${entry.name}${args ? ` ${args}` : ""}`;
+    if (stateFile) writeFileSync(stateFile, `OMP_ZSH_SKILL_RUN=${shellQuote(skillPrompt)}\n`);
+    else console.log(skillPrompt);
+    return 0;
+  }
   const packageId = entry.spec.match(/^@[^/]+\/[^/@]+/)?.[0];
-  if (entry.source && entry.path && !packageId) {
-    if (action) return fail(`${display(entry.name)} is a local skill; manage it at ${display(entry.path)}.`);
-    console.log(formatSkillPreview(entry, USE_COLOR && Boolean(process.stdout.isTTY)));
+  if (entry.path && (entry.source?.startsWith("local:") || (entry.source && !packageId))) {
+    if (action !== "ctrl-i" && action !== "tab") return fail(`${display(entry.name)} is a local skill; manage it at ${display(entry.path)}.`);
+    console.log(formatSkillDetails(entry, USE_COLOR && Boolean(process.stdout.isTTY), 40));
     return 0;
   }
   const id = packageId ?? entry.id;
   const scopeFlag = entry.scope === "global" || entry.scope === "user" ? ["--global"] : [];
-  if (action === "ctrl-u") return omp("skill", "update", id, ...scopeFlag);
+  if (action === "ctrl-u") return runSkill("update", id, ...scopeFlag);
   if (action === "ctrl-x") {
-    return confirm(`Uninstall skill ${display(id)}?`) ? omp("skill", "uninstall", id, ...scopeFlag) : 0;
+    return confirm(`Uninstall skill ${display(id)}?`) ? runSkill("uninstall", id, ...scopeFlag) : 0;
   }
-  return omp("skill", "info", entry.spec);
+  return runSkill("info", entry.spec);
+}
+
+function extensions({ args, cwd, stateFile }: LocalOptions): number {
+  const list = args[0] === "list" || args[0] === "ls";
+  const terms = list ? args.slice(1) : args;
+  const query = terms.map((term) => {
+    const lower = term.toLowerCase();
+    return EXTENSION_KINDS.find((kind) => lower === `${kind}s`) ?? term;
+  }).join(" ");
+  const items = discoverExtensions(cwd);
+  if (list || !hasPicker()) {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = items.filter((item) => {
+      const haystack = [item.kind, item.name, item.scope, item.state, item.description, item.trigger, item.path]
+        .filter(Boolean).join(" ").toLowerCase();
+      return words.every((word) => EXTENSION_KINDS.includes(word as ExtensionKind)
+        ? item.kind === word : haystack.includes(word));
+    });
+    console.log(formatExtensionsSummary(filtered, USE_COLOR && Boolean(process.stdout.isTTY)));
+    return 0;
+  }
+  const nameWidth = width(items, (item) => item.name);
+  const kindWidth = width(items, (item) => item.kind);
+  const choice = pick(items, (item) => formatExtensionRow(item, kindWidth, nameWidth, USE_COLOR), {
+    prompt: "status> ",
+    header: `${extensionCounts(items)}  |  Enter: view  ·  Ctrl-E: $EDITOR  ·  Esc: close  (toggle in :tui /status)`,
+    expect: "ctrl-e", preview: "extension-preview", query, cwd,
+  });
+  if (choice?.action === "ctrl-e") {
+    if (choice.entry?.path && stateFile) writeFileSync(stateFile, `OMP_ZSH_EXT_EDIT=${shellQuote(choice.entry.path)}\n`);
+    return 0;
+  }
+  if (choice?.entry && choice.action === "") console.log(formatExtensionPreview(choice.entry, USE_COLOR && Boolean(process.stdout.isTTY)));
+  return 0;
 }
 
 interface DirEntry {
@@ -1426,19 +1785,21 @@ function main([sub, ...args]: string[]): number {
       case "ssh": return ssh(passthrough);
       case "plugins": return plugins(passthrough);
       case "marketplace": return omp("plugin", "marketplace", ...passthrough);
-      case "skills": return skills(passthrough);
+      case "skills": return skills(parseLocalArgs(args));
+      case "extensions": return extensions(parseLocalArgs(args));
       case "dirs": return dirs(parseLocalArgs(args));
       case "preset-preview": return printPreview(args, (entry: ModelPresetEntry) => entry.name, formatPresetPreview);
       case "ssh-preview": return printPreview(args, (entry: SshHostEntry) => `${entry.scope}:${entry.name}`, formatSshHostPreview);
       case "plugin-preview": return printPreview(args, (entry: PluginEntry) => entry.id, formatPluginPreview);
       case "skill-preview": return printPreview(args, (entry: SkillEntry) => entry.id, formatSkillPreview);
+      case "extension-preview": return printPreview(args, (entry: ExtensionItem) => entry.id, formatExtensionPreview);
       case "dir-preview": return preview(args, (entry: DirEntry) => entry.path, (entry) => run("ls", ["-la", "--", entry.path]));
       case "dir-list-live": return args[0] ? dirListLive(args[0]) : 1;
       case "dir-header-live": return args[0] ? dirHeaderLive(args[0]) : 1;
       case "dir-remove-live": return args[0] && args[1] !== undefined ? dirRemoveLive(args[0], args[1]) : 1;
       case "dir-preview-live": return args[0] && args[1] !== undefined ? dirPreviewLive(args[0], args[1]) : 1;
       case "dir-preview-add": return args[0] ? dirPreviewAdd(args[0], args[1] ?? "", args[2] ?? "", args[3] ?? process.cwd()) : 1;
-      default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|dirs> [options]");
+      default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|extensions|dirs> [options]");
     }
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));

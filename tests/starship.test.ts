@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -30,6 +30,10 @@ function runIndicator(
 
 function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function todoPhases(statuses: string[]) {
+  return [{ name: "Work", tasks: statuses.map((status) => ({ content: "Task", status })) }];
 }
 
 describe("omp-starship-model", () => {
@@ -311,6 +315,183 @@ describe("omp-starship-model", () => {
         { flag: "a" },
       );
       expect(stripAnsi(runIndicator(env))).toBe("π $0.50 anthropic/claude-sonnet-4-5");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("hides standalone todos when idle, missing a session file, or at zero active todos", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "empty.jsonl");
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir };
+      expect(runIndicator(env, ["--todo"], dir)).toBe("");
+      expect(runIndicator({ ...env, OMP_ZSH_SESSION_ID: "s1" }, ["--todo"], dir)).toBe("");
+      expect(runIndicator({ ...env, OMP_ZSH_SESSION_FILE: sessFile }, ["--todo"], dir)).toBe("");
+      for (const statuses of [[], ["abandoned"]]) {
+        writeFileSync(sessFile, JSON.stringify({
+          type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(statuses) },
+        }) + "\n");
+        expect(runIndicator({ ...env, OMP_ZSH_SESSION_FILE: sessFile }, ["--todo"], dir)).toBe("");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("uses the latest canonical todo snapshot, ignoring views, errors, and unrelated entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "snapshots.jsonl");
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1" };
+      const append = (entry: unknown) => writeFileSync(sessFile, JSON.stringify(entry) + "\n", { flag: "a" });
+      const result = (statuses: string[], op = "update", isError = false) => ({
+        type: "message",
+        message: { role: "toolResult", toolName: "todo", isError, details: { op, phases: todoPhases(statuses) } },
+      });
+      append(result(["completed", "pending", "in_progress", "blocked", "abandoned"]));
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/4");
+      for (const ignored of [
+        result(["completed"], "view"),
+        result(["completed"], "update", true),
+        { type: "message", message: { role: "toolResult", toolName: "other", details: { phases: todoPhases(["completed"]) } } },
+        { type: "message", message: { role: "assistant", toolName: "todo", details: { phases: todoPhases(["completed"]) } } },
+        { type: "custom", customType: "other", data: { phases: todoPhases(["completed"]) } },
+        { type: "compaction", tokensAfter: 10 },
+        { type: "reset_boundary" },
+      ]) {
+        append(ignored);
+        expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/4");
+      }
+      append({ type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "pending", "abandoned"]) } });
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ☐ 1/2");
+      append(result(["completed", "abandoned"]));
+      expect(runIndicator(env, ["--todo"], dir)).toBe("π ✓ 1/1");
+      append({ type: "custom", customType: "user_todo_edit", data: { phases: [] } });
+      expect(runIndicator(env, ["--todo"], dir)).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("styles incomplete and completed todos without requiring a configured model", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "styles.jsonl");
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile };
+      for (const [statuses, icon, count, colored, coloredCustom] of [
+        [
+          ["completed", "pending", "blocked"],
+          "☐",
+          "1/3",
+          "\x1b[1;38;5;171mπ\x1b[0m \x1b[1;38;5;214m☐ 1/3\x1b[0m",
+          "\x1b[1;38;5;171mπ\x1b[0m \x1b[1;38;5;214mtasks 1/3\x1b[0m",
+        ],
+        [
+          ["completed", "completed", "completed"],
+          "✓",
+          "3/3",
+          "\x1b[2;38;5;244mπ ✓ 3/3\x1b[0m",
+          "\x1b[2;38;5;244mπ tasks 3/3\x1b[0m",
+        ],
+      ] as const) {
+        writeFileSync(sessFile, JSON.stringify({
+          type: "custom", customType: "user_todo_edit", data: { phases: todoPhases([...statuses]) },
+        }) + "\n");
+        expect(runIndicator(env, ["--plain"], dir)).toBe("");
+        expect(runIndicator(env, ["--todo"], dir)).toBe(colored);
+        expect(runIndicator({ ...env, NO_COLOR: "1" }, ["--todo"], dir)).toBe(`π ${icon} ${count}`);
+        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks" }, ["--todo"], dir)).toBe(coloredCustom);
+        expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_ICON: "tasks", NO_COLOR: "1" }, ["--todo"], dir)).toBe(`π tasks ${count}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("embeds todo progress only when enabled and leaves plain model output unchanged", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "embedded.jsonl");
+      writeFileSync(sessFile, JSON.stringify({
+        type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "pending", "in_progress"]) },
+      }) + "\n");
+      const env = {
+        PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile,
+        OMP_ZSH_MODEL_OVERRIDE: "openai/gpt-5:high", OMP_ZSH_SERVICE_TIER: "priority",
+      };
+      for (const NO_COLOR of [undefined, "1"]) {
+        const baseline = runIndicator({ ...env, NO_COLOR });
+        expect(stripAnsi(baseline)).toBe("π openai/gpt-5 ▆ ⚡");
+        const enabled = { ...env, NO_COLOR, OMP_ZSH_PROMPT_TODO: "1" };
+        const expectedEmbedded = NO_COLOR ? "☐ 1/3" : "\x1b[1;38;5;214m☐ 1/3\x1b[0m";
+        expect(runIndicator(enabled)).toBe(`${baseline} ${expectedEmbedded}`);
+        for (const flag of ["--plain", "-p"]) {
+          expect(runIndicator(enabled, [flag])).toBe("● openai/gpt-5:high");
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("shares seven-line v3 cache across model and todo modes and invalidates on session changes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "cache.jsonl");
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1", OMP_ZSH_PROMPT_TODO: "1" };
+      writeFileSync(sessFile, [
+        { type: "model_change", model: "openai/gpt-5" },
+        { type: "thinking_level_change", thinkingLevel: "high" },
+        { type: "message", message: { role: "assistant", usage: { totalTokens: 1000, cost: { total: 0.01 } } } },
+        { type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "pending"]) } },
+      ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+      expect(runIndicator(env)).toBe("π 1.0k $0.01 openai/gpt-5 ▆ ☐ 1/2");
+      const cacheFile = join(dir, `omp-zsh-starship-${process.getuid!()}`, "cache.jsonl.cache");
+      const cached = readFileSync(cacheFile, "utf8");
+      const lines = cached.trimEnd().split("\n");
+      expect(lines).toHaveLength(7);
+      expect(lines[0]).toStartWith("v3:");
+      expect(lines.slice(1)).toEqual(["openai/gpt-5", "high", "1000", "0.010000", "1", "2"]);
+      expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2");
+      expect(readFileSync(cacheFile, "utf8")).toBe(cached);
+      writeFileSync(sessFile, JSON.stringify({
+        type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "completed", "completed"]) },
+      }) + "\n", { flag: "a" });
+      expect(runIndicator(env, ["--todo"])).toBe("π ✓ 3/3");
+      expect(runIndicator(env)).toBe("π 1.0k $0.01 openai/gpt-5 ▆ ✓ 3/3");
+      const updated = readFileSync(cacheFile, "utf8").trimEnd().split("\n");
+      expect(updated[0]).not.toBe(lines[0]);
+      expect(updated.slice(1)).toEqual(["openai/gpt-5", "high", "1000", "0.010000", "3", "3"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("skips JSON strings when balancing phases and counting task statuses", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
+    try {
+      const sessFile = join(dir, "strings.jsonl");
+      writeFileSync(sessFile, JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult", toolName: "todo",
+          content: [{ type: "text", text: 'Fake "phases":[{"status":"completed"}] and "op":"view"' }],
+          details: {
+            op: "update",
+            phases: [{ name: 'Phase [] "status":"completed"', tasks: [
+              { content: 'Ignore ] [ [] "status":"completed" and \\"quoted\\"', status: "pending" },
+              { content: "status", status: "completed" },
+              { content: "Ends with a backslash \\", status: "blocked" },
+              { content: '"status":"completed"', status: "abandoned" },
+            ] }],
+            other: { status: "completed" },
+          },
+        },
+      }) + "\n");
+      expect(runIndicator({
+        PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1",
+      }, ["--todo"], dir)).toBe("π ☐ 1/3");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

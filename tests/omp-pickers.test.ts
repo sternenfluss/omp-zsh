@@ -8,8 +8,13 @@ import {
   applyModelPresetToConfig,
   applyRemoveDir,
   deleteModelPresetFromConfig,
+  discoverExtensions,
+  discoverLocalSkills,
   findCandidateDirs,
   formatDirShellArray,
+  formatExtensionPreview,
+  formatExtensionRow,
+  formatExtensionsSummary,
   formatPluginPreview,
   formatPluginRow,
   formatPresetPreview,
@@ -18,6 +23,7 @@ import {
   formatSkillRow,
   formatSshHostPreview,
   formatSshHostRow,
+  loadDisabledExtensions,
   loadModelPresets,
   normalizeDirList,
   parsePluginListJson,
@@ -403,6 +409,145 @@ describe("extra directories", () => {
       expect(listed.status).toBe(0);
       expect(listed.stdout).toContain(`${dirA}  [primary]`);
       expect(listed.stdout).toContain(`shell cwd: ${dirB}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("local skills & extensions discovery", () => {
+  test("discoverLocalSkills finds project and user SKILL.md files including nested namespaces", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-local-skills-"));
+    try {
+      const home = join(root, "home");
+      const agentDir = join(home, ".omp", "agent");
+      const cwd = join(root, "repo");
+      mkdirSync(join(cwd, ".omp", "skills", "pdf"), { recursive: true });
+      mkdirSync(join(cwd, ".claude", "skills", "team", "deploy"), { recursive: true });
+      mkdirSync(join(agentDir, "skills", "notes"), { recursive: true });
+
+      writeFileSync(
+        join(cwd, ".omp", "skills", "pdf", "SKILL.md"),
+        "---\nname: pdf-tools\ndescription: Extract text and tables from PDFs\n---\n\nUse pdftotext.\n",
+      );
+      writeFileSync(
+        join(cwd, ".claude", "skills", "team", "deploy", "SKILL.md"),
+        "---\ndescription: Deploy service\n---\n\nRun deploy.\n",
+      );
+      writeFileSync(
+        join(agentDir, "skills", "notes", "SKILL.md"),
+        "# Notes skill\nNo frontmatter.\n",
+      );
+
+      const found = discoverLocalSkills(cwd, { agentDir, home });
+      expect(found.map((s) => ({ name: s.name, scope: s.scope, desc: s.description }))).toEqual([
+        { name: "pdf-tools", scope: "project", desc: "Extract text and tables from PDFs" },
+        { name: "deploy", scope: "project", desc: "Deploy service" },
+        { name: "notes", scope: "user", desc: undefined },
+      ]);
+      const preview = formatSkillPreview(found[0], false);
+      expect(preview).toContain("Extract text and tables from PDFs");
+      expect(preview).toContain("Use pdftotext.");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("discoverExtensions loads extensions, skills, mcp, commands, rules, hooks, tools, context, and disabled states", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-ext-status-"));
+    try {
+      const home = join(root, "home");
+      const agentDir = join(home, ".omp", "agent");
+      const cwd = join(root, "repo");
+      mkdirSync(join(agentDir, "extensions"), { recursive: true });
+      mkdirSync(join(cwd, ".omp", "commands"), { recursive: true });
+      mkdirSync(join(cwd, ".omp", "rules"), { recursive: true });
+      mkdirSync(join(cwd, ".omp", "hooks"), { recursive: true });
+      mkdirSync(join(cwd, ".omp", "tools"), { recursive: true });
+      mkdirSync(join(cwd, ".omp", "skills", "lint-fix"), { recursive: true });
+
+      writeFileSync(
+        join(agentDir, "config.yml"),
+        "disabledExtensions:\n  - rule:strict-style\n  - mcp:disabled-by-cfg\n",
+      );
+      writeFileSync(join(agentDir, "extensions", "my-ext.ts"), "export default function () {}\n");
+      writeFileSync(join(agentDir, "AGENTS.md"), "# User instructions\n");
+      writeFileSync(join(cwd, "AGENTS.md"), "# Repo instructions\n");
+      writeFileSync(join(cwd, ".omp", "commands", "release.md"), "---\ndescription: Cut a release\n---\nDo release.\n");
+      writeFileSync(join(cwd, ".omp", "rules", "strict-style.md"), "# Strict Style\nAlways format.\n");
+      writeFileSync(join(cwd, ".omp", "hooks", "pre-edit.sh"), "#!/bin/sh\n");
+      writeFileSync(join(cwd, ".omp", "tools", "custom-check.ts"), "export const tool = {};\n");
+      writeFileSync(join(cwd, ".omp", "skills", "lint-fix", "SKILL.md"), "---\nname: lint-fix\ndescription: Fix lint\n---\nRun lint.\n");
+      writeFileSync(
+        join(cwd, ".mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            github: { command: "npx", args: ["-y", "mcp-github"] },
+            docs: { url: "https://example.com/sse", enabled: false },
+            "disabled-by-cfg": { url: "https://example.com/mcp" },
+            "disabled-list": { command: "node" },
+          },
+          disabledServers: ["disabled-list"],
+        }),
+      );
+
+      const disabled = loadDisabledExtensions(cwd, { agentDir, home });
+      expect(disabled.has("rule:strict-style")).toBe(true);
+      expect(disabled.has("mcp:disabled-by-cfg")).toBe(true);
+
+      const items = discoverExtensions(cwd, { agentDir, home, includeCli: false });
+      const byName = new Map(items.map((item) => [`${item.kind}:${item.scope}:${item.name}`, item]));
+
+      expect(byName.get("extension:user:my-ext")?.state).toBe("active");
+      expect(byName.get("mcp:project:github")).toMatchObject({ state: "active", trigger: "stdio" });
+      expect(byName.get("mcp:project:docs")).toMatchObject({ state: "disabled", trigger: "sse" });
+      expect(byName.get("mcp:project:disabled-by-cfg")).toMatchObject({ state: "disabled", trigger: "http" });
+      expect(byName.get("mcp:project:disabled-list")?.state).toBe("disabled");
+      expect(byName.get("skill:project:lint-fix")).toMatchObject({ state: "active", trigger: "/skill:lint-fix" });
+      expect(byName.get("command:project:release")).toMatchObject({ state: "active", trigger: "/release", description: "Cut a release" });
+      expect(byName.get("rule:project:strict-style")?.state).toBe("disabled");
+      expect(byName.get("hook:project:pre-edit")?.state).toBe("active");
+      expect(byName.get("tool:project:custom-check")?.state).toBe("active");
+      expect(byName.get("context:project:AGENTS.md")?.state).toBe("active");
+      expect(byName.get("context:user:AGENTS.md")?.state).toBe("active");
+
+      const rowText = formatExtensionRow(byName.get("mcp:project:github")!, 9, 15, false);
+      expect(rowText).toContain("mcp");
+      expect(rowText).toContain("github");
+      expect(rowText).toContain("active");
+      expect(rowText).toContain("stdio");
+
+      const preview = formatExtensionPreview(byName.get("command:project:release")!, false);
+      expect(preview).toContain("Cut a release");
+      expect(preview).toContain("Do release.");
+
+      const summary = formatExtensionsSummary(items, false);
+      expect(summary).toContain("8 active · 4 disabled");
+      expect(summary).toContain("Use :info".toLowerCase().replace("use", "use"));
+      expect(summary).toContain(":tui /status");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("extensions CLI lists and filters discovered items headlessly", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-ext-cli-"));
+    try {
+      const home = join(root, "home");
+      const agentDir = join(home, ".omp", "agent");
+      const cwd = join(root, "repo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(cwd, ".omp", "commands"), { recursive: true });
+      writeFileSync(join(cwd, ".omp", "commands", "deploy.md"), "# Deploy app\n");
+      writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { search: { url: "https://example.com/mcp" } } }));
+
+      const res = spawnSync(process.execPath, [picker, "extensions", "--cwd", cwd, "--", "mcp"], {
+        encoding: "utf8",
+        env: { ...process.env, HOME: home, PI_CODING_AGENT_DIR: agentDir, NO_COLOR: "1" },
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("search");
+      expect(res.stdout).not.toContain("deploy");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

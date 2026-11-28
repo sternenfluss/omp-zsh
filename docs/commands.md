@@ -18,8 +18,11 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
 | `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
 | `:ok [extra]` | Send `Ok, please go ahead and make those changes.` as an inline prompt. Appends `[extra]` after a space when provided. |
+| `:init [args]` | Generate `AGENTS.md` for the current codebase (alias for `: /init [args]`). |
+| `:green [args]` | Iterate on CI failures until the branch is green (alias for `: /green [args]`). |
+| `:skill:<name> [args]` | Invoke a skill command directly (alias for `: /skill:<name> [args]`; `:skill <name> [args]` also works). |
 | `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
-| `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/init`, `/review`, `/green`, `/ratchet`, `/skill:<name>`, custom `.omp/commands/*.md`) through to the active session. |
+| `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/review`, `/ratchet`, `/autoresearch`, custom `.omp/commands/*.md`, etc.) through to the active session. |
 | `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
 | `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
 
@@ -58,8 +61,8 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:effort` | — | Show current active thinking effort and valid levels |
 | `:effort <level>` | — | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `:effort pick` | — | Open interactive `fzf` picker for thinking levels |
-| `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:status`. |
-| `:slow [on\|off\|status]` | — | Toggle slow/flex (`flex`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`▽`) and `:status`. |
+| `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:info`. |
+| `:slow [on\|off\|status]` | — | Toggle slow/flex (`flex`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`▽`) and `:info`. |
 | `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 
 ### `:model` & `:changemodel` `fzf` Keybindings
@@ -79,6 +82,7 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 |---|---|---|
 | `:sessions [query]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview |
 | `:sessions list [q]` | `:sessions ls` | Print recent sessions (add `--cwd` / `-c` for current directory; pinned sessions sort first with `★`) |
+| `:session info` | `:info` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, and todo count |
 | `:resume [id\|query]` | — | Attach by session ID prefix, search query, or open picker when omitted |
 | `:continue [--any]` | `:c` | Attach to most recent session in current directory (falls back to latest global; `--any` / `-a` picks latest global directly) |
 | `:pin [id\|query]` | — | Pin active (or matching) session to top of `:sessions` and `omp` TUI resume lists (`<agentDir>/session-pins.json`) |
@@ -167,7 +171,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:mcp [subcmd]` | Manage MCP servers via one-shot RPC (`/mcp list\|add\|remove\|test\|enable\|disable\|reload\|resources\|prompts`) |
 | `:ssh [subcmd]` | Bare `:ssh` opens an interactive `fzf` host browser (`omp ssh list --json`; `Ctrl-A` add, `Ctrl-D` remove); subcommands pass through to `omp ssh` |
 | `:plugins [subcmd]` *(alias `:plugin`)* | Bare `:plugins` opens an interactive `fzf` plugin browser (`omp plugin list --json`; `Ctrl-E` enable, `Ctrl-D` disable, `Ctrl-U` upgrade, `Ctrl-X` uninstall, `Ctrl-I` install, `Ctrl-M` marketplace); `:marketplace` wraps `omp plugin marketplace`; `:reload-plugins` reloads plugins via RPC |
-| `:skills [subcmd]` *(alias `:skill`)* | Bare `:skills` opens an interactive `fzf` browser over installed skills (`Ctrl-U` update, `Ctrl-X` uninstall, `Ctrl-F` search registry); `:skills search [q]` searches `skills.omp.sh` via `fzf` (`Enter` install) |
+| `:skills [subcmd]` *(alias `:skill`)* | Bare `:skills` opens a unified interactive `fzf` browser over installed and local `SKILL.md` skills (`Enter`: run `/skill:<name>` with optional args, `Ctrl-I`: info, `Ctrl-U`: update, `Ctrl-X`: uninstall, `Ctrl-F`: search registry). Direct `:skill <name> [args]` and `:skill:<name> [args]` run `/skill:<name>` immediately; `:skills search [q]` searches `skills.omp.sh`. |
 | `:memory [subcmd]` | Long-term memory diagnostics & maintenance via RPC (`/memory view\|stats\|diagnose\|clear\|sync`) |
 | `:forget-approvals` | Clear remembered tool/folder approvals via RPC |
 | `:changelog [full\|last [N]]` *(alias `:news`)* | Show `omp` changelog rendered as terminal Markdown |
@@ -185,7 +189,8 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
 | `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
-| `:status` | Print current shell session ID, file path, resolved model, override, active service tier, and extra workspace directories |
+| `:info` *(alias `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
+| `:status [list\|filter]` *(alias `:extensions`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
 | `:help` | Print inline command summary |
 
 ## ZLE Tab Completion & Terminal Markers

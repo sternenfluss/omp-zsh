@@ -21,7 +21,7 @@ get_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
     awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
   else
-    printf '0.5.4\n'
+    printf '0.5.5\n'
   fi
 }
 
@@ -50,11 +50,18 @@ print_starship_snippet() {
   cat <<'EOF'
 # Add `${custom.omp}` to your `format` or `right_format`, e.g.:
 # right_format = '${custom.omp}'
+# [custom.omp_todo] renders automatically inside `$all` (hidden when idle or at 0 todos).
+# Or set OMP_ZSH_PROMPT_TODO=1 to embed todo progress inside [custom.omp] instead.
 
 [custom.omp]
 command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
 format = '$output'
+
+[custom.omp_todo]
+command = 'omp-starship-model --todo'
+when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
+format = '($output )'
 EOF
 }
 
@@ -134,7 +141,7 @@ Usage:
 
 Options:
   --check                 Check if an update is available without modifying files
-  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.5.4 or v0.5.4)
+  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.5.5 or v0.5.5)
   --ref <ref>             Switch/update to a specific git branch, tag, or commit SHA
   --repo <url>            Override git repository URL
   -h, --help              Show this help
