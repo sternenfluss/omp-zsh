@@ -561,10 +561,16 @@ describe("Unified git-graph :tree and session family lineage", () => {
       expect(row.graphPlain.startsWith("│ │ │ │»")).toBe(true);
       expect(row.graphAnsi.startsWith("\x1b[36m│\x1b[0m ")).toBe(true);
     }
-    // Role tags use monochrome styling (no cyan/green/yellow chromatic collision with lane colors)
+    // Role styling: bold full user line, bright italic [asst], muted [compact] (zero chromatic lane collision)
     const coloredUserRow = formatGraphRow(b1Row, 9, { useColor: true, multiSession: false });
-    expect(coloredUserRow).toContain("\x1b[1m[user]\x1b[0m");
+    expect(coloredUserRow).toContain("\x1b[1m[user]\x1b[0m \x1b[1mhub branch 1\x1b[0m");
     expect(coloredUserRow).not.toContain("\x1b[36m[user]");
+
+    const asstSample = { ...b1Row, kind: "assistant" as const, roleLabel: "asst", summary: "reply text", isActive: false };
+    expect(formatGraphRow(asstSample, 9, { useColor: true, multiSession: false })).toContain("\x1b[3m\x1b[97m[asst]\x1b[0m reply text");
+
+    const compactSample = { ...b1Row, kind: "compact" as const, roleLabel: "compact", summary: "compacted", isActive: false };
+    expect(formatGraphRow(compactSample, 9, { useColor: true, multiSession: false })).toContain("\x1b[2m\x1b[38;5;245m[compact]\x1b[0m \x1b[2m\x1b[38;5;245mcompacted\x1b[0m");
   });
   test("formatFzfHeader wraps key hints to narrow pane widths and formatTreePrompt shows +raw", () => {
     const hdr = formatTreeHeader(5, { showAll: true, maxWidth: 46, useColor: false });

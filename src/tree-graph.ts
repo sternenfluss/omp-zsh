@@ -11,9 +11,11 @@ import {
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
 const DIM = "\x1b[2m";
+const ITALIC = "\x1b[3m";
 const UNDERLINE = "\x1b[4m";
 const GRAY = "\x1b[38;5;245m";
 const LIGHT_GRAY = "\x1b[38;5;250m";
+const BRIGHT_WHITE = "\x1b[97m";
 const GREEN = "\x1b[32m";
 const YELLOW = "\x1b[33m";
 const BRIGHT_BLUE = "\x1b[94m";
@@ -1434,21 +1436,32 @@ export function formatGraphRow(
     return `${rail}${parts.join(" ")}`;
   }
 
-  // Monochrome typographic role markers (zero chromatic collision with branch/lane colors):
-  // bold default for [user], muted gray for [asst], light gray bold for structural milestones.
+  // Monochrome typographic hierarchy (zero chromatic collision with branch/lane colors):
+  // - [user]: entire text (tag + prompt summary) bold
+  // - [asst]: bright italic tag + regular summary (bold summary if active HEAD)
+  // - [compact]/[summary]/[clear]/other: muted gray tag + muted gray summary
+  const isMutedMeta =
+    row.kind === "summary" || row.kind === "compact" || row.kind === "clear" || row.kind === "other";
   const roleTag = !useColor
     ? `[${row.roleLabel}]`
     : row.kind === "user"
       ? `${BOLD}[${row.roleLabel}]${RESET}`
       : row.kind === "assistant"
-        ? `${GRAY}[${row.roleLabel}]${RESET}`
-        : row.kind === "summary" || row.kind === "compact" || row.kind === "clear"
-          ? `${BOLD}${LIGHT_GRAY}[${row.roleLabel}]${RESET}`
-          : `${GRAY}[${row.roleLabel}]${RESET}`;
+        ? `${ITALIC}${BRIGHT_WHITE}[${row.roleLabel}]${RESET}`
+        : isMutedMeta
+          ? `${DIM}${GRAY}[${row.roleLabel}]${RESET}`
+          : `${LIGHT_GRAY}[${row.roleLabel}]${RESET}`;
   parts.push(roleTag);
 
   const summaryText = truncateText(row.summary, multiSession ? 44 : 52);
-  parts.push(row.isActive && useColor ? `${BOLD}${summaryText}${RESET}` : summaryText);
+  const renderedSummary = !useColor
+    ? summaryText
+    : row.kind === "user" || row.isActive
+      ? `${BOLD}${summaryText}${RESET}`
+      : isMutedMeta
+        ? `${DIM}${GRAY}${summaryText}${RESET}`
+        : summaryText;
+  parts.push(renderedSummary);
   return `${rail}${parts.join(" ")}`;
 }
 
