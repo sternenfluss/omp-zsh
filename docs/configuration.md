@@ -2,10 +2,10 @@
 
 ## Prerequisites
 
-- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf`
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45 for `transform-prompt`/`transform-header` actions; tested through `0.75.0`)
 - **Optional:**
   - `bat` — syntax-highlighted fenced code blocks in streamed replies
-  - `starship` — live session/model/token/cost/effort prompt indicator
+  - `starship` — live session/model/token/cost/effort/todo/goal prompt indicator
   - `zsh-syntax-highlighting` — custom highlighting for `: <prompt>` and `:<cmd>` lines
 Run `omp-zsh doctor` to inspect your environment.
 
@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.7
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.6.0
 # or switch an existing installation:
-omp-zsh update --version 0.5.7
+omp-zsh update --version 0.6.0
 ```
-Environment variables `OMP_ZSH_VERSION=0.5.7` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.6.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.5.7
+bun add -g github:sternenfluss/omp-zsh#v0.6.0
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.5.7"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.5.7"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.6.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.6.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.5.7"
+  # tag = "v0.6.0"
   ```
 - **Local development checkout:**
   ```sh
@@ -105,6 +105,12 @@ format = '($output )'
 | `max` | `█` |
 
 Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to the glyph (e.g. `▆ HIGH`). Respects `NO_COLOR`.
+
+### Fonts & Glyphs
+`omp-zsh` uses **standard BMP Unicode glyphs only** (Greek `π`, Block Elements `▁`–`█`, Box Drawing `┌─┐`/`├─╮`/`┆`, Geometric Shapes `◎`/`▽`/`●`, Misc Symbols `☐`/`✓`/`⚡`/`⚠`/`⏸`, and Braille spinners). **No Nerd Font or Private Use Area font is required**—any modern Unicode-capable monospace font (e.g., Cascadia Mono/Code, JetBrains Mono, Fira Code, Iosevka, MesloLGS, DejaVu Sans Mono) renders all indicators cleanly.
+
+- Legacy/minimal bitmap fonts missing Block Elements or `◎`/`☐` may display missing-glyph boxes (`□`); switch to a Unicode monospace font.
+- On some terminal font stacks (e.g., Windows Terminal or macOS color-emoji fallback), `⏸`, `⚡`, or `⚠` may render as wide color emoji if the primary monospace font lacks monochrome glyphs for those code points. If you prefer plain monochrome/ASCII indicators, override them via `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`.
 
 ---
 

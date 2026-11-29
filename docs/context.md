@@ -57,7 +57,7 @@ precmd (_omp_zsh_precmd)
   └─ filters zero-exit navigation noise (ls, cd, pwd, ...); keeps non-zero failures
   └─ appends entry with monotonic sequence number to in-memory ring buffer (default cap: 20)
 
-next `: <prompt>`, `:tui`, or `omp`
+next `: <prompt>`, `:goal`, `:tui [prompt]`, or `omp`
   └─ _omp_zsh_term_collect_delta selects entries with:
        seq > per-session watermark
        AND same git repo root (or exact PWD outside git repos)
@@ -104,6 +104,7 @@ Inspect or control the queue at any time with `:ctx`, `:ctx clear`, `:ctx on`, `
 | `:compact` | Appends `compaction` entry (`tokensBefore`, `tokensAfter`) | Summarizes / compacts context | Updates displayed tokens to `tokensAfter` (or hides stale pre-compaction count if omitted); preserves cumulative `$cost` |
 | `:handoff` | Appends handoff compaction entry | Summarizes for handoff | Same as `:compact` |
 | `:shake` | Prunes heavy tool results / images / thinking | Reduces context weight mechanically | Updates on next turn |
-| `:btw` | Written to separate BTW sidecar store | Zero tokens added to main transcript | No change to main session tokens |
+| `:btw` (`:;`) | Written to separate BTW sidecar store | Zero tokens added to main transcript | No change to main session tokens |
+| `:goal` (`:>`) | Appends `mode_change` (`goal` / `goal_paused` / `none`) and `custom` (`goal-completed`) | Autonomous continuation turns until completion or `Ctrl-C` pause | Updates goal badge in `[custom.omp_todo]` (`◎`/`⏸`/`⚠`/`✓`) and `:info`; aborted turns preserve previous context token length |
 
-`bin/omp-starship-model` caches parsed JSONL metadata in `${TMPDIR:-/tmp}/omp-zsh-starship-<uid>/` keyed by `v2:<mtime>:<size>` to keep prompt rendering around ~1–2 ms on repeat prompts while immediately invalidating on any JSONL append (including `:clear` and `:compact`).
+`bin/omp-starship-model` caches parsed JSONL metadata (model, thinking level, context tokens, cost, todo counts, and goal state) in `${TMPDIR:-/tmp}/omp-zsh-starship-<uid>/` keyed by `v5:<mtime>:<size>` to keep prompt rendering around ~1–2 ms on repeat prompts while immediately invalidating on any JSONL append (including `:clear`, `:compact`, todo updates, and goal transitions). Zero-usage assistant entries (`stopReason: "aborted"` / `"error"`) preserve the last valid context length instead of zeroing it out.
