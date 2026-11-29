@@ -509,6 +509,7 @@ _omp_zsh_dispatch ":tui review this"
 `;
     const res = Bun.spawnSync(["zsh", "-fc", script], { stdout: "pipe", stderr: "pipe" });
     expect(res.exitCode).toBe(0);
+    expect(res.stderr.toString()).toContain("Deprecated: ':/>' will be removed in v1.0.0; use ':>' instead.");
     const lines = readFileSync(logFile, "utf8").trim().split("\n");
     expect(lines).toHaveLength(14);
 

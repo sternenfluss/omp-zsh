@@ -145,7 +145,7 @@ _omp_zsh_print_help() {
   print -r -- "  :info                 Show shell session ID, file, model, tier, extra dirs, todos, and goal (:session info)"
   print -r -- "  :status [filter]      Interactive fzf Extension Control Center overview (alias: :extensions)"
   print -r -- "  :help                 Show this help"
-  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases work too; ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. :/cmd aliases are deprecated (use :cmd; removed in v1.0.0). Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -1126,6 +1126,9 @@ _omp_zsh_dispatch() {
         ;;
     esac
     local cmd="${raw_cmd#/}"
+    if [[ "$body" == /* ]]; then
+      print -u2 -r -- $'\e[2;33m'"Deprecated: ':/${cmd}' will be removed in v1.0.0; use ':${cmd}' instead."$'\e[0m'
+    fi
     arg="${arg#"${arg%%[![:space:]]*}"}"
     if [[ "$cmd" != (run|'!'|test|lint) ]]; then
       arg="${arg%"${arg##*[![:space:]]}"}"

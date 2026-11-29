@@ -2,7 +2,7 @@
 
 All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 
-- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). The `:/` form (`:/model`, `:/sessions`) is accepted as an alias for every meta-command.
+- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). *(Deprecation notice: the `:/` alias form such as `:/model` or `:/sessions` is deprecated as of `v0.8.0` and will be removed in `v1.0.0`—use `:<cmd>` instead. Every `:/` form is covered by `:<cmd>` or single-symbol shortcuts; `: /<cmd>` with a space remains unchanged for `omp` prompt-expanding slash commands.)*
 - **Single-symbol shortcuts** (`:>` goal, `:;` btw, `:?` suggest, `:+` tui, `:!` run) accept their argument/prompt with or without a space after the symbol (e.g. `:>Example goal.` or `:> Example goal.`, `:?list large files` or `:? list large files`, `:;what is this?`, `:+fix tests`).
 - **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
 - **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
@@ -42,7 +42,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `:test [cmd]` | Run a test command locally and stream its combined stdout and stderr. |
 | `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
-| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>`, `:! <cmd>`, and `:/!<cmd>`. |
+| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>` (`:/!<cmd>` is deprecated and will be removed in `v1.0.0`). |
 
 For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/local-cmd.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
 
@@ -211,7 +211,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 ## ZLE Tab Completion & Terminal Markers
 
-- **`Tab` on `:<prefix>` / `:/<prefix>`:** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions, inserting the chosen command while preserving `:` vs `:/`.
+- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions (`:/<prefix>` still works until removal in `v1.0.0`).
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
 - **Non-`:` lines:** Delegates untouched to your pre-existing `^I` widget (e.g. `fzf-completion` or `expand-or-complete`).
 - **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line` and `Tab` bindings survive `zsh-vi-mode` initialization.
