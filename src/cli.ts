@@ -24,6 +24,7 @@ import {
   listSessions,
   readConfigDefaultModel,
   readConfigDefaultModelFromFile,
+  readConfigModelRole,
   readSessionModel,
   readSessionSummary,
   reconcileTuiExitState,
@@ -1551,6 +1552,14 @@ function cmdSessionPin(argv: string[], pinned: boolean): number {
   }
   return 0;
 }
+function cmdConfigRole(argv: string[]): number {
+  const { flags, positional } = parseFlags(argv);
+  const cwd = strFlag(flags, "--cwd") || process.cwd();
+  const role = (positional[0] || "default").trim();
+  const found = readConfigModelRole(role, cwd);
+  if (found) process.stdout.write(`${found}\n`);
+  return 0;
+}
 
 function main(): number {
   const [sub, ...rest] = process.argv.slice(2);
@@ -1591,6 +1600,8 @@ function main(): number {
       return cmdSessionPin(rest, true);
     case "session-unpin":
       return cmdSessionPin(rest, false);
+    case "config-role":
+      return cmdConfigRole(rest);
     default:
       process.stderr.write(`${RED}Unknown cli command: ${sub ?? "(none)"}${RESET}\n`);
       return 1;

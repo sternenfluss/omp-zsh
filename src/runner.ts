@@ -24,7 +24,7 @@ const RED = "\x1b[31m";
 const DIM_RED = "\x1b[2;31m";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-interface CliArgs {
+export interface CliArgs {
   sessionId?: string;
   model?: string;
   stateFile?: string;
@@ -35,11 +35,21 @@ interface CliArgs {
   addDirs: string[];
   appendSystemPrompt?: string;
   allowHome: boolean;
+  prewalk: boolean;
+  prewalkInto?: string;
+  planYolo: boolean;
+  planYoloInto?: string;
   prompt: string;
 }
 
-function parseArgs(argv: string[]): CliArgs {
-  const result: CliArgs = { addDirs: [], allowHome: false, prompt: "" };
+export function parseArgs(argv: string[]): CliArgs {
+  const result: CliArgs = {
+    addDirs: [],
+    allowHome: false,
+    prewalk: false,
+    planYolo: false,
+    prompt: "",
+  };
   const positional: string[] = [];
   let afterDash = false;
 
@@ -71,6 +81,16 @@ function parseArgs(argv: string[]): CliArgs {
       result.appendSystemPrompt = argv[++i];
     } else if (arg === "--allow-home") {
       result.allowHome = true;
+    } else if (arg === "--prewalk") {
+      result.prewalk = true;
+    } else if (arg === "--prewalk-into" && i + 1 < argv.length) {
+      result.prewalk = true;
+      result.prewalkInto = argv[++i];
+    } else if (arg === "--plan-yolo") {
+      result.planYolo = true;
+    } else if (arg === "--plan-yolo-into" && i + 1 < argv.length) {
+      result.planYolo = true;
+      result.planYoloInto = argv[++i];
     } else {
       positional.push(arg);
     }
@@ -78,6 +98,57 @@ function parseArgs(argv: string[]): CliArgs {
 
   result.prompt = positional.join(" ");
   return result;
+}
+
+export function buildRunnerOmpCmd(
+  args: CliArgs,
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const ompCmd = ["omp", "--mode", "rpc"];
+  if (args.sessionId) {
+    ompCmd.push("--resume", args.sessionId);
+  }
+  if (args.model) {
+    const { model, thinking } = splitModelSpec(args.model);
+    if (model) ompCmd.push("--model", model);
+    if (thinking) ompCmd.push("--thinking", thinking);
+  }
+  if (args.allowHome || env.OMP_ZSH_ALLOW_HOME === "1") {
+    ompCmd.push("--allow-home");
+  }
+  const approvalMode = args.approvalMode || env.OMP_ZSH_APPROVAL_MODE?.trim();
+  if (approvalMode) {
+    ompCmd.push("--approval-mode", approvalMode);
+  }
+  const serviceTier = args.serviceTier || env.OMP_ZSH_SERVICE_TIER?.trim();
+  if (serviceTier) {
+    ompCmd.push("--service-tier", serviceTier);
+  }
+  for (const dir of args.addDirs) {
+    if (dir.trim()) ompCmd.push("--add-dir", dir);
+  }
+  if (args.tools) {
+    ompCmd.push("--tools", args.tools);
+  }
+  if (args.appendSystemPrompt) {
+    ompCmd.push("--append-system-prompt", args.appendSystemPrompt);
+  }
+  if (args.prewalkInto?.trim()) {
+    ompCmd.push("--prewalk-into", args.prewalkInto.trim());
+  } else if (args.prewalk) {
+    ompCmd.push("--prewalk");
+  }
+  if (args.planYolo) {
+    ompCmd.push("--plan-yolo");
+    if (args.planYoloInto?.trim()) {
+      ompCmd.push("--plan-yolo-into", args.planYoloInto.trim());
+    }
+  }
+  if (env[ENV_TERM_COMMANDS]) {
+    const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
+    ompCmd.push("-e", extPath);
+  }
+  return ompCmd;
 }
 
 class StatusSpinner {
@@ -191,39 +262,7 @@ async function run(): Promise<number> {
     return 0;
   }
 
-  const ompCmd = ["omp", "--mode", "rpc"];
-  if (args.sessionId) {
-    ompCmd.push("--resume", args.sessionId);
-  }
-  if (args.model) {
-    const { model, thinking } = splitModelSpec(args.model);
-    if (model) ompCmd.push("--model", model);
-    if (thinking) ompCmd.push("--thinking", thinking);
-  }
-  if (args.allowHome || process.env.OMP_ZSH_ALLOW_HOME === "1") {
-    ompCmd.push("--allow-home");
-  }
-  const approvalMode = args.approvalMode || process.env.OMP_ZSH_APPROVAL_MODE?.trim();
-  if (approvalMode) {
-    ompCmd.push("--approval-mode", approvalMode);
-  }
-  const serviceTier = args.serviceTier || process.env.OMP_ZSH_SERVICE_TIER?.trim();
-  if (serviceTier) {
-    ompCmd.push("--service-tier", serviceTier);
-  }
-  for (const dir of args.addDirs) {
-    if (dir.trim()) ompCmd.push("--add-dir", dir);
-  }
-  if (args.tools) {
-    ompCmd.push("--tools", args.tools);
-  }
-  if (args.appendSystemPrompt) {
-    ompCmd.push("--append-system-prompt", args.appendSystemPrompt);
-  }
-  if (process.env[ENV_TERM_COMMANDS]) {
-    const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
-    ompCmd.push("-e", extPath);
-  }
+  const ompCmd = buildRunnerOmpCmd(args, process.env);
 
   const isStdoutTTY = Boolean(process.stdout.isTTY);
   const isStderrTTY = Boolean(process.stderr.isTTY);
@@ -691,5 +730,7 @@ async function run(): Promise<number> {
   return promptExitCode !== 0 ? promptExitCode : exitCode;
 }
 
-const code = await run();
-process.exit(code);
+if (import.meta.main) {
+  const code = await run();
+  process.exit(code);
+}

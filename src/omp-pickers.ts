@@ -1331,6 +1331,7 @@ export function findCandidateDirs(cwd: string, home = homedir()): string[] {
   const unique = new Set<string>();
   const parent = dirname(resolvedCwd);
   if (parent && parent !== resolvedCwd && parent !== "/") {
+    unique.add(parent);
     const siblingDepth = parent === home ? 1 : 2;
     for (const dir of scanSubdirs(parent, siblingDepth)) {
       if (dir !== resolvedCwd) unique.add(dir);
@@ -1474,15 +1475,62 @@ function dirPreviewLive(liveFile: string, rawIdx: string): number {
   return run("ls", ["-la", "--", target]);
 }
 
+function isExplicitPathQuery(rawQuery: string): boolean {
+  const q = rawQuery.trim();
+  return (
+    q === "~" ||
+    q.startsWith("~/") ||
+    q.startsWith("/") ||
+    q === ".." ||
+    q.startsWith("../") ||
+    q.startsWith("./")
+  );
+}
+
+export function resolveDirectoryPickerOutput(
+  stdout: string,
+  entries: ReadonlyArray<DirEntry>,
+  cwd: string,
+  home = homedir(),
+): { kind: "custom" | "picked" | "none"; path?: string } {
+  const outLines = stdout.split("\n");
+  const query = (outLines[0] ?? "").trim();
+  const key = (outLines[1] ?? "").trim();
+  const pickedLine = (outLines[2] ?? "").trim();
+  if (key === "ctrl-p") {
+    return { kind: "custom" };
+  }
+  if (query && isExplicitPathQuery(query)) {
+    const resolvedQuery = resolveUserPath(query, cwd, home);
+    try {
+      if (existsSync(resolvedQuery) && statSync(resolvedQuery).isDirectory()) {
+        return { kind: "picked", path: resolvedQuery };
+      }
+    } catch {
+      // fall through to picked entry or raw query
+    }
+  }
+  const rawIdx = pickedLine.split("\t", 1)[0];
+  if (rawIdx && /^\d+$/.test(rawIdx)) {
+    const entry = entries[Number(rawIdx)];
+    if (entry) return { kind: "picked", path: entry.path };
+  }
+  return query ? { kind: "picked", path: query } : { kind: "none" };
+}
+
 function dirPreviewAdd(dataFile: string, rawIdx: string, rawQuery: string, cwd: string): number {
   const data = parseJson(readFileSync(dataFile, "utf8"));
   const entries = Array.isArray(data) ? (data as DirEntry[]) : [];
   let target: string | undefined;
-  if (rawIdx && /^\d+$/.test(rawIdx)) {
+  const trimmedQuery = rawQuery?.trim() ?? "";
+  if (trimmedQuery && isExplicitPathQuery(trimmedQuery)) {
+    target = resolveUserPath(trimmedQuery, cwd);
+  }
+  if (!target && rawIdx && /^\d+$/.test(rawIdx)) {
     target = entries[Number(rawIdx)]?.path;
   }
-  if (!target && rawQuery?.trim()) {
-    target = resolveUserPath(rawQuery.trim(), cwd);
+  if (!target && trimmedQuery) {
+    target = resolveUserPath(trimmedQuery, cwd);
   }
   if (!target) {
     console.log(paint("Type any directory path (e.g. ~/workspace/other, ../sibling, /opt/data).", DIM, USE_COLOR));
@@ -1567,10 +1615,18 @@ export function applyRemoveDir(
   return { ok: true, changed: true, path: absPath, message: `Removed directory: ${absPath}` };
 }
 
-function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefined {
-  const candidates = findCandidateDirs(cwd).filter((d) => !existingPaths.includes(d));
+interface PickDirectoryOptions {
+  excludePaths?: string[];
+  prompt: string;
+  actionLabel: string;
+  customPrompt: string;
+}
+
+function pickDirectoryPath(cwd: string, opts: PickDirectoryOptions): string | undefined {
+  const exclude = new Set(opts.excludePaths ?? []);
+  const candidates = findCandidateDirs(cwd).filter((d) => !exclude.has(d));
   const entries: DirEntry[] = candidates.map((path) => ({ path }));
-  const dir = mkdtempSync(join(tmpdir(), "omp-zsh-add-dir-"));
+  const dir = mkdtempSync(join(tmpdir(), "omp-zsh-pick-dir-"));
   const dataFile = join(dir, "dirs.json");
   try {
     writeFileSync(dataFile, JSON.stringify(entries));
@@ -1586,11 +1642,11 @@ function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefine
         "--expect=ctrl-p",
         "--delimiter=\t",
         "--with-nth=2..",
-        "--prompt=add-dir> ",
+        `--prompt=${opts.prompt}`,
         `--header=${formatFzfHeader(
-          "Type any path (e.g. ~/other/repo) or pick below",
+          "Type any path (e.g. ~/other/repo, ../sibling) or pick below",
           [
-            ["Enter", "add"],
+            ["Enter", opts.actionLabel],
             ["^P", "custom path"],
             ["Esc", "cancel"],
           ],
@@ -1602,23 +1658,44 @@ function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefine
       { cwd },
     );
     if (res.code !== 0 && res.code !== 1) return undefined;
-    const outLines = res.stdout.split("\n");
-    const query = (outLines[0] ?? "").trim();
-    const key = (outLines[1] ?? "").trim();
-    const pickedLine = (outLines[2] ?? "").trim();
-    if (key === "ctrl-p") {
-      const typed = ask("Directory path to add (empty to cancel): ");
+    const resolved = resolveDirectoryPickerOutput(res.stdout, entries, cwd);
+    if (resolved.kind === "custom") {
+      const typed = ask(opts.customPrompt);
       return typed || undefined;
     }
-    const rawIdx = pickedLine.split("\t", 1)[0];
-    if (rawIdx && /^\d+$/.test(rawIdx)) {
-      const entry = entries[Number(rawIdx)];
-      if (entry) return entry.path;
-    }
-    return query || undefined;
+    return resolved.path;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function pickAddDirPath(cwd: string, existingPaths: string[]): string | undefined {
+  return pickDirectoryPath(cwd, {
+    excludePaths: existingPaths,
+    prompt: "add-dir> ",
+    actionLabel: "add",
+    customPrompt: "Directory path to add (empty to cancel): ",
+  });
+}
+
+function moveDir({ cwd, sessionFile, stateFile }: LocalOptions): number {
+  if (!stateFile) return fail("move-dir requires --state-file <path>.");
+  if (!hasPicker()) return fail("Usage: :move <directory>");
+  const sessionCwd = sessionFile ? readSessionSummary(sessionFile)?.cwd : undefined;
+  const exclude = sessionCwd ? [resolve(sessionCwd)] : [];
+  const picked = pickDirectoryPath(cwd, {
+    excludePaths: exclude,
+    prompt: "move to> ",
+    actionLabel: "move",
+    customPrompt: "Directory path to move to (empty to cancel): ",
+  });
+  if (!picked) {
+    writeFileSync(stateFile, "");
+    return 0;
+  }
+  const absPath = resolveUserPath(picked.trim(), resolve(cwd), homedir());
+  writeFileSync(stateFile, `OMP_ZSH_MOVE_TARGET=${shellQuote(absPath)}\n`);
+  return 0;
 }
 
 function dirs({ args, cwd, session, sessionFile, stateFile, extraDirs }: LocalOptions): number {
@@ -1796,6 +1873,7 @@ function main([sub, ...args]: string[]): number {
       case "skills": return skills(parseLocalArgs(args));
       case "extensions": return extensions(parseLocalArgs(args));
       case "dirs": return dirs(parseLocalArgs(args));
+      case "move-dir": return moveDir(parseLocalArgs(args));
       case "preset-preview": return printPreview(args, (entry: ModelPresetEntry) => entry.name, formatPresetPreview);
       case "ssh-preview": return printPreview(args, (entry: SshHostEntry) => `${entry.scope}:${entry.name}`, formatSshHostPreview);
       case "plugin-preview": return printPreview(args, (entry: PluginEntry) => entry.id, formatPluginPreview);
@@ -1807,7 +1885,7 @@ function main([sub, ...args]: string[]): number {
       case "dir-remove-live": return args[0] && args[1] !== undefined ? dirRemoveLive(args[0], args[1]) : 1;
       case "dir-preview-live": return args[0] && args[1] !== undefined ? dirPreviewLive(args[0], args[1]) : 1;
       case "dir-preview-add": return args[0] ? dirPreviewAdd(args[0], args[1] ?? "", args[2] ?? "", args[3] ?? process.cwd()) : 1;
-      default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|extensions|dirs> [options]");
+      default: return fail("Usage: omp-pickers.ts <modelpreset|ssh|plugins|marketplace|skills|extensions|dirs|move-dir> [options]");
     }
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));

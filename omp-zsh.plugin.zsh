@@ -22,6 +22,7 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   typeset -g OMP_ZSH_LAST_COMMIT_SHA=""
   typeset -g OMP_ZSH_UNDO_REDO_ROOT=""
   typeset -g OMP_ZSH_UNDO_REDO_TREE=""
+  typeset -g OMP_ZSH_PLAN_RETURN_MODEL=""
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -58,6 +59,7 @@ _omp_zsh_reset_session() {
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_BTW_ID=""
+  OMP_ZSH_PLAN_RETURN_MODEL=""
   _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
 }
 
@@ -65,6 +67,8 @@ _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
   print -r -- "  :ask <prompt>         Read-only Q&A mode without modifying files (alias: :sage)"
+  print -r -- "  :plan [-m M] <prompt> Read-only implementation plan using modelRoles.plan (restores model on :ok)"
+  print -r -- "  :architect [opts] <p> 2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into M; alias: :arch)"
   print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?[desc])"
   print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
   print -r -- "  :retry                Retry the last turn in the active session (alias: :r)"
@@ -917,14 +921,61 @@ _omp_zsh_dispatch_git_ui() {
   esac
 }
 
-_omp_zsh_run_prompt() {
-  local skip_term_ctx=0
-  if [[ "$1" == "--no-term-context" ]]; then
-    skip_term_ctx=1
-    shift
-  elif [[ "$1" == "--" ]]; then
-    shift
+_omp_zsh_resolve_effective_model() {
+  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+    print -r -- "$OMP_ZSH_MODEL_OVERRIDE"
+  elif [[ -n "$OMP_ZSH_MODEL" ]]; then
+    print -r -- "$OMP_ZSH_MODEL"
+  else
+    bun "${_OMP_ZSH_DIR}/src/cli.ts" config-role default --cwd "$PWD" 2>/dev/null || true
   fi
+}
+
+_omp_zsh_run_plan() {
+  local explicit_model="$1"
+  local plan_prompt="$2"
+  local prev_model plan_model
+  prev_model=$(_omp_zsh_resolve_effective_model)
+  if [[ -n "$explicit_model" ]]; then
+    plan_model="$explicit_model"
+  else
+    plan_model=$(bun "${_OMP_ZSH_DIR}/src/cli.ts" config-role plan --cwd "$PWD" 2>/dev/null || true)
+  fi
+
+  local -a plan_args=(
+    --tools "read,grep,glob,find,web_search,lsp,todo"
+    --append-system-prompt "Planning mode (read-only): inspect the codebase thoroughly and produce a concrete, concise implementation plan (affected files, exact interfaces/invariants, edge cases, and verification steps). Do NOT edit files or run mutating commands; stop after presenting the plan for approval."
+  )
+  if [[ -n "$plan_model" && "$plan_model" != "$prev_model" ]]; then
+    [[ -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" && -n "$prev_model" ]] && OMP_ZSH_PLAN_RETURN_MODEL="$prev_model"
+    plan_args+=(--model "$plan_model")
+    _omp_zsh_dim "Planning with ${plan_model} (will restore ${OMP_ZSH_PLAN_RETURN_MODEL:-default} on next turn)…"
+  fi
+
+  _omp_zsh_run_prompt --keep-plan-return -- "$plan_prompt" "${plan_args[@]}"
+}
+
+_omp_zsh_run_prompt() {
+  local skip_term_ctx=0 keep_plan_return=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-term-context)
+        skip_term_ctx=1
+        shift
+        ;;
+      --keep-plan-return)
+        keep_plan_return=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   local prompt="$1"
   shift
   local -a extra_args=("$@")
@@ -932,6 +983,18 @@ _omp_zsh_run_prompt() {
   [[ -z "$prompt" ]] && return 0
   _omp_zsh_prune_stale_session || true
   _omp_zsh_git_capture_turn_snapshot || true
+
+  local restored_plan_model=""
+  if (( ! keep_plan_return )) && [[ -n "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
+    local has_explicit_model=0 _ea
+    for _ea in "${extra_args[@]}"; do
+      [[ "$_ea" == "--model" ]] && has_explicit_model=1
+    done
+    if (( ! has_explicit_model )) && [[ -z "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+      restored_plan_model="$OMP_ZSH_PLAN_RETURN_MODEL"
+    fi
+    OMP_ZSH_PLAN_RETURN_MODEL=""
+  fi
 
   local state_file
   state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
@@ -942,6 +1005,8 @@ _omp_zsh_run_prompt() {
   fi
   if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
     runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+  elif [[ -n "$restored_plan_model" ]]; then
+    runner_args+=(--model "$restored_plan_model")
   fi
   if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]]; then
     runner_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
@@ -1768,6 +1833,125 @@ _omp_zsh_dispatch() {
           --append-system-prompt "Read-only Q&A mode: inspect code and docs to answer thoroughly without modifying files or executing mutating commands."
         return $?
         ;;
+      plan)
+        local plan_model_flag="" plan_prompt=""
+        if [[ -n "$arg" ]]; then
+          local -a pl_parts=("${(Q)${(z)arg}[@]}")
+          local -a pl_pos=()
+          local pi=1 ptok
+          while (( pi <= ${#pl_parts[@]} )); do
+            ptok="${pl_parts[pi]}"
+            if [[ "$ptok" == "--" ]]; then
+              (( pi++ ))
+              pl_pos+=("${pl_parts[pi,-1]}")
+              break
+            elif [[ "$ptok" == (-m|--model) ]] && (( pi + 1 <= ${#pl_parts[@]} )); then
+              (( pi++ ))
+              plan_model_flag="${pl_parts[pi]}"
+            else
+              pl_pos+=("$ptok")
+            fi
+            (( pi++ ))
+          done
+          plan_prompt="${pl_pos[*]}"
+        fi
+        if [[ -z "$plan_prompt" ]]; then
+          _omp_zsh_err "Usage: :plan [-m <model>] <prompt>"
+          return 1
+        fi
+        _omp_zsh_run_plan "$plan_model_flag" "$plan_prompt"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_dim "Plan ready. Run ':ok' to implement, ':plan <feedback>' to revise, or ':> implement the plan' for goal mode."
+        fi
+        return $rc
+        ;;
+      architect|arch)
+        local arch_mode="two-step" arch_into="" arch_plan_model="" arch_prompt=""
+        if [[ -n "$arg" ]]; then
+          local -a ar_parts=("${(Q)${(z)arg}[@]}")
+          local -a ar_pos=()
+          local ai=1 atok
+          while (( ai <= ${#ar_parts[@]} )); do
+            atok="${ar_parts[ai]}"
+            if [[ "$atok" == "--" ]]; then
+              (( ai++ ))
+              ar_pos+=("${ar_parts[ai,-1]}")
+              break
+            elif [[ "$atok" == (--yolo|--plan-yolo) ]]; then
+              arch_mode="yolo"
+            elif [[ "$atok" == --prewalk ]]; then
+              arch_mode="prewalk"
+            elif [[ "$atok" == (--into|--prewalk-into|--plan-yolo-into) ]] && (( ai + 1 <= ${#ar_parts[@]} )); then
+              (( ai++ ))
+              arch_into="${ar_parts[ai]}"
+            elif [[ "$atok" == (-m|--model) ]] && (( ai + 1 <= ${#ar_parts[@]} )); then
+              (( ai++ ))
+              arch_plan_model="${ar_parts[ai]}"
+            else
+              ar_pos+=("$atok")
+            fi
+            (( ai++ ))
+          done
+          arch_prompt="${ar_pos[*]}"
+        fi
+        if [[ -z "$arch_prompt" ]]; then
+          _omp_zsh_err "Usage: :architect [--yolo|--prewalk] [--into <model>] [-m <plan-model>] <prompt> (alias: :arch)"
+          return 1
+        fi
+        if [[ "$arch_mode" == "yolo" ]]; then
+          local -a yolo_args=(--plan-yolo)
+          [[ -n "$arch_into" ]] && yolo_args+=(--plan-yolo-into "$arch_into")
+          local y_plan="$arch_plan_model"
+          [[ -z "$y_plan" ]] && y_plan=$(bun "$cli" config-role plan --cwd "$PWD" 2>/dev/null || true)
+          [[ -n "$y_plan" ]] && yolo_args+=(--model "$y_plan")
+          _omp_zsh_run_prompt -- "$arch_prompt" "${yolo_args[@]}"
+          return $?
+        elif [[ "$arch_mode" == "prewalk" ]]; then
+          local -a pw_args=(--prewalk)
+          [[ -n "$arch_into" ]] && pw_args+=(--prewalk-into "$arch_into")
+          [[ -n "$arch_plan_model" ]] && pw_args+=(--model "$arch_plan_model")
+          _omp_zsh_run_prompt -- "$arch_prompt" "${pw_args[@]}"
+          return $?
+        fi
+
+        _omp_zsh_run_plan "$arch_plan_model" "$arch_prompt"
+        rc=$?
+        (( rc == 0 )) || return $rc
+
+        local editor_label="${arch_into:-${OMP_ZSH_PLAN_RETURN_MODEL:-${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-default}}}}"
+        if [[ -t 0 && -t 2 ]] || [[ -r /dev/tty ]]; then
+          local arch_ans=""
+          print -rn -- $'\n'"Implement this plan on ${editor_label}? [y]es / [e]dit feedback / [N]o: " >&2
+          read -r arch_ans </dev/tty || arch_ans=""
+          case "${arch_ans:l}" in
+            y|yes)
+              local -a impl_args=()
+              if [[ -n "$arch_into" ]]; then
+                OMP_ZSH_PLAN_RETURN_MODEL=""
+                impl_args+=(--model "$arch_into")
+              fi
+              _omp_zsh_run_prompt -- "Implement the approved plan above." "${impl_args[@]}"
+              return $?
+              ;;
+            e|edit)
+              if [[ -o interactive ]]; then
+                print -z -- ":plan "
+              else
+                _omp_zsh_dim "Run ':plan <feedback>' to refine the plan."
+              fi
+              return 0
+              ;;
+            *)
+              _omp_zsh_dim "Plan kept in session. Run ':ok' when ready to implement."
+              return 0
+              ;;
+          esac
+        else
+          _omp_zsh_dim "Plan kept in session. Run ':ok' when ready to implement."
+          return 0
+        fi
+        ;;
       retry|r)
         _omp_zsh_prune_stale_session || true
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
@@ -2079,11 +2263,19 @@ _omp_zsh_dispatch() {
         local move_target="$arg"
         if [[ -z "$move_target" ]]; then
           if [[ -t 0 && -t 1 ]] && (( $+commands[fzf] )); then
-            if (( $+commands[fd] )); then
-              move_target=$(fd --type d --max-depth 4 --hidden --exclude .git --strip-cwd-prefix 2>/dev/null | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
-            else
-              move_target=$(find . -maxdepth 4 -type d -not -path '*/.git/*' 2>/dev/null | sed 's|^\./||' | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
+            local move_pick_state
+            move_pick_state=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move-pick.XXXXXX") || return 1
+            local -a mp_args=(move-dir --cwd "$PWD" --state-file "$move_pick_state")
+            [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]] && mp_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
+            bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${mp_args[@]}"
+            rc=$?
+            if (( rc == 0 )) && [[ -s "$move_pick_state" ]]; then
+              local OMP_ZSH_MOVE_TARGET=""
+              source "$move_pick_state"
+              move_target="$OMP_ZSH_MOVE_TARGET"
             fi
+            rm -f -- "$move_pick_state"
+            (( rc == 0 )) || return $rc
             [[ -z "$move_target" ]] && return 0
           else
             _omp_zsh_err "Usage: :move <directory>"
@@ -2368,6 +2560,8 @@ _omp_zsh_accept_line() {
 
 _omp_zsh_complete_commands_list() {
   print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
+  print -r -- $'plan\tRead-only implementation plan using modelRoles.plan (restores model on :ok)'
+  print -r -- $'architect\t2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into; alias: :arch)'
   print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?[desc])'
   print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
   print -r -- $'retry\tRetry the last turn in the active session (alias: :r)'
@@ -2715,7 +2909,7 @@ _omp_zsh_highlight_paint() {
       cmd="${buf[2,i-1]}"
       norm_cmd="${cmd#/}"
       case "$norm_cmd" in
-        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -2725,7 +2919,7 @@ _omp_zsh_highlight_paint() {
     fi
 
     case "$norm_cmd" in
-      ask|sage|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
+      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;

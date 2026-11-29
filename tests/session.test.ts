@@ -12,6 +12,8 @@ import {
   listSessions,
   readConfigDefaultModel,
   readConfigDefaultModelFromFile,
+  readConfigModelRole,
+  readConfigModelRoleFromFile,
   readSessionModel,
   readTerminalBreadcrumb,
   reconcileTuiExitState,
@@ -28,7 +30,7 @@ import {
   parseSessionsPickOutput,
   type DeleteCandidate,
 } from "../src/cli.ts";
-
+import { buildRunnerOmpCmd, parseArgs as parseRunnerArgs } from "../src/runner.ts";
 describe("session helpers", () => {
   test("reads latest model_change and thinking_level_change from session jsonl", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-test-"));
@@ -789,5 +791,56 @@ describe("session helpers", () => {
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("readConfigModelRole reads plan/smol/default roles with project-over-global precedence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-roles-"));
+    try {
+      const agentDir = join(dir, "agent");
+      const projectDir = join(dir, "project");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(projectDir, ".omp"), { recursive: true });
+
+      writeFileSync(
+        join(agentDir, "config.yml"),
+        "modelRoles:\n  default: openai/gpt-5.2:medium\n  plan: anthropic/claude-opus-4-6:high\n  smol: openai/gpt-5-mini\n",
+      );
+      writeFileSync(
+        join(projectDir, ".omp", "config.yml"),
+        "modelRoles:\n  plan: google/gemini-4-neon:xhigh\n",
+      );
+
+      expect(readConfigModelRoleFromFile(join(agentDir, "config.yml"), "plan")).toBe("anthropic/claude-opus-4-6:high");
+      expect(readConfigModelRole("plan", projectDir, agentDir)).toBe("google/gemini-4-neon:xhigh");
+      expect(readConfigModelRole("smol", projectDir, agentDir)).toBe("openai/gpt-5-mini");
+      expect(readConfigModelRole("default", projectDir, agentDir)).toBe("openai/gpt-5.2:medium");
+      expect(readConfigModelRole("nonexistent", projectDir, agentDir)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runner parseArgs and buildRunnerOmpCmd forward --prewalk and --plan-yolo flags", () => {
+    const a1 = parseRunnerArgs(["--prewalk", "--prewalk-into", "@smol", "--", "refactor auth"]);
+    expect(a1.prewalk).toBe(true);
+    expect(a1.prewalkInto).toBe("@smol");
+    expect(a1.prompt).toBe("refactor auth");
+    expect(buildRunnerOmpCmd(a1, {})).toEqual(["omp", "--mode", "rpc", "--prewalk-into", "@smol"]);
+
+    const a2 = parseRunnerArgs(["--plan-yolo", "--plan-yolo-into", "openai/gpt-5-mini", "--model", "anthropic/claude-opus:high", "--", "build feature"]);
+    expect(a2.planYolo).toBe(true);
+    expect(a2.planYoloInto).toBe("openai/gpt-5-mini");
+    expect(buildRunnerOmpCmd(a2, {})).toEqual([
+      "omp",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus",
+      "--thinking",
+      "high",
+      "--plan-yolo",
+      "--plan-yolo-into",
+      "openai/gpt-5-mini",
+    ]);
   });
 });

@@ -15,6 +15,8 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
 | `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
+| `:plan [-m <model>] <prompt>` | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` when configured; automatically restores your prior coding model on `:ok` or the next non-plan prompt. |
+| `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
 | `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
 | `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
@@ -170,7 +172,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 |---|---|
 | `:todo [subcmd]` | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
 | `:dirs` / `:add-dir [path]` / `:remove-dir [path]` | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
-| `:move [path]` | Move active session to another directory via RPC `/move` (opens `fzf` dir picker if omitted) and `cd` the current shell there |
+| `:move [path]` | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
 | `:fresh` | Reset provider stream state for the active session without changing the local transcript |
 | `:trace` | Print the active session's trace URL in `omp`'s stats dashboard |
 | `:mcp [subcmd]` | Manage MCP servers via one-shot RPC (`/mcp list\|add\|remove\|test\|enable\|disable\|reload\|resources\|prompts`) |

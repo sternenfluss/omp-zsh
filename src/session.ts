@@ -166,14 +166,16 @@ export function resolveConfigPath(
   return yml;
 }
 
-export function readConfigDefaultModelFromFile(configPath: string): string | null {
-  if (!existsSync(configPath)) return null;
+export function readConfigModelRoleFromFile(configPath: string, role: string): string | null {
+  const cleanRole = role.trim();
+  if (!cleanRole || !existsSync(configPath)) return null;
   let content: string;
   try {
     content = readFileSync(configPath, "utf8");
   } catch {
     return null;
   }
+  const roleRe = new RegExp(`^\\s+${cleanRole.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\s*(.+?)\\s*$`);
   let inModelRoles = false;
   for (const rawLine of content.split(/\r?\n/)) {
     if (/^modelRoles:\s*(?:#.*)?$/.test(rawLine)) {
@@ -184,7 +186,7 @@ export function readConfigDefaultModelFromFile(configPath: string): string | nul
       inModelRoles = false;
     }
     if (inModelRoles) {
-      const m = rawLine.match(/^\s+default:\s*(.+?)\s*$/);
+      const m = rawLine.match(roleRe);
       if (m) {
         const cleaned = m[1]
           .replace(/\s+#.*$/, "")
@@ -197,7 +199,8 @@ export function readConfigDefaultModelFromFile(configPath: string): string | nul
   return null;
 }
 
-export function readConfigDefaultModel(
+export function readConfigModelRole(
+  role: string,
   cwd: string = process.cwd(),
   agentDir: string = getAgentDir(),
 ): string | null {
@@ -208,10 +211,21 @@ export function readConfigDefaultModel(
     join(agentDir, "config.yaml"),
   ];
   for (const path of candidates) {
-    const found = readConfigDefaultModelFromFile(path);
+    const found = readConfigModelRoleFromFile(path, role);
     if (found) return found;
   }
   return null;
+}
+
+export function readConfigDefaultModelFromFile(configPath: string): string | null {
+  return readConfigModelRoleFromFile(configPath, "default");
+}
+
+export function readConfigDefaultModel(
+  cwd: string = process.cwd(),
+  agentDir: string = getAgentDir(),
+): string | null {
+  return readConfigModelRole("default", cwd, agentDir);
 }
 
 function formatYamlScalar(value: string): string {
