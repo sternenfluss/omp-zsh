@@ -16,6 +16,12 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_BTW_ID=""
   export OMP_ZSH_SERVICE_TIER=""
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
+  typeset -g OMP_ZSH_LAST_TURN_ROOT=""
+  typeset -g OMP_ZSH_LAST_TURN_TREE=""
+  typeset -g OMP_ZSH_LAST_TURN_HEAD=""
+  typeset -g OMP_ZSH_LAST_COMMIT_SHA=""
+  typeset -g OMP_ZSH_UNDO_REDO_ROOT=""
+  typeset -g OMP_ZSH_UNDO_REDO_TREE=""
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -118,7 +124,15 @@ _omp_zsh_print_help() {
   print -r -- "  :changelog [args]     Show omp changelog (alias: :news)"
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
-  print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
+  print -r -- "  :git [rev|ui]         Open omp fullscreen split-diff UI (:git ui for panel; alias: :g)"
+  print -r -- "  :diff [turn|staged|…] Fast inline git diff (:diff turn = last agent turn; ::diff opens omp git; alias: :d)"
+  print -r -- "  :commit [instr|flags] Generate commit message & commit (omp commit; supports --amend; ::commit opens UI)"
+  print -r -- "  :commit-preview [ctx] Generate commit message & preload git commit into prompt buffer (alias: :cp)"
+  print -r -- "  :undo [commit|turn|…] Safe rollback of last :commit, last agent turn, or file (:undo redo reverses)"
+  print -r -- "  :gs                   Compact git status with last-turn (*) markers"
+  print -r -- "  :stash [msg|pop|list] Quick git stash push -u / pop / list"
+  print -r -- "  :gb [name|-c name]    Git branch list / switch (distinct from :branch rewind)"
+  print -r -- "  :wt [list|add|clear]  Manage Git & ovnfs worktrees (omp worktree)"
   print -r -- "  :tui [prompt]         Open current shell session in full interactive omp TUI (alias: :+[prompt])"
   print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
   print -r -- "  :login [provider|q]   Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
@@ -127,7 +141,7 @@ _omp_zsh_print_help() {
   print -r -- "  :info                 Show shell session ID, file, model, tier, extra dirs, todos, and goal (:session info)"
   print -r -- "  :status [filter]      Interactive fzf Extension Control Center overview (alias: :extensions)"
   print -r -- "  :help                 Show this help"
-  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases work too. Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases work too; ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -845,6 +859,64 @@ _omp_zsh_run_delete() {
   return $rc
 }
 
+_omp_zsh_git_capture_turn_snapshot() {
+  [[ "${OMP_ZSH_GIT_SNAPSHOT:-1}" == "0" ]] && return 0
+  local root git_dir head tmp_idx tree
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  head=$(git rev-parse HEAD 2>/dev/null || true)
+  tmp_idx=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-idx.XXXXXX") || return 0
+  if [[ -f "${git_dir}/index" ]]; then
+    cp -f "${git_dir}/index" "$tmp_idx" 2>/dev/null || rm -f "$tmp_idx"
+  else
+    rm -f "$tmp_idx"
+  fi
+  tree=$(GIT_INDEX_FILE="$tmp_idx" GIT_WORK_TREE="$root" git add -A 2>/dev/null && GIT_INDEX_FILE="$tmp_idx" git write-tree 2>/dev/null)
+  rm -f "$tmp_idx"
+  if [[ -n "$tree" ]]; then
+    OMP_ZSH_LAST_TURN_ROOT="$root"
+    OMP_ZSH_LAST_TURN_TREE="$tree"
+    OMP_ZSH_LAST_TURN_HEAD="$head"
+  fi
+}
+
+_omp_zsh_open_omp_git() {
+  local raw_arg="$1"
+  if [[ -n "$raw_arg" ]]; then
+    local -a git_parts=("${(Q)${(z)raw_arg}[@]}")
+    command omp git "${git_parts[@]}"
+  else
+    command omp git
+  fi
+}
+
+_omp_zsh_dispatch_git_ui() {
+  local ui_cmd="$1" raw_arg="$2"
+  case "$ui_cmd" in
+    diff|d|git|g)
+      _omp_zsh_open_omp_git "$raw_arg"
+      return $?
+      ;;
+    commit|undo|gs|status|stash|gb|branch)
+      _omp_zsh_open_omp_git "$raw_arg"
+      return $?
+      ;;
+    wt|worktree)
+      if [[ -n "$raw_arg" ]]; then
+        local -a wt_parts=("${(Q)${(z)raw_arg}[@]}")
+        command omp worktree "${wt_parts[@]}"
+      else
+        command omp worktree list
+      fi
+      return $?
+      ;;
+    *)
+      _omp_zsh_err "Unknown '::' UI command: ::${ui_cmd}. Supported: ::diff, ::git, ::commit, ::undo, ::gs, ::stash, ::gb, ::wt"
+      return 1
+      ;;
+  esac
+}
+
 _omp_zsh_run_prompt() {
   local skip_term_ctx=0
   if [[ "$1" == "--no-term-context" ]]; then
@@ -859,6 +931,7 @@ _omp_zsh_run_prompt() {
 
   [[ -z "$prompt" ]] && return 0
   _omp_zsh_prune_stale_session || true
+  _omp_zsh_git_capture_turn_snapshot || true
 
   local state_file
   state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
@@ -991,6 +1064,10 @@ _omp_zsh_dispatch() {
     arg="${arg#"${arg%%[![:space:]]*}"}"
     if [[ "$cmd" != (run|'!'|test|lint) ]]; then
       arg="${arg%"${arg##*[![:space:]]}"}"
+    fi
+    if [[ "$cmd" == :* ]]; then
+      _omp_zsh_dispatch_git_ui "${cmd#:}" "$arg"
+      return $?
     fi
 
     local cli="${_OMP_ZSH_DIR}/src/cli.ts"
@@ -1291,6 +1368,7 @@ _omp_zsh_dispatch() {
             goal_is_control=1
             ;;
         esac
+        (( ! goal_is_control )) && _omp_zsh_git_capture_turn_snapshot || true
         local goal_ack_file=""
         if (( ! goal_is_control )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
           goal_ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || goal_ack_file=""
@@ -1402,16 +1480,187 @@ _omp_zsh_dispatch() {
         fi
         return $?
         ;;
+      git|g)
+        local g_sub="${arg%%[[:space:]]*}"
+        local g_rest="${arg#"$g_sub"}"
+        g_rest="${g_rest#"${g_rest%%[![:space:]]*}"}"
+        case "$g_sub" in
+          ui|panel)
+            _omp_zsh_open_omp_git "$g_rest"
+            return $?
+            ;;
+          status|st)
+            bun "${_OMP_ZSH_DIR}/src/git.ts" status \
+              --cwd "$PWD" \
+              --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" \
+              --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}" \
+              --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+            return $?
+            ;;
+          branch)
+            local -a gb_args=(branch --cwd "$PWD")
+            if [[ -n "$g_rest" ]]; then
+              local -a gb_parts=("${(Q)${(z)g_rest}[@]}")
+              gb_args+=(-- "${gb_parts[@]}")
+            fi
+            bun "${_OMP_ZSH_DIR}/src/git.ts" "${gb_args[@]}"
+            return $?
+            ;;
+          stash)
+            local -a gs_args=(stash --cwd "$PWD")
+            if [[ -n "$g_rest" ]]; then
+              local -a gs_parts=("${(Q)${(z)g_rest}[@]}")
+              gs_args+=(-- "${gs_parts[@]}")
+            fi
+            bun "${_OMP_ZSH_DIR}/src/git.ts" "${gs_args[@]}"
+            return $?
+            ;;
+          *)
+            _omp_zsh_open_omp_git "$arg"
+            return $?
+            ;;
+        esac
+        ;;
+      diff|d)
+        local -a diff_args=(diff --cwd "$PWD" --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}")
+        if [[ -n "$arg" ]]; then
+          local -a d_parts=("${(Q)${(z)arg}[@]}")
+          diff_args+=(-- "${d_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${diff_args[@]}"
+        return $?
+        ;;
+      gs)
+        bun "${_OMP_ZSH_DIR}/src/git.ts" status \
+          --cwd "$PWD" \
+          --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" \
+          --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}" \
+          --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+        return $?
+        ;;
+      stash)
+        local -a stash_args=(stash --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a st_parts=("${(Q)${(z)arg}[@]}")
+          stash_args+=(-- "${st_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${stash_args[@]}"
+        return $?
+        ;;
+      gb)
+        local -a br_args=(branch --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a br_parts=("${(Q)${(z)arg}[@]}")
+          br_args+=(-- "${br_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${br_args[@]}"
+        return $?
+        ;;
+      wt|worktree)
+        if [[ -n "$arg" ]]; then
+          local -a wt_parts=("${(Q)${(z)arg}[@]}")
+          command omp worktree "${wt_parts[@]}"
+        else
+          command omp worktree list
+        fi
+        return $?
+        ;;
       commit)
+        local before_head after_head
+        before_head=$(git rev-parse HEAD 2>/dev/null || true)
         if [[ -z "$arg" ]]; then
           command omp commit
+          rc=$?
+        elif [[ "$arg" == --amend* ]]; then
+          local -a am_parts=("${(Q)${(z)arg}[@]}")
+          command git commit "${am_parts[@]}"
+          rc=$?
         elif [[ "$arg" == -* ]]; then
           local -a cm_parts=("${(Q)${(z)arg}[@]}")
           command omp commit "${cm_parts[@]}"
+          rc=$?
         else
           command omp commit -c "$arg"
+          rc=$?
         fi
-        return $?
+        if (( rc == 0 )); then
+          after_head=$(git rev-parse HEAD 2>/dev/null || true)
+          if [[ -n "$after_head" && "$after_head" != "$before_head" ]]; then
+            OMP_ZSH_LAST_COMMIT_SHA="$after_head"
+          fi
+        fi
+        return $rc
+        ;;
+      commit-preview|cp)
+        local -a cp_args=(commit-preview --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a cp_parts=("${(Q)${(z)arg}[@]}")
+          local -a cp_pos=()
+          local tok
+          local i=1
+          while (( i <= ${#cp_parts[@]} )); do
+            tok="${cp_parts[i]}"
+            case "$tok" in
+              -s|--staged|-a|--all)
+                cp_args+=("$tok")
+                ;;
+              -m|--model)
+                if (( i + 1 <= ${#cp_parts[@]} )); then
+                  (( i++ ))
+                  cp_args+=(--model "${cp_parts[i]}")
+                fi
+                ;;
+              *)
+                cp_pos+=("$tok")
+                ;;
+            esac
+            (( i++ ))
+          done
+          (( ${#cp_pos[@]} > 0 )) && cp_args+=(-- "${cp_pos[*]}")
+        fi
+        local cp_cmd
+        cp_cmd=$(bun "${_OMP_ZSH_DIR}/src/git.ts" "${cp_args[@]}")
+        rc=$?
+        if (( rc == 0 )) && [[ -n "$cp_cmd" ]]; then
+          if [[ -o interactive ]]; then
+            print -z -- "$cp_cmd"
+          else
+            print -r -- "$cp_cmd"
+          fi
+        fi
+        return $rc
+        ;;
+      undo)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-undo.XXXXXX") || return 1
+        local -a undo_args=(
+          undo
+          --cwd "$PWD"
+          --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+          --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}"
+          --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}"
+          --redo-tree "${OMP_ZSH_UNDO_REDO_TREE:-}"
+          --redo-root "${OMP_ZSH_UNDO_REDO_ROOT:-}"
+          --state-file "$state_file"
+        )
+        if [[ -n "$arg" ]]; then
+          local -a u_parts=("${(Q)${(z)arg}[@]}")
+          local -a u_pos=()
+          local utok
+          for utok in "${u_parts[@]}"; do
+            case "$utok" in
+              -y|--yes) undo_args+=("$utok") ;;
+              *) u_pos+=("$utok") ;;
+            esac
+          done
+          (( ${#u_pos[@]} > 0 )) && undo_args+=(-- "${u_pos[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${undo_args[@]}"
+        rc=$?
+        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
+          source "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
         ;;
       pin)
         _omp_zsh_prune_stale_session || true
@@ -2181,7 +2430,15 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'changelog\tShow omp changelog (alias: :news)'
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
-  print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
+  print -r -- $'git\tOpen omp fullscreen split-diff UI (:git ui for panel; alias: :g)'
+  print -r -- $'diff\tFast inline git diff (:diff turn|staged|stat; ::diff opens omp git; alias: :d)'
+  print -r -- $'commit\tGenerate commit message and commit changes (omp commit; --amend; ::commit UI)'
+  print -r -- $'commit-preview\tGenerate commit message and preload git commit into prompt buffer (alias: :cp)'
+  print -r -- $'undo\tSafe rollback of last :commit, last agent turn, or file (:undo redo reverses)'
+  print -r -- $'gs\tCompact git status with last-turn (*) markers'
+  print -r -- $'stash\tQuick git stash push -u / pop / list'
+  print -r -- $'gb\tGit branch list / switch (distinct from :branch rewind)'
+  print -r -- $'wt\tManage Git & ovnfs worktrees (omp worktree)'
   print -r -- $'tui\tOpen current shell session in full omp TUI with optional prompt (alias: :+[prompt])'
   print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
@@ -2191,6 +2448,16 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'status\tInteractive fzf Extension Control Center overview (alias: :extensions)'
   print -r -- $'extensions\tInteractive fzf Extension Control Center overview (alias: :status)'
   print -r -- $'help\tShow omp-zsh inline commands help'
+}
+_omp_zsh_complete_ui_commands_list() {
+  print -r -- $'diff\tOpen omp fullscreen split-diff UI (::d)'
+  print -r -- $'git\tOpen omp fullscreen split-diff UI (::g)'
+  print -r -- $'commit\tOpen visual git UI for staging & commit'
+  print -r -- $'undo\tOpen visual git UI to inspect commits/changes'
+  print -r -- $'gs\tOpen visual git UI for working tree changes'
+  print -r -- $'stash\tOpen visual git UI for stashes/changes'
+  print -r -- $'gb\tOpen visual git UI for branches/changes'
+  print -r -- $'wt\tList/manage Git & ovnfs worktrees'
 }
 
 _omp_zsh_complete_widget() {
@@ -2213,25 +2480,32 @@ _omp_zsh_complete_widget() {
     if (( $+commands[fzf] )); then
       local prefix="${LBUFFER#:}"
       local slash=""
-      if [[ "$prefix" == /* ]]; then
+      local list_fn="_omp_zsh_complete_commands_list"
+      local fzf_prompt="omp-zsh> "
+      if [[ "$prefix" == :* ]]; then
+        slash=":"
+        prefix="${prefix#:}"
+        list_fn="_omp_zsh_complete_ui_commands_list"
+        fzf_prompt="omp-zsh ui> "
+      elif [[ "$prefix" == /* ]]; then
         slash="/"
         prefix="${prefix#/}"
       fi
       local selection chosen
-      selection=$(_omp_zsh_complete_commands_list | fzf \
+      selection=$("$list_fn" | fzf \
         --delimiter=$'\t' \
         --with-nth=1,2 \
         --layout=reverse \
         --height=45% \
         --border=rounded \
-        --prompt="omp-zsh> " \
+        --prompt="$fzf_prompt" \
         --query="$prefix" \
         --select-1 \
         --exit-0)
       chosen="${selection%%$'\t'*}"
       if [[ -n "$chosen" ]]; then
         case "$chosen" in
-          new|tui|fork|status|help|doctor|context|tools|retry)
+          new|tui|fork|status|help|doctor|context|tools|retry|gs)
             LBUFFER=":${slash}${chosen}"
             ;;
           *)
@@ -2408,28 +2682,47 @@ _omp_zsh_highlight_paint() {
   local -i i j tok_start tok_end arg_idx colon_pos run_options=1
   local cmd norm_cmd token base effort ch
 
-  # 1. Meta-commands (`:<cmd>` or `:/<cmd>`, no space after `:`)
+  # 1. Meta-commands (`:<cmd>`, `:/<cmd>`, or `::<git-ui-cmd>`, no space after `:`)
   if [[ "${buf[2]}" != [[:space:]] ]]; then
-    i=2
-    [[ "${buf[i]}" == '/' ]] && (( i++ ))
-    if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
-      (( i++ ))
-    else
+    if [[ "${buf[2]}" == ':' ]]; then
+      _omp_zsh_hl_add 1 2 omp-prefix
+      i=3
       while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
         (( i++ ))
       done
+      if (( i > 3 )); then
+        norm_cmd="${buf[3,i-1]}"
+        case "$norm_cmd" in
+          diff|d|git|g|commit|undo|gs|status|stash|gb|branch|wt|worktree)
+            _omp_zsh_hl_add 2 $(( i - 1 )) omp-command
+            ;;
+          *)
+            _omp_zsh_hl_add 2 $(( i - 1 )) omp-command-unknown
+            ;;
+        esac
+      fi
+    else
+      i=2
+      [[ "${buf[i]}" == '/' ]] && (( i++ ))
+      if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
+        (( i++ ))
+      else
+        while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
+          (( i++ ))
+        done
+      fi
+      # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
+      cmd="${buf[2,i-1]}"
+      norm_cmd="${cmd#/}"
+      case "$norm_cmd" in
+        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+          _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
+          ;;
+        *)
+          _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
+          ;;
+      esac
     fi
-    # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
-    cmd="${buf[2,i-1]}"
-    norm_cmd="${cmd#/}"
-    case "$norm_cmd" in
-      new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
-        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
-        ;;
-      *)
-        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
-        ;;
-    esac
 
     case "$norm_cmd" in
       ask|sage|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)

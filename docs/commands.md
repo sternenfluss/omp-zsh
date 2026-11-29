@@ -192,7 +192,16 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:logout [provider]` | Log out a stored provider credential via sessionless RPC (`get_logout_accounts` + `fzf` picker + `logout`) |
 | `:usage [args]` | Show provider usage and rate limits (`omp usage`) |
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
-| `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
+| `:git [rev\|ui]` *(alias `:g`)* | Open `omp`'s native fullscreen split-diff, staging sidebar & commit composer (`omp git [rev]`). Subcommands: `:git ui` (panel UI), `:git status`, `:git branch`, `:git stash`. |
+| `:diff [turn\|staged\|stat\|ref]` *(alias `:d`)* | Fast inline colored git diff (`delta`/`less -FRX` auto-paged). `:diff turn` shows only files changed since the last `:`/`:goal` turn (including new untracked files); `::diff [rev]` opens `omp git [rev]`. |
+| `:commit [instructions\|flags\|--amend]` | Generate commit message and commit (`omp commit`; non-flag text passed as `-c <instructions>`; `--amend` runs `git commit --amend`). Records commit SHA for `:undo`. `::commit` opens visual git UI. |
+| `:commit-preview [ctx]` *(alias `:cp`)* | Generate a Conventional Commit message (`-s`/`--staged`, `-a`/`--all`, `-m <model>`) and preload `git commit -m '...'` into your Zsh prompt buffer (`print -z`) for editing before Enter. |
+| `:undo [commit\|turn\|file\|redo]` | Safe rollback with diff stat & `[y/N]` confirm (`-y` skips confirm): soft-resets last `:commit` (warns if pushed), reverts last agent turn (`:undo turn`), or restores one file. Saves pre-undo snapshot so `:undo redo` reverses it. |
+| `:gs` | Compact git status showing branch, ahead/behind, staged/modified/untracked counts, and `*` markers on files modified in the last agent turn. |
+| `:stash [msg\|pop\|apply\|list]` | Quick `git stash push -u` (with optional message) when dirty, `git stash list` when clean, or forwards standard `git stash` subcommands. |
+| `:gb [name\|-c name\|-]` | Git branch list/switcher (`git switch`, distinct from `:branch` conversation rewind). |
+| `:wt [list\|add\|clear]` *(alias `:worktree`)* | Manage linked Git and `omp` `ovnfs` worktrees (`omp worktree`). |
+| `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`, `::undo`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
 | `:info` *(alias `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
 | `:status [list\|filter]` *(alias `:extensions`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
