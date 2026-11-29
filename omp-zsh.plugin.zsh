@@ -79,7 +79,7 @@ _omp_zsh_print_help() {
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :fast [on|ultra|off]  Toggle fast/priority service tier (shown in prompt & :info)"
   print -r -- "  :slow [on|off|status] Toggle slow/flex service tier (shown in prompt & :info)"
-  print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
+  print -r -- "  :sessions [query]     Interactive session picker (Tab mark, Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
   print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
@@ -669,7 +669,7 @@ _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
-  local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE=""
+  local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE="" OMP_ZSH_DELETED_COUNT=""
   local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
   local OMP_ZSH_PREFILL="" OMP_ZSH_TREE_MSG=""
   source "$state_file"
@@ -779,14 +779,18 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_SESSION_FILE=""
       export OMP_ZSH_MODEL=""
       export OMP_ZSH_BTW_ID=""
-      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+      if [[ "$OMP_ZSH_DELETED_COUNT" == <-> ]] && (( OMP_ZSH_DELETED_COUNT > 1 )); then
+        _omp_zsh_dim "Deleted ${OMP_ZSH_DELETED_COUNT} sessions (including active session). Next ':' starts a new session."
+      elif [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}. Next ':' starts a new session."
       else
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}. Next ':' starts a new session."
       fi
       ;;
     deleted)
-      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+      if [[ "$OMP_ZSH_DELETED_COUNT" == <-> ]] && (( OMP_ZSH_DELETED_COUNT > 1 )); then
+        _omp_zsh_dim "Deleted ${OMP_ZSH_DELETED_COUNT} sessions."
+      elif [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
         _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}"
       else
         _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}."
@@ -1004,9 +1008,9 @@ _omp_zsh_dispatch() {
       resume)
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         if [[ -z "$arg" ]]; then
-          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
         else
-          bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$arg"
+          bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file" -- "$arg"
         fi
         rc=$?
         if (( rc == 0 )); then

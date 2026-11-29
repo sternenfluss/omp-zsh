@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { formatFzfHeader, getFzfPaneWidth, runFzf, shQuote } from "./fzf.ts";
+import { formatFzfHeader, getFzfPaneWidth, runFzf, shQuote, type RunFzfResult } from "./fzf.ts";
 import {
   THINKING_LEVELS,
   filterModels,
@@ -13,6 +13,7 @@ import {
 import {
   appendResetBoundary,
   checkSessionLease,
+  checkSessionLeases,
   copyToClipboard,
   deleteSessionFiles,
   dumpSessionTranscript,
@@ -31,14 +32,16 @@ import {
   setSessionPinned,
   updateConfigDefaultModel,
   type CopyKind,
+  type LeaseStatus,
   type SessionSummary,
 } from "./session.ts";
 import type { TuiExitState } from "./term-context-ext.ts";
 
 const RESET = "\x1b[0m";
+const BOLD = "\x1b[1m";
 const DIM = "\x1b[2;38;5;245m";
 const RED = "\x1b[31m";
-
+const YELLOW = "\x1b[33m";
 const SELF_PATH = fileURLToPath(import.meta.url);
 
 function writeVars(stateFile: string | undefined, vars: Record<string, string | undefined>): void {
@@ -584,107 +587,250 @@ function cmdSessionsList(argv: string[]): number {
   return 0;
 }
 
-function cmdSessionsPick(argv: string[]): number {
+export interface DeleteCandidate {
+  file: string;
+  summary: SessionSummary | null;
+  id: string;
+  shortId: string;
+  title: string;
+  isActive: boolean;
+}
+
+export interface BatchDeleteOutcome {
+  exitCode: number;
+  cancelled: boolean;
+  deletedCount: number;
+  deletedActive: boolean;
+  lastDeletedId: string;
+  lastDeletedTitle: string;
+  heldCount: number;
+  failedCount: number;
+}
+
+export interface SessionsPickDeps {
+  runFzf?: (lines: string[], extraArgs: string[]) => RunFzfResult;
+  hasFzf?: () => boolean;
+  isTTY?: boolean;
+  checkLeases?: (ids: string[]) => Map<string, LeaseStatus>;
+  confirmDelete?: (targets: DeleteCandidate[], heldSkipped: DeleteCandidate[]) => boolean;
+  cacheDir?: string;
+}
+
+export function parseFzfSelectedFiles(lines: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    const file = (tab === -1 ? line : line.slice(0, tab)).trim();
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    out.push(file);
+  }
+  return out;
+}
+
+export function parseSessionsPickOutput(stdout: string): {
+  query: string;
+  key: string;
+  files: string[];
+} {
+  const normalized = stdout.replace(/\r?\n$/, "");
+  const outLines = normalized.split("\n");
+  const query = outLines[0] ?? "";
+  const key = (outLines[1] ?? "").trim();
+  const files = parseFzfSelectedFiles(outLines.slice(2));
+  return { query, key, files };
+}
+
+export function formatDeleteStatusBanner(outcome: BatchDeleteOutcome): string {
+  if (outcome.cancelled) return "Deletion cancelled";
+  if (outcome.deletedCount === 0) {
+    if (outcome.heldCount > 0) {
+      return `Skipped ${outcome.heldCount} open session${outcome.heldCount === 1 ? "" : "s"} (held by running omp)`;
+    }
+    return "No sessions deleted";
+  }
+  const base =
+    outcome.deletedCount === 1
+      ? `Deleted 1 session (${outcome.lastDeletedId})`
+      : `Deleted ${outcome.deletedCount} sessions`;
+  const notes: string[] = [];
+  if (outcome.deletedActive) notes.push("active session cleared");
+  if (outcome.heldCount > 0) notes.push(`${outcome.heldCount} held skipped`);
+  if (outcome.failedCount > 0) notes.push(`${outcome.failedCount} failed`);
+  return notes.length > 0 ? `${base} (${notes.join(", ")})` : base;
+}
+
+export function cmdSessionsPick(argv: string[], deps: SessionsPickDeps = {}): number {
   const { flags, positional } = parseFlags(argv);
   const cwd = strFlag(flags, "--cwd");
   const active = strFlag(flags, "--active") || "";
   const activeFile = strFlag(flags, "--active-file") || "";
-  const query = strFlag(flags, "--query") ?? positional.join(" ");
+  const initialQuery = strFlag(flags, "--query") ?? positional.join(" ");
   const stateFile = strFlag(flags, "--state-file");
-  if (!Bun.which("fzf") || !process.stderr.isTTY) {
+  const fzfAvailable = deps.hasFzf ? deps.hasFzf() : Boolean(Bun.which("fzf"));
+  const isTTY = deps.isTTY ?? Boolean(process.stderr.isTTY);
+  if (!fzfAvailable || !isTTY) {
     return cmdSessionsList(argv);
   }
 
-  const sessions = listSessions({ cwd, limit: 200 });
-  if (sessions.length === 0 && !cwd) {
-    process.stderr.write(`${DIM}No omp sessions found.${RESET}\n`);
-    return 0;
-  }
-
-  const lines = sessions.map((s) => `${s.file}\t${formatSessionDisplay(s, active, true)}`);
+  const runFzfFn = deps.runFzf ?? runFzf;
   const currentDir = cwd || process.cwd();
-  const reloadLocal = `bun ${shQuote(SELF_PATH)} sessions-list --cwd ${shQuote(currentDir)} --fzf-lines --active ${shQuote(active)}`;
-  const reloadAll = `bun ${shQuote(SELF_PATH)} sessions-list --fzf-lines --active ${shQuote(active)}`;
   const previewCmd = `bun ${shQuote(SELF_PATH)} session-preview {1}`;
 
-  const fzfArgs = [
-    "--ansi",
-    "--delimiter=\t",
-    "--with-nth=2..",
-    "--layout=reverse",
-    "--height=75%",
-    "--border=rounded",
-    `--prompt=${cwd ? "session (cwd)> " : "session> "}`,
-    `--header=${formatFzfHeader(
-      null,
-      [
-        ["Enter", "attach"],
-        ["^O", "tui"],
-        ["^D", "delete"],
-        ["^L", "cwd"],
-        ["^A", "all"],
-        ["^N", "new"],
-      ],
-      { maxWidth: getFzfPaneWidth(0) },
-    )}`,
-    "--expect=ctrl-o,ctrl-n,ctrl-d",
-    `--preview=${previewCmd}`,
-    "--preview-window=down:45%:wrap:border-top",
-    `--bind=ctrl-l:reload(${reloadLocal})+change-prompt(session (cwd)> )`,
-    `--bind=ctrl-a:reload(${reloadAll})+change-prompt(session> )`,
-  ];
-  if (query.trim()) {
-    fzfArgs.push("--query", query.trim());
-  }
+  let currentActive = active;
+  let currentActiveFile = activeFile;
+  let currentQuery = initialQuery;
+  let statusLine: string | null = null;
+  let totalDeletedCount = 0;
+  let deletedActive = false;
+  let lastDeletedId = "";
+  let lastDeletedTitle = "";
 
-  const res = runFzf(lines, fzfArgs);
-  if (res.code !== 0) {
-    return 0;
-  }
-
-  const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
-  const key = (outLines[0] ?? "").trim();
-  const selectedLine = outLines[1] ?? "";
-
-  if (key === "ctrl-n") {
-    writeVars(stateFile, { OMP_ZSH_ACTION: "new" });
-    return 0;
-  }
-
-  const tab = selectedLine.indexOf("\t");
-  const file = (tab === -1 ? selectedLine : selectedLine.slice(0, tab)).trim();
-  if (!file) return 0;
-  if (key === "ctrl-d") {
-    return executeSessionDelete(file, {
-      active,
-      activeFile,
-      stateFile,
-      force: false,
-      yes: false,
+  const flushDeleteStateOnExit = (): void => {
+    if (totalDeletedCount <= 0) return;
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: deletedActive ? "deleted_active" : "deleted",
+      OMP_ZSH_DELETED_COUNT: String(totalDeletedCount),
+      OMP_ZSH_DELETED_ID: lastDeletedId,
+      OMP_ZSH_DELETED_TITLE: lastDeletedTitle,
     });
-  }
+  };
 
-  const summary = readSessionSummary(file);
-  const id = summary?.id || extractSessionIdFromFile(file);
-  if (!id) {
-    process.stderr.write(`${RED}Could not read session ID from ${file}${RESET}\n`);
-    return 1;
-  }
+  while (true) {
+    const sessions = listSessions({ cwd, limit: 200 });
+    if (sessions.length === 0 && !cwd) {
+      if (totalDeletedCount === 0) {
+        process.stderr.write(`${DIM}No omp sessions found.${RESET}\n`);
+      } else {
+        flushDeleteStateOnExit();
+      }
+      return 0;
+    }
 
-  writeVars(stateFile, {
-    OMP_ZSH_ACTION: key === "ctrl-o" ? "tui" : "attach",
-    OMP_ZSH_SESSION_ID: id,
-    OMP_ZSH_SESSION_FILE: file,
-    OMP_ZSH_MODEL: summary?.model || readSessionModel(file) || "",
-    OMP_ZSH_SESSION_TITLE: summary?.title || "",
-  });
-  return 0;
+    let effectiveStatus = statusLine;
+    if (sessions.length === 0 && cwd && totalDeletedCount > 0) {
+      if (listSessions({ limit: 1 }).length === 0) {
+        flushDeleteStateOnExit();
+        return 0;
+      }
+      effectiveStatus = effectiveStatus
+        ? `${effectiveStatus} · no sessions in cwd (^A for all)`
+        : "No sessions in cwd (^A for all)";
+    }
+
+    const lines = sessions.map((s) => `${s.file}\t${formatSessionDisplay(s, currentActive, true)}`);
+    const reloadLocal = `bun ${shQuote(SELF_PATH)} sessions-list --cwd ${shQuote(currentDir)} --fzf-lines --active ${shQuote(currentActive)}`;
+    const reloadAll = `bun ${shQuote(SELF_PATH)} sessions-list --fzf-lines --active ${shQuote(currentActive)}`;
+
+    const fzfArgs = [
+      "--ansi",
+      "--multi",
+      "--print-query",
+      "--delimiter=\t",
+      "--with-nth=2..",
+      "--layout=reverse",
+      "--height=75%",
+      "--border=rounded",
+      `--prompt=${cwd ? "session (cwd)> " : "session> "}`,
+      `--header=${formatFzfHeader(
+        effectiveStatus,
+        [
+          ["Enter", "attach"],
+          ["Tab", "mark"],
+          ["^O", "tui"],
+          ["^D", "delete"],
+          ["^L", "cwd"],
+          ["^A", "all"],
+          ["^N", "new"],
+        ],
+        { maxWidth: getFzfPaneWidth(0) },
+      )}`,
+      "--expect=ctrl-o,ctrl-n,ctrl-d",
+      `--preview=${previewCmd}`,
+      "--preview-window=down:45%:wrap:border-top",
+      `--bind=ctrl-l:reload(${reloadLocal})+change-prompt(session (cwd)> )`,
+      `--bind=ctrl-a:reload(${reloadAll})+change-prompt(session> )`,
+    ];
+    if (currentQuery.trim()) {
+      fzfArgs.push("--query", currentQuery.trim());
+    }
+
+    const res = runFzfFn(lines, fzfArgs);
+    if (res.code !== 0) {
+      flushDeleteStateOnExit();
+      return 0;
+    }
+
+    const parsed = parseSessionsPickOutput(res.stdout);
+    currentQuery = parsed.query;
+
+    if (parsed.key === "ctrl-n") {
+      writeVars(stateFile, { OMP_ZSH_ACTION: "new" });
+      return 0;
+    }
+
+    if (parsed.files.length === 0) {
+      if (parsed.key === "ctrl-d") {
+        statusLine = "No session selected to delete";
+        continue;
+      }
+      flushDeleteStateOnExit();
+      return 0;
+    }
+
+    if (parsed.key === "ctrl-d") {
+      const outcome = executeSessionDeleteBatch(parsed.files, {
+        active: currentActive,
+        activeFile: currentActiveFile,
+        stateFile,
+        writeState: false,
+        force: false,
+        yes: false,
+        isTTY,
+        checkLeases: deps.checkLeases,
+        confirmDelete: deps.confirmDelete,
+        cacheDir: deps.cacheDir,
+      });
+      if (outcome.deletedCount > 0) {
+        totalDeletedCount += outcome.deletedCount;
+        lastDeletedId = outcome.lastDeletedId;
+        lastDeletedTitle = outcome.lastDeletedTitle;
+        if (outcome.deletedActive) {
+          deletedActive = true;
+          currentActive = "";
+          currentActiveFile = "";
+        }
+      }
+      statusLine = formatDeleteStatusBanner(outcome);
+      continue;
+    }
+
+    const file = parsed.files[0];
+    const summary = readSessionSummary(file);
+    const id = summary?.id || extractSessionIdFromFile(file);
+    if (!id) {
+      process.stderr.write(`${RED}Could not read session ID from ${file}${RESET}\n`);
+      return 1;
+    }
+
+    writeVars(stateFile, {
+      OMP_ZSH_ACTION: parsed.key === "ctrl-o" ? "tui" : "attach",
+      OMP_ZSH_SESSION_ID: id,
+      OMP_ZSH_SESSION_FILE: file,
+      OMP_ZSH_MODEL: summary?.model || readSessionModel(file) || "",
+      OMP_ZSH_SESSION_TITLE: summary?.title || "",
+    });
+    return 0;
+  }
 }
 
 function cmdSessionsResolve(argv: string[]): number {
   const { flags, positional } = parseFlags(argv);
   const query = positional.join(" ").trim();
   const active = strFlag(flags, "--active") || "";
+  const activeFile = strFlag(flags, "--active-file") || "";
   const stateFile = strFlag(flags, "--state-file");
 
   if (!query) {
@@ -727,6 +873,7 @@ function cmdSessionsResolve(argv: string[]): number {
       return cmdSessionsPick([
         "--active",
         active,
+        ...(activeFile ? ["--active-file", activeFile] : []),
         "--query",
         query,
         ...(stateFile ? ["--state-file", stateFile] : []),
@@ -771,19 +918,49 @@ function cmdSessionContinue(argv: string[]): number {
   return 0;
 }
 
-function confirmDeletePrompt(
-  summary: SessionSummary | null,
-  id: string,
-  file: string,
-  isActive: boolean,
-): boolean {
-  const shortId = (summary?.shortId || id.slice(0, 8) || "session").trim();
-  const tag = isActive ? "ACTIVE session" : "session";
-  const preview = renderSessionPreview(file, 4).trimEnd();
-  if (preview) {
-    process.stderr.write(`\n${preview}\n\n`);
+export function formatDeleteConfirmQuestion(targets: DeleteCandidate[]): string {
+  if (targets.length === 1) {
+    const t = targets[0];
+    const tag = t.isActive ? "ACTIVE session" : "session";
+    return `Delete 1 ${tag} (${t.shortId})? [y/N] `;
   }
-  process.stderr.write(`Delete ${tag} ${shortId}? [y/N] `);
+  const hasActive = targets.some((t) => t.isActive);
+  const activeSuffix = hasActive ? " (including ACTIVE session)" : "";
+  return `Delete ${targets.length} sessions${activeSuffix}? [y/N] `;
+}
+
+function confirmDeleteBatchPrompt(
+  targets: DeleteCandidate[],
+  heldSkipped: DeleteCandidate[],
+): boolean {
+  if (heldSkipped.length > 0) {
+    const skippedIds = heldSkipped.map((t) => t.shortId).join(", ");
+    process.stderr.write(
+      `\n${YELLOW}Skipping ${heldSkipped.length} open session${heldSkipped.length === 1 ? "" : "s"} (held by running omp): ${skippedIds}${RESET}\n`,
+    );
+  }
+
+  if (targets.length === 1) {
+    const preview = renderSessionPreview(targets[0].file, 4).trimEnd();
+    if (preview) {
+      process.stderr.write(`\n${preview}\n\n`);
+    }
+  } else {
+    const maxShown = 15;
+    process.stderr.write(`\n${BOLD}Sessions to delete (${targets.length}):${RESET}\n`);
+    for (const t of targets.slice(0, maxShown)) {
+      const activeBadge = t.isActive ? ` ${YELLOW}[ACTIVE]${RESET}` : "";
+      const rawTitle = (t.title || "(untitled)").replace(/\s+/g, " ").trim();
+      const title = rawTitle.length > 72 ? `${rawTitle.slice(0, 71)}…` : rawTitle;
+      process.stderr.write(`  ${DIM}•${RESET} ${t.shortId}${activeBadge}  ${title}\n`);
+    }
+    if (targets.length > maxShown) {
+      process.stderr.write(`  ${DIM}… and ${targets.length - maxShown} more${RESET}\n`);
+    }
+    process.stderr.write("\n");
+  }
+
+  process.stderr.write(formatDeleteConfirmQuestion(targets));
   let fd: number | null = null;
   try {
     fd = openSync("/dev/tty", "r");
@@ -811,24 +988,33 @@ function confirmDeletePrompt(
   }
 }
 
-function pickSessionFileForDelete(active: string, query: string): string | null {
-  if (!Bun.which("fzf") || !process.stderr.isTTY) return null;
+function pickSessionFilesForDelete(active: string, query: string): string[] {
+  if (!Bun.which("fzf") || !process.stderr.isTTY) return [];
   const sessions = listSessions({ limit: 200 });
   if (sessions.length === 0) {
     process.stderr.write(`${DIM}No omp sessions found.${RESET}\n`);
-    return null;
+    return [];
   }
   const lines = sessions.map((s) => `${s.file}\t${formatSessionDisplay(s, active, true)}`);
   const previewCmd = `bun ${shQuote(SELF_PATH)} session-preview {1}`;
   const fzfArgs = [
     "--ansi",
+    "--multi",
     "--delimiter=\t",
     "--with-nth=2..",
     "--layout=reverse",
     "--height=75%",
     "--border=rounded",
-    "--prompt=delete session> ",
-    "--header=Enter: delete selected session  Esc: cancel",
+    "--prompt=delete session(s)> ",
+    `--header=${formatFzfHeader(
+      null,
+      [
+        ["Tab", "mark"],
+        ["Enter", "delete"],
+        ["Esc", "cancel"],
+      ],
+      { maxWidth: getFzfPaneWidth(0) },
+    )}`,
     `--preview=${previewCmd}`,
     "--preview-window=down:45%:wrap:border-top",
   ];
@@ -836,58 +1022,171 @@ function pickSessionFileForDelete(active: string, query: string): string | null 
     fzfArgs.push("--query", query.trim());
   }
   const res = runFzf(lines, fzfArgs);
-  if (res.code !== 0) return null;
-  const selectedLine = res.stdout.replace(/\r?\n$/, "").split("\n")[0] ?? "";
-  const tab = selectedLine.indexOf("\t");
-  const file = (tab === -1 ? selectedLine : selectedLine.slice(0, tab)).trim();
-  return file || null;
+  if (res.code !== 0) return [];
+  return parseFzfSelectedFiles(res.stdout.replace(/\r?\n$/, "").split("\n"));
 }
 
-function executeSessionDelete(
-  file: string,
-  opts: { active: string; activeFile: string; stateFile?: string; force: boolean; yes: boolean },
-): number {
-  const summary = readSessionSummary(file);
-  const id = summary?.id || extractSessionIdFromFile(file) || "";
-  const shortId = summary?.shortId || id.slice(0, 8) || "session";
-  const title = summary?.title || "";
-  const isActive = Boolean((opts.active && id === opts.active) || (opts.activeFile && file === opts.activeFile));
-
-  if (!opts.force && id) {
-    const lease = checkSessionLease(id);
-    if (lease === "held") {
-      process.stderr.write(
-        `${RED}Session ${shortId} is currently open in a running omp process. Close it first (or pass --force).${RESET}\n`,
-      );
-      return 1;
-    }
+export function executeSessionDeleteBatch(
+  files: string[],
+  opts: {
+    active: string;
+    activeFile: string;
+    stateFile?: string;
+    writeState?: boolean;
+    force: boolean;
+    yes: boolean;
+    isTTY?: boolean;
+    checkLeases?: (ids: string[]) => Map<string, LeaseStatus>;
+    confirmDelete?: (targets: DeleteCandidate[], heldSkipped: DeleteCandidate[]) => boolean;
+    cacheDir?: string;
+  },
+): BatchDeleteOutcome {
+  const uniqueFiles = Array.from(new Set(files.map((f) => f.trim()).filter(Boolean)));
+  if (uniqueFiles.length === 0) {
+    return {
+      exitCode: 0,
+      cancelled: false,
+      deletedCount: 0,
+      deletedActive: false,
+      lastDeletedId: "",
+      lastDeletedTitle: "",
+      heldCount: 0,
+      failedCount: 0,
+    };
   }
 
-  if (!opts.force && !opts.yes) {
-    if (!process.stderr.isTTY) {
-      process.stderr.write(
-        `${RED}Refusing to delete session ${shortId} without TTY confirmation (pass --force or --yes).${RESET}\n`,
-      );
-      return 1;
-    }
-    if (!confirmDeletePrompt(summary, id, file, isActive)) {
-      process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
-      return 0;
-    }
-  }
-
-  const res = deleteSessionFiles(file, { force: opts.force });
-  if (!res.deleted) {
-    process.stderr.write(`${RED}Failed to delete session ${shortId}: ${res.error || res.reason}${RESET}\n`);
-    return 1;
-  }
-
-  writeVars(opts.stateFile, {
-    OMP_ZSH_ACTION: isActive ? "deleted_active" : "deleted",
-    OMP_ZSH_DELETED_ID: shortId,
-    OMP_ZSH_DELETED_TITLE: title,
+  const candidates: DeleteCandidate[] = uniqueFiles.map((file) => {
+    const summary = readSessionSummary(file);
+    const id = summary?.id || extractSessionIdFromFile(file) || "";
+    const shortId = summary?.shortId || id.slice(0, 8) || "session";
+    const title = summary?.title || "";
+    const isActive = Boolean(
+      (opts.active && id === opts.active) || (opts.activeFile && file === opts.activeFile),
+    );
+    return { file, summary, id, shortId, title, isActive };
   });
-  return 0;
+
+  const leaseMap = opts.force
+    ? new Map<string, LeaseStatus>()
+    : (opts.checkLeases ?? checkSessionLeases)(candidates.map((c) => c.id).filter(Boolean));
+
+  const held: DeleteCandidate[] = [];
+  const deletable: DeleteCandidate[] = [];
+  for (const c of candidates) {
+    if (!opts.force && c.id && leaseMap.get(c.id) === "held") {
+      held.push(c);
+    } else {
+      deletable.push(c);
+    }
+  }
+
+  if (deletable.length === 0) {
+    if (held.length === 1) {
+      process.stderr.write(
+        `${RED}Session ${held[0].shortId} is currently open in a running omp process. Close it first (or pass --force).${RESET}\n`,
+      );
+    } else {
+      process.stderr.write(
+        `${RED}All ${held.length} selected sessions are currently open in running omp processes. Close them first (or pass --force).${RESET}\n`,
+      );
+    }
+    return {
+      exitCode: 1,
+      cancelled: false,
+      deletedCount: 0,
+      deletedActive: false,
+      lastDeletedId: "",
+      lastDeletedTitle: "",
+      heldCount: held.length,
+      failedCount: 0,
+    };
+  }
+
+  const shouldWriteState = opts.writeState !== false;
+  const isTTY = opts.isTTY ?? Boolean(process.stderr.isTTY);
+  if (!opts.force && !opts.yes) {
+    if (!isTTY) {
+      const label = deletable.length === 1 ? `session ${deletable[0].shortId}` : `${deletable.length} sessions`;
+      process.stderr.write(
+        `${RED}Refusing to delete ${label} without TTY confirmation (pass --force or --yes).${RESET}\n`,
+      );
+      return {
+        exitCode: 1,
+        cancelled: false,
+        deletedCount: 0,
+        deletedActive: false,
+        lastDeletedId: "",
+        lastDeletedTitle: "",
+        heldCount: held.length,
+        failedCount: 0,
+      };
+    }
+    const confirmed = (opts.confirmDelete ?? confirmDeleteBatchPrompt)(deletable, held);
+    if (!confirmed) {
+      if (shouldWriteState) {
+        process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
+      }
+      return {
+        exitCode: 0,
+        cancelled: true,
+        deletedCount: 0,
+        deletedActive: false,
+        lastDeletedId: "",
+        lastDeletedTitle: "",
+        heldCount: held.length,
+        failedCount: 0,
+      };
+    }
+  } else if (held.length > 0) {
+    const skippedIds = held.map((t) => t.shortId).join(", ");
+    process.stderr.write(
+      `${YELLOW}Skipping ${held.length} open session${held.length === 1 ? "" : "s"} (held by running omp): ${skippedIds}${RESET}\n`,
+    );
+  }
+
+  let deletedCount = 0;
+  let deletedActive = false;
+  let lastDeletedId = "";
+  let lastDeletedTitle = "";
+  let failedCount = 0;
+
+  const leaseChecker = (id: string): LeaseStatus => leaseMap.get(id) ?? "unknown";
+  for (const c of deletable) {
+    const res = deleteSessionFiles(c.file, {
+      force: opts.force,
+      leaseChecker,
+      cacheDir: opts.cacheDir,
+    });
+    if (!res.deleted) {
+      process.stderr.write(`${RED}Failed to delete session ${c.shortId}: ${res.error || res.reason}${RESET}\n`);
+      failedCount++;
+      continue;
+    }
+    deletedCount++;
+    lastDeletedId = c.shortId;
+    lastDeletedTitle = c.title;
+    if (c.isActive) deletedActive = true;
+  }
+
+  if (shouldWriteState && deletedCount > 0) {
+    writeVars(opts.stateFile, {
+      OMP_ZSH_ACTION: deletedActive ? "deleted_active" : "deleted",
+      OMP_ZSH_DELETED_COUNT: String(deletedCount),
+      OMP_ZSH_DELETED_ID: lastDeletedId,
+      OMP_ZSH_DELETED_TITLE: lastDeletedTitle,
+    });
+  }
+
+  return {
+    exitCode: deletedCount === 0 && failedCount > 0 ? 1 : 0,
+    cancelled: false,
+    deletedCount,
+    deletedActive,
+    lastDeletedId,
+    lastDeletedTitle,
+    heldCount: held.length,
+    failedCount,
+  };
 }
 
 function cmdSessionDelete(argv: string[]): number {
@@ -899,20 +1198,20 @@ function cmdSessionDelete(argv: string[]): number {
   const yes = Boolean(flags["--yes"]);
   const target = positional.join(" ").trim();
 
-  let targetFile: string | null = null;
+  let targetFiles: string[] = [];
 
   if (target) {
     const direct = findSessionFile(target);
     if (direct) {
-      targetFile = direct;
+      targetFiles = [direct];
     } else {
       const matches = listSessions({ query: target, limit: 50 });
       if (matches.length === 1) {
-        targetFile = matches[0].file;
+        targetFiles = [matches[0].file];
       } else if (matches.length > 1) {
         if (Bun.which("fzf") && process.stderr.isTTY) {
-          targetFile = pickSessionFileForDelete(active, target);
-          if (!targetFile) return 0;
+          targetFiles = pickSessionFilesForDelete(active, target);
+          if (targetFiles.length === 0) return 0;
         } else {
           process.stderr.write(`${DIM}Multiple sessions match "${target}":${RESET}\n`);
           for (const s of matches.slice(0, 15)) {
@@ -934,18 +1233,18 @@ function cmdSessionDelete(argv: string[]): number {
       });
       return 0;
     }
-    targetFile = resolved;
+    targetFiles = [resolved];
   } else {
     if (Bun.which("fzf") && process.stderr.isTTY) {
-      targetFile = pickSessionFileForDelete(active, "");
-      if (!targetFile) return 0;
+      targetFiles = pickSessionFilesForDelete(active, "");
+      if (targetFiles.length === 0) return 0;
     } else {
       process.stderr.write(`${RED}No active session to delete. Pass a session ID or run interactively.${RESET}\n`);
       return 1;
     }
   }
 
-  return executeSessionDelete(targetFile, { active, activeFile, stateFile, force, yes });
+  return executeSessionDeleteBatch(targetFiles, { active, activeFile, stateFile, force, yes }).exitCode;
 }
 
 function cmdSessionInspect(argv: string[]): number {
@@ -1298,4 +1597,6 @@ function main(): number {
   }
 }
 
-process.exit(main());
+if (import.meta.main) {
+  process.exit(main());
+}

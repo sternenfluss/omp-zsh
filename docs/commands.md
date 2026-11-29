@@ -94,12 +94,13 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:tree [-a\|-e\|-c\|-y] [list\|id]` | — | Interactive git-graph `fzf` browser across the active session's full lineage family (`parentSession` forks/rewinds + deleted-ancestor stitching via shared entry IDs + in-session branches) with stable per-lane colors, capped nesting depth, and collapsed linear runs. `-a`/`--all` includes raw `toolResult`/metadata entries; `-e`/`--expanded` expands all runs; `-c`/`--current` scopes to the current session; `-y`/`--yes` skips confirmation prompts. Selecting a non-tip node in *another* session prompts (`[n]` move leaf in-place / `[a]` attach tip / `[f]` rewind into new session / cancel); `^F` confirms before creating a new session. |
 | `:branch [-i\|-y] [list\|#N\|id]` | `:rewind` | Rewind to a previous user message via `fzf` (`Enter`: rewind in a new session leaving current unchanged — prompts `[y/N]` unless `-y`/`--yes`, preloads prompt into ZLE; `Ctrl-I` / `-i` / `--in-place`: rewind in-place keeping the old branch in `:tree`; `Ctrl-O`: `:tree`) |
 | `:new` | `:reset` | Detach the current shell session so the next `: <prompt>` starts a fresh session (preserves shell command ring buffer) |
-| `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and refuses live sessions unless `-f`/`--force` is passed. `-y`/`--yes` skips confirmation. |
+| `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/multi-picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and skips/refuses live sessions unless `-f`/`--force` is passed. Prompts with delete count unless `-y`/`--yes` is passed. |
 
 ### `:sessions` `fzf` Keybindings
 - `Enter` — attach session to current shell
+- `Tab` / `Shift-Tab` — mark/unmark multiple sessions for batch delete
 - `Ctrl-O` — attach session and open immediately in `:tui`
-- `Ctrl-D` — delete highlighted session (with lease guard and confirmation)
+- `Ctrl-D` — delete highlighted or marked sessions (batch lease guard + count confirmation, then reopens `:sessions`)
 - `Ctrl-L` — filter to sessions in current working directory
 - `Ctrl-A` — show sessions across all directories
 - `Ctrl-N` — clear current shell session (next `:` starts fresh)

@@ -1009,26 +1009,38 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
 export type LeaseStatus = "free" | "held" | "unknown";
 export type LeaseChecker = (sessionId: string) => LeaseStatus;
 
-export function checkSessionLease(sessionId: string): LeaseStatus {
-  const id = sessionId.trim();
-  if (!id) return "free";
+export function checkSessionLeases(sessionIds: string[]): Map<string, LeaseStatus> {
+  const result = new Map<string, LeaseStatus>();
+  const uniqueIds = Array.from(new Set(sessionIds.map((s) => s.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
   try {
-    const res = spawnSync("omp", ["session", "lease", "--json", "--", id], {
+    const res = spawnSync("omp", ["session", "lease", "--json", "--", ...uniqueIds], {
       encoding: "utf8",
       timeout: 5000,
     });
     if (res.status !== 0 || typeof res.stdout !== "string" || !res.stdout.trim()) {
-      return "unknown";
+      for (const id of uniqueIds) result.set(id, "unknown");
+      return result;
     }
     const parsed = JSON.parse(res.stdout) as { held?: unknown; unknown?: unknown };
-    const held = Array.isArray(parsed.held) ? parsed.held : [];
-    const unknown = Array.isArray(parsed.unknown) ? parsed.unknown : [];
-    if (held.includes(id)) return "held";
-    if (unknown.includes(id)) return "unknown";
-    return "free";
+    const held = new Set(Array.isArray(parsed.held) ? parsed.held.map(String) : []);
+    const unknown = new Set(Array.isArray(parsed.unknown) ? parsed.unknown.map(String) : []);
+    for (const id of uniqueIds) {
+      if (held.has(id)) result.set(id, "held");
+      else if (unknown.has(id)) result.set(id, "unknown");
+      else result.set(id, "free");
+    }
+    return result;
   } catch {
-    return "unknown";
+    for (const id of uniqueIds) result.set(id, "unknown");
+    return result;
   }
+}
+
+export function checkSessionLease(sessionId: string): LeaseStatus {
+  const id = sessionId.trim();
+  if (!id) return "free";
+  return checkSessionLeases([id]).get(id) ?? "unknown";
 }
 
 export interface SessionRelatedPaths {
