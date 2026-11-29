@@ -435,7 +435,7 @@ describe("omp-starship-model", () => {
     }
   });
 
-  test("shares twelve-line v4 cache across model, todo, goal, and goal-info modes and invalidates on session changes", () => {
+  test("shares twelve-line v5 cache across model, todo, goal, and goal-info modes and invalidates on session changes", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
     try {
       const sessFile = join(dir, "cache.jsonl");
@@ -472,12 +472,13 @@ describe("omp-starship-model", () => {
       const cached = readFileSync(cacheFile, "utf8");
       const lines = cached.replace(/\n$/, "").split("\n");
       expect(lines).toHaveLength(12);
-      expect(lines[0]).toStartWith("v4:");
+      expect(lines[0]).toStartWith("v5:");
       expect(lines.slice(1)).toEqual([
         "openai/gpt-5", "high", "1000", "0.010000", "1", "2",
         "paused", "12500", "50000", "90", "Fix all flaky tests",
       ]);
-      expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2");
+      expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2 ⏸ goal 25%");
+      expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_GOAL: "0" }, ["--todo"])).toBe("π ☐ 1/2");
       expect(runIndicator(env, ["--goal"])).toBe("π ⏸ goal 25%");
       expect(runIndicator(env, ["--goal-info"])).toBe("paused · Fix all flaky tests (12.5k / 50.0k tokens, 25%, 1m 30s)");
       expect(readFileSync(cacheFile, "utf8")).toBe(cached);
@@ -486,7 +487,8 @@ describe("omp-starship-model", () => {
         { type: "mode_change", mode: "none" },
         { type: "custom", customType: "goal-completed", data: { objective: "Fix all flaky tests", tokensUsed: 25000, tokenBudget: 50000, timeUsedSeconds: 18 } },
       ].map((entry) => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
-      expect(runIndicator(env, ["--todo"])).toBe("π ✓ 3/3");
+      expect(runIndicator(env, ["--todo"])).toBe("π ✓ 3/3 ✓ goal");
+      expect(runIndicator({ ...env, OMP_ZSH_PROMPT_TODO_GOAL: "0" }, ["--todo"])).toBe("π ✓ 3/3");
       expect(runIndicator(env, ["--goal"])).toBe("π ✓ goal");
       expect(runIndicator(env, ["--goal-info"])).toBe("complete · Fix all flaky tests (25.0k / 50.0k tokens, 50%, 18s)");
       expect(runIndicator(env)).toBe("π 1.0k $0.01 openai/gpt-5 ▆ ✓ 3/3 ✓ goal");
@@ -593,6 +595,82 @@ describe("omp-starship-model", () => {
       ].map((e) => JSON.stringify(e)).join("\n") + "\n", { flag: "a" });
       expect(runIndicator({ ...baseEnv, NO_COLOR: "1" }, ["--goal"], dir)).toBe("");
       expect(runIndicator({ ...baseEnv, NO_COLOR: "1" }, ["--goal-info"], dir)).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("renders goal right after todos in --todo (including when all todos are done or zero todos exist)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-goal-"));
+    try {
+      const sessFile = join(dir, "todo-goal.jsonl");
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile };
+      // Goal only (0 todos) still renders via --todo
+      writeFileSync(sessFile, JSON.stringify({
+        type: "mode_change",
+        mode: "goal_paused",
+        data: { goal: { id: "g1", objective: "Finish", status: "paused", tokensUsed: 5000 } },
+      }) + "\n");
+      expect(runIndicator({ ...env, NO_COLOR: "1" }, ["--todo"], dir)).toBe("π ⏸ goal");
+      expect(runIndicator(env, ["--todo"], dir)).toBe("\x1b[1;38;5;171mπ\x1b[0m \x1b[1;33m⏸ goal\x1b[0m");
+
+      // Completed todos + paused goal -> bright π, muted ✓ 2/2, yellow ⏸ goal
+      writeFileSync(sessFile, JSON.stringify({
+        type: "custom", customType: "user_todo_edit", data: { phases: todoPhases(["completed", "completed"]) },
+      }) + "\n", { flag: "a" });
+      expect(runIndicator({ ...env, NO_COLOR: "1" }, ["--todo"], dir)).toBe("π ✓ 2/2 ⏸ goal");
+      expect(runIndicator(env, ["--todo"], dir)).toBe("\x1b[1;38;5;171mπ\x1b[0m \x1b[2;38;5;244m✓ 2/2\x1b[0m \x1b[1;33m⏸ goal\x1b[0m");
+
+      // Completed todos + completed goal -> uniformly muted
+      writeFileSync(sessFile, [
+        { type: "mode_change", mode: "none" },
+        { type: "custom", customType: "goal-completed", data: { objective: "Finish", tokensUsed: 5000 } },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n", { flag: "a" });
+      expect(runIndicator(env, ["--todo"], dir)).toBe("\x1b[2;38;5;244mπ ✓ 2/2 ✓ goal\x1b[0m");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves context token count across zero-token aborted/error assistant turns and falls back to token component sum", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-abort-tok-"));
+    try {
+      const sessFile = join(dir, "aborted.jsonl");
+      writeFileSync(sessFile, [
+        { type: "session", id: "abt001" },
+        { type: "model_change", model: "aigo-gemini/gemini-4-neon" },
+        { type: "thinking_level_change", thinkingLevel: "max" },
+        {
+          type: "message",
+          message: {
+            role: "assistant",
+            stopReason: "toolUse",
+            usage: { input: 52860, output: 562, cacheRead: 0, cacheWrite: 0, totalTokens: 53422, cost: { total: 22.69 } },
+          },
+        },
+        {
+          type: "message",
+          message: {
+            role: "assistant",
+            stopReason: "aborted",
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          },
+        },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1" };
+      expect(runIndicator(env, [], dir)).toBe("π 53.4k $22.69 aigo-gemini/gemini-4-neon █");
+
+      // Provider omitting totalTokens (or setting 0) while populating input+cacheRead+output still computes context tokens, ignoring cost.input
+      writeFileSync(sessFile, JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 1000, output: 200, cacheRead: 60000, cacheWrite: 0, cost: { input: 999, total: 0.05 } },
+        },
+      }) + "\n", { flag: "a" });
+      expect(runIndicator(env, [], dir)).toBe("π 61.2k $22.74 aigo-gemini/gemini-4-neon █");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

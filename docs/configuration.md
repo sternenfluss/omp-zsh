@@ -80,22 +80,16 @@ command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
 format = '$output'
 
-# Optional top-line todo and goal badges (render automatically inside `$all` when active session has todos/goal)
+# Optional top-line todo & goal badge (renders automatically inside `$all` when active session has todos or a goal)
 [custom.omp_todo]
 command = 'omp-starship-model --todo'
-when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
-format = '($output )'
-
-[custom.omp_goal]
-command = 'omp-starship-model --goal'
 when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
 format = '($output )'
 ```
 
 ### Indicator Format
 - **Active session (`[custom.omp]`):** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
-- **Todo badge (`[custom.omp_todo]`):** hidden when idle or at 0 todos; colored (`π ☐ 1/3`) while tasks remain open and muted (`π ✓ 3/3`) when all tasks are completed (respects `OMP_ZSH_PROMPT_BADGE` and `OMP_ZSH_PROMPT_TODO_ICON`). Shares the same ~1–2 ms `mtime:size` cache as `[custom.omp]`. In a clean Starship config (using `$all`), `[custom.omp_todo]` sits on the top prompt line automatically while `${custom.omp}` stays in `right_format`. If your `format` omits `$all`, either place `${custom.omp_todo}` explicitly or set `OMP_ZSH_PROMPT_TODO=1` to embed the badge inside `[custom.omp]`.
-- **Goal badge (`[custom.omp_goal]`):** placed right after `[custom.omp_todo]` (hidden when idle or when the session has no goal); shows cyan `π ◎ goal [25%]` while active, yellow `π ⏸ goal [25%]` when paused, red `π ⚠ goal [100%]` when budget-limited, and muted `π ✓ goal` when complete (respects `OMP_ZSH_PROMPT_BADGE` and `OMP_ZSH_PROMPT_GOAL_ICON`). Shares the same `v4:` ~1–2 ms cache as `[custom.omp]` and `[custom.omp_todo]`. Set `OMP_ZSH_PROMPT_GOAL=1` to embed the badge directly inside `[custom.omp]` right after todos.
+- **Todo & goal badge (`[custom.omp_todo]`):** hidden when idle or when the session has neither todos nor a goal. Renders todos (`☐ 1/3` amber while open, `✓ 3/3` muted when all completed) followed directly by goal status when present (`◎ goal [25%]` cyan while active, `⏸ goal [25%]` yellow when paused, `⚠ goal [100%]` red when budget-limited, `✓ goal` muted when complete) on a single `π` badge (e.g. `π ✓ 6/6 ⏸ goal`, or uniformly muted `π ✓ 6/6 ✓ goal` when everything is done). Respects `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`, and shares the same `v5:` ~1–2 ms `mtime:size` cache as `[custom.omp]`. Set `OMP_ZSH_PROMPT_TODO_GOAL=0` if you prefer a separate `[custom.omp_goal]` running `omp-starship-model --goal`, or set `OMP_ZSH_PROMPT_TODO=1` / `OMP_ZSH_PROMPT_GOAL=1` to embed them inside `[custom.omp]`.
 - **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
 
 ### Thinking Effort Glyph Scale
@@ -144,6 +138,7 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
 | `OMP_ZSH_PROMPT_TODO` | `0` | Set to `1` to embed the todo progress badge (`☐ 1/3` / `✓ 3/3`) directly inside `[custom.omp]` (useful when `format` omits `$all`) |
 | `OMP_ZSH_PROMPT_TODO_ICON` | unset | Override the todo badge icon in `omp-starship-model --todo` (defaults: `☐` open, `✓` all completed) |
+| `OMP_ZSH_PROMPT_TODO_GOAL` | `1` | Append goal status directly after todos inside `omp-starship-model --todo` (`[custom.omp_todo]`); set to `0` to keep `--todo` strictly todos |
 | `OMP_ZSH_PROMPT_GOAL` | `0` | Set to `1` to embed the goal status badge (`◎ goal` / `⏸ goal` / `⚠ goal` / `✓ goal`) directly inside `[custom.omp]` right after todos |
 | `OMP_ZSH_PROMPT_GOAL_ICON` | unset | Override the goal badge icon in `omp-starship-model --goal` (defaults: `◎` active, `⏸` paused, `⚠` budget-limited, `✓` complete) |
 | `OMP_ZSH_OSC133` | `auto` | Emit OSC 133 `C`/`D` prompt/output boundary markers around `:` commands (`auto`, `on`, or `off`) |

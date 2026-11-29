@@ -607,12 +607,29 @@ export async function runGoal(inv: GoalInvocation): Promise<number> {
   const activeUiAborts = new Map<string, AbortController>();
   let uiChain: Promise<void> = Promise.resolve();
 
+  const isolateChildGroup = isStreamingOp && process.platform !== "win32";
   const proc = Bun.spawn(ompCmd, {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
-  });
+    ...(isolateChildGroup ? { detached: true } : {}),
+  } as Parameters<typeof Bun.spawn>[1]);
 
+  const terminateChild = (sig: NodeJS.Signals = "SIGTERM") => {
+    if (isolateChildGroup && typeof proc.pid === "number" && proc.pid > 0) {
+      try {
+        process.kill(-proc.pid, sig);
+        return;
+      } catch {
+        // fall through to direct kill
+      }
+    }
+    try {
+      proc.kill(sig);
+    } catch {
+      // ignore
+    }
+  };
   const sendFrame = (frame: Record<string, unknown>) => {
     if (stdinClosed) return;
     try {
@@ -682,24 +699,21 @@ export async function runGoal(inv: GoalInvocation): Promise<number> {
         requestFinalState(false);
         setTimeout(() => {
           closeStdin();
-          try {
-            proc.kill("SIGINT");
-          } catch {
-            // ignore
-          }
+          terminateChild("SIGTERM");
         }, 800);
       }, 2500);
     } else {
       closeStdin();
-      try {
-        proc.kill("SIGINT");
-      } catch {
-        // ignore
-      }
+      terminateChild("SIGTERM");
     }
   };
+  const onTerm = () => {
+    closeStdin();
+    terminateChild("SIGTERM");
+  };
   process.on("SIGINT", onSigint);
-
+  process.on("SIGTERM", onTerm);
+  process.on("SIGHUP", onTerm);
   if (isStreamingOp) {
     spinner.start(inv.op === "resume" ? "Resuming goal..." : "Starting goal...");
   }
@@ -1148,6 +1162,8 @@ export async function runGoal(inv: GoalInvocation): Promise<number> {
     closeStdin();
     spinner.stop();
     process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onTerm);
+    process.off("SIGHUP", onTerm);
     if (tmpConfigDir) {
       rmSync(tmpConfigDir, { recursive: true, force: true });
     }

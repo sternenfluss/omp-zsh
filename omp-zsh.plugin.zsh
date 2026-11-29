@@ -957,7 +957,7 @@ _omp_zsh_print_info() {
     print -r -- "dirs:     ${(j:, :)OMP_ZSH_EXTRA_DIRS}"
   fi
   if [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
-    todo_str=$(NO_COLOR=1 "${_OMP_ZSH_DIR}/bin/omp-starship-model" --todo 2>/dev/null)
+    todo_str=$(OMP_ZSH_PROMPT_TODO_GOAL=0 NO_COLOR=1 "${_OMP_ZSH_DIR}/bin/omp-starship-model" --todo 2>/dev/null)
     todo_str="${todo_str#"${OMP_ZSH_PROMPT_BADGE:-π} "}"
     [[ -n "$todo_str" ]] && print -r -- "todos:    ${todo_str}"
     goal_str=$(NO_COLOR=1 "${_OMP_ZSH_DIR}/bin/omp-starship-model" --goal-info 2>/dev/null)

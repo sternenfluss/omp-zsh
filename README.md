@@ -8,7 +8,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
 - **Interactive pickers & slash commands:** Unified git-graph session family browser (`:tree`) and rewind picker (`:branch`/`:rewind`), fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`), task board (`:todo`), skills (`:skills`), extensions (`:status`), and copyable artifacts (`:copy`) via responsive `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
 - **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
-- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus optional top-line todo (`π ☐ 1/3` / `π ✓ 3/3` via `[custom.omp_todo]`) and goal (`π ◎ goal 25%` / `π ⏸ goal` / `π ✓ goal` via `[custom.omp_goal]`) badges.
+- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus a top-line todo & goal badge (`π ☐ 1/3 ⏸ goal` / `π ✓ 6/6 ✓ goal` via `[custom.omp_todo]`).
 
 ## Documentation
 - [**Inline Command Reference**](docs/commands.md) — every `:` command, aliases, flags, and `fzf` keybindings
@@ -25,7 +25,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
 exec zsh
 ```
-This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]`, `[custom.omp_todo]`, and `[custom.omp_goal]` to `~/.config/starship.toml` if present.
+This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
 Other install methods (pinned `--version 0.5.7`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 

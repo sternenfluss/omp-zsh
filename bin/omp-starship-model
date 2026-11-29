@@ -4,7 +4,7 @@
 # Usage:
 #   omp-starship-model             Styled Forgecode-like indicator for Starship `format = '$output'`
 #   omp-starship-model --plain     Plain `provider/model[:effort]` (prefixed with `● ` in active sessions)
-#   omp-starship-model --todo      Active session todo progress only (hidden with no active todos)
+#   omp-starship-model --todo      Active session todo progress + goal indicator (hidden when none)
 #   omp-starship-model --goal      Active session goal indicator only (hidden with no goal)
 #   omp-starship-model --goal-info Plain single-line goal summary for `:info` (hidden with no goal)
 #
@@ -13,6 +13,7 @@
 #   OMP_ZSH_SERVICE_TIER           Display a service tier glyph (priority, ultrafast, or flex)
 #   OMP_ZSH_PROMPT_TODO=1          Append todo progress to the default model indicator
 #   OMP_ZSH_PROMPT_TODO_ICON       Override the incomplete (☐) or completed (✓) todo icon
+#   OMP_ZSH_PROMPT_TODO_GOAL=0     Exclude the goal badge from `--todo` (default: 1, shown after todos)
 #   OMP_ZSH_PROMPT_GOAL=1          Append goal status to the default model indicator (after todos)
 #   OMP_ZSH_PROMPT_GOAL_ICON       Override the goal icon (defaults: ◎ active, ⏸ paused, ⚠ budget, ✓ complete)
 #   NO_COLOR                       Disable ANSI color escapes
@@ -53,7 +54,7 @@ sess_goal_obj=""
 if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   raw_sig=$(stat -c '%Y:%s' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || stat -f '%m:%z' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || true)
   file_sig=""
-  [ -n "$raw_sig" ] && file_sig="v4:${raw_sig}"
+  [ -n "$raw_sig" ] && file_sig="v5:${raw_sig}"
   cache_hit=0
   cache_file=""
 
@@ -330,10 +331,19 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
         }
         u = $0
         if (sub(/.*"usage"[[:space:]]*:[[:space:]]*\{/, "", u)) {
+          tok_val = 0
           if (match(u, /"totalTokens"[[:space:]]*:[[:space:]]*[0-9]+/)) {
             s = substr(u, RSTART, RLENGTH)
             sub(/.*"totalTokens"[[:space:]]*:[[:space:]]*/, "", s)
-            last_tok = s + 0
+            tok_val = s + 0
+          }
+          if (tok_val <= 0) {
+            u_tok = u
+            sub(/"cost"[[:space:]]*:[[:space:]]*\{.*/, "", u_tok)
+            tok_val = int(extract_json_num(u_tok, "input") + extract_json_num(u_tok, "output") + extract_json_num(u_tok, "cacheRead") + extract_json_num(u_tok, "cacheWrite") + 0.5)
+          }
+          if (tok_val > 0) {
+            last_tok = tok_val
           }
           if (match(u, /"cost"[[:space:]]*:[[:space:]]*\{[^}]*"total"[[:space:]]*:[[:space:]]*[0-9.eE+-]+/)) {
             s = substr(u, RSTART, RLENGTH)
@@ -400,20 +410,7 @@ if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ "$sess_todo_total" -gt 0 ]
     todo_indicator="$todo_icon $sess_todo_done/$sess_todo_total"
   fi
 fi
-if [ "$TODO" -eq 1 ]; then
-  if [ -n "$todo_indicator" ]; then
-    if [ "$use_color" -eq 0 ]; then
-      printf '%s %s\n' "$badge" "$todo_indicator"
-    elif [ "$todo_done_all" -eq 1 ]; then
-      printf '\033[2;38;5;244m%s %s %s/%s\033[0m\n' "$badge" "$todo_icon" "$sess_todo_done" "$sess_todo_total"
-    else
-      printf '\033[1;38;5;171m%s\033[0m %s\n' "$badge" "$todo_indicator"
-    fi
-  fi
-  exit 0
-fi
-
-# Format goal indicator (shared between standalone `--goal` and embedded `OMP_ZSH_PROMPT_GOAL=1`)
+# Format goal indicator (shared between `--todo`, standalone `--goal`, and embedded `OMP_ZSH_PROMPT_GOAL=1`)
 goal_indicator=""
 goal_complete=0
 if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ -n "$sess_goal_status" ]; then
@@ -454,6 +451,32 @@ if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ -n "$sess_goal_status" ]; 
   else
     goal_indicator="${goal_icon} ${goal_label}"
   fi
+fi
+if [ "$TODO" -eq 1 ]; then
+  todo_goal=""
+  [ "${OMP_ZSH_PROMPT_TODO_GOAL:-1}" != "0" ] && todo_goal="$goal_indicator"
+  if [ -n "$todo_indicator" ] || [ -n "$todo_goal" ]; then
+    all_muted=1
+    [ -n "$todo_indicator" ] && [ "$todo_done_all" -eq 0 ] && all_muted=0
+    [ -n "$todo_goal" ] && [ "$goal_complete" -eq 0 ] && all_muted=0
+    if [ "$use_color" -eq 0 ]; then
+      printf '%s' "$badge"
+      [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
+      [ -n "$todo_goal" ] && printf ' %s' "$todo_goal"
+      printf '\n'
+    elif [ "$all_muted" -eq 1 ]; then
+      printf '\033[2;38;5;244m%s' "$badge"
+      [ -n "$todo_indicator" ] && printf ' %s %s/%s' "$todo_icon" "$sess_todo_done" "$sess_todo_total"
+      [ -n "$todo_goal" ] && printf ' %s %s' "$goal_icon" "$goal_label"
+      printf '\033[0m\n'
+    else
+      printf '\033[1;38;5;171m%s\033[0m' "$badge"
+      [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
+      [ -n "$todo_goal" ] && printf ' %s' "$todo_goal"
+      printf '\n'
+    fi
+  fi
+  exit 0
 fi
 if [ "$GOAL" -eq 1 ]; then
   if [ -n "$goal_indicator" ]; then
