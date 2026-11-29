@@ -23,6 +23,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:skill:<name> [args]` | Invoke a skill command directly (alias for `: /skill:<name> [args]`; `:skill <name> [args]` also works). |
 | `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/review`, `/ratchet`, `/autoresearch`, custom `.omp/commands/*.md`, etc.) through to the active session. |
+| `:goal [--budget <N\|50k>] <objective>` | Run a foreground autonomous goal loop over native `omp --mode rpc` (`goal.continuationModes: ["rpc"]`) with streaming Markdown, tool traces, and `/dev/tty` approvals. `Ctrl-C` cleanly pauses and saves the goal; also supports `:goal` / `:goal status`, `:goal resume`, `:goal pause`, and `:goal drop [-y]`. |
 | `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
 | `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
 

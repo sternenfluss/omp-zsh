@@ -95,6 +95,7 @@ _omp_zsh_print_help() {
   print -r -- "  :tree [-a|-e|-c] [id] Interactive git-graph family tree (-a raw tools/meta, -e expanded, -c current; ^G mode, Tab expand)"
   print -r -- "  :branch [-i] [id|#N]  Rewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)"
   print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
+  print -r -- "  :goal [--budget N] <obj> Foreground autonomous goal loop (status|resume|pause|drop; Ctrl-C pauses)"
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
   print -r -- "  :local [name]         Browse session local:// artifacts via fzf and open in \$EDITOR"
   print -r -- "  :browse [url|query]   Open last or fzf-picked URL from session in browser (alias: :url)"
@@ -1254,6 +1255,58 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
+      goal)
+        _omp_zsh_prune_stale_session || true
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a goal_args=(--state-file "$state_file")
+        [[ -n "$OMP_ZSH_SESSION_ID" ]] && goal_args+=(--session "$OMP_ZSH_SESSION_ID")
+        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && goal_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+        [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && goal_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+        local _omp_ged
+        for _omp_ged in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
+          [[ -n "$_omp_ged" ]] && goal_args+=(--add-dir "$_omp_ged")
+        done
+        local -a parsed_goal=()
+        [[ -n "$arg" ]] && parsed_goal=(${=arg})
+        if (( ${#parsed_goal[@]} > 0 )); then
+          goal_args+=(-- "${parsed_goal[@]}")
+        fi
+        local goal_first="${parsed_goal[1]:l}"
+        local goal_is_control=0
+        case "$goal_first" in
+          ""|status|get|show|pause|drop|clear|cancel|help|-h|--help)
+            goal_is_control=1
+            ;;
+        esac
+        local goal_ack_file=""
+        if (( ! goal_is_control )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
+          goal_ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || goal_ack_file=""
+          local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+          local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+          local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+          local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+          local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+          local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+          local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+          local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+          local -x _OMP_ZSH_TERM_ACK_FILE="$goal_ack_file"
+          bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
+          rc=$?
+        else
+          bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
+          rc=$?
+        fi
+        if [[ -s "$state_file" ]]; then
+          source "$state_file"
+          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+        fi
+        if [[ -n "$goal_ack_file" ]]; then
+          _omp_zsh_term_apply_ack "$goal_ack_file" "$OMP_ZSH_SESSION_ID"
+          rm -f "$goal_ack_file"
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
       clear)
         _omp_zsh_prune_stale_session || true
         local -a clr_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE")
@@ -2087,6 +2140,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'branch\tRewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)'
   print -r -- $'rewind\tRewind to a previous message in a new session (alias for :branch)'
   print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker'
+  print -r -- $'goal\tForeground autonomous goal loop (status|resume|pause|drop|--budget)'
   print -r -- $'todo\tInteractive fzf task board or /todo subcommands'
   print -r -- $'local\tBrowse session local:// artifacts via fzf and open in $EDITOR'
   print -r -- $'browse\tOpen last or fzf-picked URL from session in browser (alias: :url)'
@@ -2344,7 +2398,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -2501,6 +2555,14 @@ _omp_zsh_highlight_paint() {
         elif (( arg_idx == 1 )) && [[ "$token" == @?* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-model
         elif (( arg_idx == 1 )) && [[ "$token" == (-r|--reply|--id) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == "goal" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (status|get|show|resume|pause|drop|clear|cancel|start|create|help) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg

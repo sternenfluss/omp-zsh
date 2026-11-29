@@ -10,6 +10,7 @@
 | `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo ticker + `--plain` active model helper) with `v3:<mtime>:<size>` cache |
 | `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `:ask` read-only `--tools` / `--append-system-prompt`, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
+| `src/goal.ts` | Bun / TS | Foreground autonomous `:goal` loop over `omp --mode rpc` (`--config` overlay enabling `goal.continuationModes: ["rpc"]`), `status`/`resume`/`pause`/`drop`, `--budget`, turn banners, `/dev/tty` approvals, and clean `Ctrl-C` pause |
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
 | `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` cross-platform URL launcher |
 | `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `formatFzfHeader`, `getFzfPaneWidth`, `getFzfPreviewWindow`, `FZF_BASE_ARGS`, `shQuote`) with responsive multi-line headers & narrow-terminal preview stacking |
@@ -59,6 +60,7 @@ bun test
 ```
 
 Test suites live under `tests/`:
+- `tests/goal.test.ts` — `:goal` arg/budget parsing, status/banner formatting, mock-RPC multi-turn completion & `Ctrl-C` pause lifecycle
 - `tests/local-cmd.test.ts` — test/lint detection, clipboard import, `:local`, `:browse`
 - `tests/markdown.test.ts` — streaming Markdown, box tables, wrapping, OSC-8 links & code block formatting
 - `tests/models.test.ts` — model spec splitting, `models.yml` / `agent.db` loading, filtering

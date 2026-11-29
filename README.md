@@ -38,7 +38,7 @@ omp-zsh uninstall         # clean removal
 ## Quick Command Overview
 | Command | Action |
 |---|---|
-| `: <prompt>` / `:ask <prompt>` | Send prompt inline (or read-only Q&A via `:ask` / `:sage`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
+| `: <prompt>` / `:ask <prompt>` / `:goal <obj>` | Send prompt inline, read-only Q&A (`:ask` / `:sage`), or foreground autonomous goal loop (`:goal` with `status\|resume\|pause\|drop\|--budget`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
 | `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
 | `:ok [extra]` / `:init` / `:green` | Quick go-ahead (`:ok`), generate `AGENTS.md` (`:init`), or iterate on CI failures (`:green`) |
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
