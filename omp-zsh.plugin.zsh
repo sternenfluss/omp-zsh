@@ -59,7 +59,7 @@ _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
   print -r -- "  :ask <prompt>         Read-only Q&A mode without modifying files (alias: :sage)"
-  print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?)"
+  print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?[desc])"
   print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
   print -r -- "  :retry                Retry the last turn in the active session (alias: :r)"
   print -r -- "  :ok [extra]           Send a quick go-ahead prompt"
@@ -94,8 +94,8 @@ _omp_zsh_print_help() {
   print -r -- "  :fork                 Fork current session into a new session and switch to it"
   print -r -- "  :tree [-a|-e|-c] [id] Interactive git-graph family tree (-a raw tools/meta, -e expanded, -c current; ^G mode, Tab expand)"
   print -r -- "  :branch [-i] [id|#N]  Rewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)"
-  print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (bare)"
-  print -r -- "  :goal [--budget N] <obj> Foreground autonomous goal loop (status|resume|pause|drop; Ctrl-C pauses)"
+  print -r -- "  :btw [q|+ q|list|@id] Side question, follow-up ('+'), or interactive topic picker (alias: :;[q])"
+  print -r -- "  :goal [--budget N] <obj> Foreground autonomous goal loop (status|resume|pause|drop; alias: :>[obj])"
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
   print -r -- "  :local [name]         Browse session local:// artifacts via fzf and open in \$EDITOR"
   print -r -- "  :browse [url|query]   Open last or fzf-picked URL from session in browser (alias: :url)"
@@ -119,15 +119,15 @@ _omp_zsh_print_help() {
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
   print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
-  print -r -- "  :tui                  Open current shell session in full interactive omp TUI"
+  print -r -- "  :tui [prompt]         Open current shell session in full interactive omp TUI (alias: :+[prompt])"
   print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
   print -r -- "  :login [provider|q]   Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
   print -r -- "  :logout [provider]    Log out of an LLM provider"
   print -r -- "  :doctor               Check omp-zsh installation and dependencies"
-  print -r -- "  :info                 Show shell session ID, file, model, tier, extra dirs, and todos (:session info)"
+  print -r -- "  :info                 Show shell session ID, file, model, tier, extra dirs, todos, and goal (:session info)"
   print -r -- "  :status [filter]      Interactive fzf Extension Control Center overview (alias: :extensions)"
   print -r -- "  :help                 Show this help"
-  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases (e.g. :/compact) also work. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases work too. Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -546,6 +546,7 @@ _omp_zsh_run_omp_interactive() {
 }
 
 _omp_zsh_open_tui() {
+  local tui_prompt="${1:-}"
   _omp_zsh_prune_stale_session || true
   local -a omp_args=()
   if [[ -n "$OMP_ZSH_SESSION_ID" ]]; then
@@ -567,6 +568,9 @@ _omp_zsh_open_tui() {
   for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
     [[ -n "$_omp_ed" ]] && omp_args+=(--add-dir "$_omp_ed")
   done
+  if [[ -n "$tui_prompt" ]]; then
+    omp_args+=(-- "$tui_prompt")
+  fi
   _omp_zsh_run_omp_interactive 1 "${omp_args[@]}"
 }
 
@@ -936,7 +940,7 @@ _omp_zsh_run_check_cmd() {
 
 _omp_zsh_print_info() {
   _omp_zsh_prune_stale_session || true
-  local current tier_disp="standard" todo_str
+  local current tier_disp="standard" todo_str goal_str
   current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
   case "${OMP_ZSH_SERVICE_TIER:-}" in
     priority|fast) tier_disp="fast (priority)" ;;
@@ -956,6 +960,8 @@ _omp_zsh_print_info() {
     todo_str=$(NO_COLOR=1 "${_OMP_ZSH_DIR}/bin/omp-starship-model" --todo 2>/dev/null)
     todo_str="${todo_str#"${OMP_ZSH_PROMPT_BADGE:-π} "}"
     [[ -n "$todo_str" ]] && print -r -- "todos:    ${todo_str}"
+    goal_str=$(NO_COLOR=1 "${_OMP_ZSH_DIR}/bin/omp-starship-model" --goal-info 2>/dev/null)
+    [[ -n "$goal_str" ]] && print -r -- "goal:     ${goal_str}"
   fi
 }
 
@@ -967,13 +973,16 @@ _omp_zsh_dispatch() {
   # Chat prompts start with at least one space after `:` (`: explain this`, `: /review`).
   if [[ -n "$body" && "$body" != [[:space:]]* ]]; then
     local cmd_body="${body#/}" raw_cmd arg
-    if [[ "$cmd_body" == '!'* ]]; then
-      raw_cmd="!"
-      arg="${cmd_body#!}"
-    else
-      raw_cmd="${body%%[[:space:]]*}"
-      arg="${body#"$raw_cmd"}"
-    fi
+    case "${cmd_body[1]}" in
+      '!'|'>'|';'|'?'|'+')
+        raw_cmd="${cmd_body[1]}"
+        arg="${cmd_body[2,-1]}"
+        ;;
+      *)
+        raw_cmd="${body%%[[:space:]]*}"
+        arg="${body#"$raw_cmd"}"
+        ;;
+    esac
     local cmd="${raw_cmd#/}"
     arg="${arg#"${arg%%[![:space:]]*}"}"
     if [[ "$cmd" != (run|'!'|test|lint) ]]; then
@@ -988,8 +997,8 @@ _omp_zsh_dispatch() {
         _omp_zsh_reset_session
         return 0
         ;;
-      tui)
-        _omp_zsh_open_tui
+      tui|'+')
+        _omp_zsh_open_tui "$arg"
         return $?
         ;;
       resume)
@@ -1194,7 +1203,7 @@ _omp_zsh_dispatch() {
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
         return $?
         ;;
-      btw)
+      btw|';')
         _omp_zsh_prune_stale_session || true
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
           _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
@@ -1204,7 +1213,7 @@ _omp_zsh_dispatch() {
         local -a btw_args=(btw --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
         [[ -n "$OMP_ZSH_BTW_ID" ]] && btw_args+=(--active-btw "$OMP_ZSH_BTW_ID")
         if [[ -n "$arg" ]]; then
-          local -a parsed_btw=("${(Q)${(z)arg}[@]}")
+          local -a parsed_btw=(${=arg})
           btw_args+=(-- "${parsed_btw[@]}")
         fi
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${btw_args[@]}"
@@ -1255,7 +1264,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      goal)
+      goal|'>')
         _omp_zsh_prune_stale_session || true
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         local -a goal_args=(--state-file "$state_file")
@@ -2106,7 +2115,7 @@ _omp_zsh_accept_line() {
 
 _omp_zsh_complete_commands_list() {
   print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
-  print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?)'
+  print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?[desc])'
   print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
   print -r -- $'retry\tRetry the last turn in the active session (alias: :r)'
   print -r -- $'ok\tSend a quick go-ahead prompt'
@@ -2139,8 +2148,8 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'tree\tInteractive fzf session tree browser (switch branches, summarize, label)'
   print -r -- $'branch\tRewind to a previous message in a new session (Ctrl-I in-place; alias: :rewind)'
   print -r -- $'rewind\tRewind to a previous message in a new session (alias for :branch)'
-  print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker'
-  print -r -- $'goal\tForeground autonomous goal loop (status|resume|pause|drop|--budget)'
+  print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker (alias: :;[q])'
+  print -r -- $'goal\tForeground autonomous goal loop (status|resume|pause|drop|--budget; alias: :>[obj])'
   print -r -- $'todo\tInteractive fzf task board or /todo subcommands'
   print -r -- $'local\tBrowse session local:// artifacts via fzf and open in $EDITOR'
   print -r -- $'browse\tOpen last or fzf-picked URL from session in browser (alias: :url)'
@@ -2169,12 +2178,12 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
   print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
-  print -r -- $'tui\tOpen current shell session in full omp TUI'
+  print -r -- $'tui\tOpen current shell session in full omp TUI with optional prompt (alias: :+[prompt])'
   print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
   print -r -- $'login\tInteractive fzf provider login picker (Enter: log in, Ctrl-X: log out)'
   print -r -- $'logout\tLog out of an LLM provider'
-  print -r -- $'info\tShow shell session ID, file, model, tier, extra dirs, and todos'
+  print -r -- $'info\tShow shell session ID, file, model, tier, extra dirs, todos, and goal'
   print -r -- $'status\tInteractive fzf Extension Control Center overview (alias: :extensions)'
   print -r -- $'extensions\tInteractive fzf Extension Control Center overview (alias: :status)'
   print -r -- $'help\tShow omp-zsh inline commands help'
@@ -2188,8 +2197,15 @@ _omp_zsh_complete_widget() {
     return
   fi
 
-  # Case 1: command completion (`:<prefix>` or `:/<prefix>`, no whitespace yet)
-  if [[ "$LBUFFER" != *[[:space:]]* ]]; then
+  local _omp_lb_body="${LBUFFER#:}"
+  local _omp_lb_nob="${_omp_lb_body#/}"
+  local _omp_sym_rest=""
+  if [[ "${_omp_lb_nob[1]}" == ('!'|'>'|';'|'?'|'+') && ${#_omp_lb_nob} -gt 1 ]]; then
+    _omp_sym_rest="${_omp_lb_nob[2,-1]}"
+  fi
+
+  # Case 1: command completion (`:<prefix>` or `:/<prefix>`, no whitespace and no symbol body yet)
+  if [[ "$LBUFFER" != *[[:space:]]* && -z "$_omp_sym_rest" ]]; then
     if (( $+commands[fzf] )); then
       local prefix="${LBUFFER#:}"
       local slash=""
@@ -2223,8 +2239,13 @@ _omp_zsh_complete_widget() {
       return 0
     fi
   else
-    # Case 2: `@file` completion after whitespace on a `:` line
-    local word="${LBUFFER##*[[:space:]]}"
+    # Case 2: `@file` completion after whitespace or directly after a symbol shortcut (`:+@file`)
+    local word
+    if [[ "$LBUFFER" == *[[:space:]]* ]]; then
+      word="${LBUFFER##*[[:space:]]}"
+    else
+      word="$_omp_sym_rest"
+    fi
     if [[ "$word" == @* ]] && (( $+commands[fzf] )); then
       local file_prefix="${word#@}"
       local preview_cmd='head -n 80 {}'
@@ -2353,7 +2374,7 @@ _omp_zsh_hl_prompt_body() {
       fi
     fi
     # `@file` reference (after whitespace)
-    if [[ "$ch" == "@" ]] && (( i > 1 )) && [[ "${buf[i-1]}" == [[:space:]] ]]; then
+    if [[ "$ch" == "@" ]] && { (( i == start_i )) || { (( i > 1 )) && [[ "${buf[i-1]}" == [[:space:]] ]]; }; }; then
       j=$(( i + 1 ))
       while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
         (( j++ ))
@@ -2387,7 +2408,7 @@ _omp_zsh_highlight_paint() {
   if [[ "${buf[2]}" != [[:space:]] ]]; then
     i=2
     [[ "${buf[i]}" == '/' ]] && (( i++ ))
-    if [[ "${buf[i]}" == '!' ]]; then
+    if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
       (( i++ ))
     else
       while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
@@ -2398,7 +2419,7 @@ _omp_zsh_highlight_paint() {
     cmd="${buf[2,i-1]}"
     norm_cmd="${cmd#/}"
     case "$norm_cmd" in
-      new|reset|tui|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|btw|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+      new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
         _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
         ;;
       *)
@@ -2407,7 +2428,7 @@ _omp_zsh_highlight_paint() {
     esac
 
     case "$norm_cmd" in
-      ask|sage|suggest|'?'|edit|ed|ok|init|green|paste|skill:?*)
+      ask|sage|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -2549,7 +2570,7 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$norm_cmd" == "btw" ]]; then
+      elif [[ "$norm_cmd" == (btw|';') ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (list|ls|show|view|use|select|new|+) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif (( arg_idx == 1 )) && [[ "$token" == @?* ]]; then
@@ -2559,7 +2580,7 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$norm_cmd" == "goal" ]]; then
+      elif [[ "$norm_cmd" == (goal|'>') ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (status|get|show|resume|pause|drop|clear|cancel|start|create|help) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then

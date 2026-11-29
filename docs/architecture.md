@@ -7,7 +7,7 @@
 | File | Runtime | Responsibility |
 |---|---|---|
 | `omp-zsh.plugin.zsh` | Zsh | ZLE `accept-line` & `Tab` completion widgets, `zsh-vi-mode` hook, OSC 133 markers, `preexec`/`precmd` hooks, command dispatcher, `omp()` TUI wrapper, shell state env management, custom `zsh-syntax-highlighting` painter |
-| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo ticker + `--plain` active model helper) with `v3:<mtime>:<size>` cache |
+| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo ticker, `--goal` goal badge, `--goal-info` `:info` summary, `--plain` active model helper) with `v4:<mtime>:<size>` cache |
 | `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `:ask` read-only `--tools` / `--append-system-prompt`, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
 | `src/goal.ts` | Bun / TS | Foreground autonomous `:goal` loop over `omp --mode rpc` (`--config` overlay enabling `goal.continuationModes: ["rpc"]`), `status`/`resume`/`pause`/`drop`, `--budget`, turn banners, `/dev/tty` approvals, and clean `Ctrl-C` pause |

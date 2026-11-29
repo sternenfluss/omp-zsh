@@ -3,6 +3,7 @@
 All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 
 - **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). The `:/` form (`:/model`, `:/sessions`) is accepted as an alias for every meta-command.
+- **Single-symbol shortcuts** (`:>` goal, `:;` btw, `:?` suggest, `:+` tui, `:!` run) accept their argument/prompt with or without a space after the symbol (e.g. `:>Example goal.` or `:> Example goal.`, `:?list large files` or `:? list large files`, `:;what is this?`, `:+fix tests`).
 - **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
 - **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
 
@@ -14,7 +15,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
 | `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
-| `:suggest <desc>` *(alias `:?`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
+| `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
 | `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
 | `:ok [extra]` | Send `Ok, please go ahead and make those changes.` as an inline prompt. Appends `[extra]` after a space when provided. |
@@ -23,8 +24,8 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:skill:<name> [args]` | Invoke a skill command directly (alias for `: /skill:<name> [args]`; `:skill <name> [args]` also works). |
 | `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/review`, `/ratchet`, `/autoresearch`, custom `.omp/commands/*.md`, etc.) through to the active session. |
-| `:goal [--budget <N\|50k>] <objective>` | Run a foreground autonomous goal loop over native `omp --mode rpc` (`goal.continuationModes: ["rpc"]`) with streaming Markdown, tool traces, and `/dev/tty` approvals. `Ctrl-C` cleanly pauses and saves the goal; also supports `:goal` / `:goal status`, `:goal resume`, `:goal pause`, and `:goal drop [-y]`. |
-| `:tui` | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI. Exiting hands the active session and any model/thinking change back to the shell. |
+| `:goal [--budget <N\|50k>] <objective>` *(alias `:>[obj]`)* | Run a foreground autonomous goal loop over native `omp --mode rpc` (`goal.continuationModes: ["rpc"]`) with streaming Markdown, tool traces, and `/dev/tty` approvals. `Ctrl-C` cleanly pauses and saves the goal; also supports `:goal` / `:goal status`, `:goal resume`, `:goal pause`, and `:goal drop [-y]`. |
+| `:tui [prompt]` *(alias `:+[prompt]`)* | Open the active shell session (and any pending `OMP_ZSH_MODEL_OVERRIDE`) in full interactive `omp` TUI, optionally sending an initial prompt. Exiting hands the active session and any model/thinking change back to the shell. |
 | `omp [args]` | Wrapped interactive `omp` also hands its final session and model selection back to the shell on exit (disable plain-`omp` wrapping with `OMP_ZSH_INHERIT_TUI=0`; `:tui` always syncs). |
 
 **Interactive approvals:** When a tool requires approval (`always-ask`, `always-ask-cached`, `write`, `tools.restrictedFolders`, critical `bash` overrides), `omp-zsh` renders the approval prompt directly on `/dev/tty` with arrow-key selection (`↑`/`↓`/`j`/`k`), `Enter` confirm, `Esc`/`Ctrl-C` cancel, and optional editor input.
@@ -83,7 +84,7 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 |---|---|---|
 | `:sessions [query]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview |
 | `:sessions list [q]` | `:sessions ls` | Print recent sessions (add `--cwd` / `-c` for current directory; pinned sessions sort first with `★`) |
-| `:session info` | `:info` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, and todo count |
+| `:session info` | `:info` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, todo count, and goal status/objective/usage |
 | `:resume [id\|query]` | — | Attach by session ID prefix, search query, or open picker when omitted |
 | `:continue [--any]` | `:c` | Attach to most recent session in current directory (falls back to latest global; `--any` / `-a` picks latest global directly) |
 | `:pin [id\|query]` | — | Pin active (or matching) session to top of `:sessions` and `omp` TUI resume lists (`<agentDir>/session-pins.json`) |
@@ -122,13 +123,13 @@ See [Context & Session Handling](./context.md) for details on how each operation
 
 ---
 
-## Off-Transcript Side Questions (`:btw`)
+## Off-Transcript Side Questions (`:btw` / `:;`)
 
 `:btw` talks to `omp`'s native RPC side-question API (`btw`, `get_btw_history`), sharing the exact same sidecar history as `omp` TUI `/btw`. Side questions read your current session context without polluting the main transcript.
 
 | Command | Action |
 |---|---|
-| `:btw <question>` | Start a new `/btw` topic, stream its Markdown answer, and set `OMP_ZSH_BTW_ID` |
+| `:btw <question>` *(alias `:;[question]`)* | Start a new `/btw` topic, stream its Markdown answer, and set `OMP_ZSH_BTW_ID` |
 | `:btw + <follow-up>` | Follow up on the active `OMP_ZSH_BTW_ID` (or newest topic if none selected), continuing its thread via RPC `recordId` (`-r` / `--reply` are aliases for `+`) |
 | `:btw` *(bare)* | Open interactive `fzf` topic browser with full-thread Markdown preview |
 | `:btw list` | List all `/btw` topics in the active session with active marker (`●`), 1-based `#`, short ID, turn count (`2t`), age, and status (alias: `:btw ls`) |

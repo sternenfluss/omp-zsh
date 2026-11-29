@@ -2,26 +2,33 @@
 # Fast Starship indicator & plain model helper for omp-zsh.
 #
 # Usage:
-#   omp-starship-model          Styled Forgecode-like indicator for Starship `format = '$output'`
-#   omp-starship-model --plain  Plain `provider/model[:effort]` (prefixed with `● ` in active sessions)
-#   omp-starship-model --todo   Active session todo progress only (hidden with no active todos)
+#   omp-starship-model             Styled Forgecode-like indicator for Starship `format = '$output'`
+#   omp-starship-model --plain     Plain `provider/model[:effort]` (prefixed with `● ` in active sessions)
+#   omp-starship-model --todo      Active session todo progress only (hidden with no active todos)
+#   omp-starship-model --goal      Active session goal indicator only (hidden with no goal)
+#   omp-starship-model --goal-info Plain single-line goal summary for `:info` (hidden with no goal)
 #
 # Env:
 #   OMP_ZSH_PROMPT_EFFORT_LABEL=1  Append uppercase effort name next to the height block (e.g. `▆ HIGH`)
 #   OMP_ZSH_SERVICE_TIER           Display a service tier glyph (priority, ultrafast, or flex)
-#   OMP_ZSH_PROMPT_TODO=1         Append todo progress to the default model indicator
-#   OMP_ZSH_PROMPT_TODO_ICON      Override the incomplete (☐) or completed (✓) todo icon
+#   OMP_ZSH_PROMPT_TODO=1          Append todo progress to the default model indicator
+#   OMP_ZSH_PROMPT_TODO_ICON       Override the incomplete (☐) or completed (✓) todo icon
+#   OMP_ZSH_PROMPT_GOAL=1          Append goal status to the default model indicator (after todos)
+#   OMP_ZSH_PROMPT_GOAL_ICON       Override the goal icon (defaults: ◎ active, ⏸ paused, ⚠ budget, ✓ complete)
 #   NO_COLOR                       Disable ANSI color escapes
 
 set -u
 
 PLAIN=0
 TODO=0
+GOAL=0
+GOAL_INFO=0
 case "${1:-}" in
   --plain|-p) PLAIN=1 ;;
   --todo) TODO=1 ;;
+  --goal) GOAL=1 ;;
+  --goal-info) GOAL_INFO=1 ;;
 esac
-
 in_session=0
 if [ -n "${OMP_ZSH_SESSION_FILE:-}" ]; then
   [ -f "$OMP_ZSH_SESSION_FILE" ] && in_session=1
@@ -35,13 +42,18 @@ sess_tokens=0
 sess_cost="0"
 sess_todo_done=0
 sess_todo_total=0
+sess_goal_status=""
+sess_goal_tokens=0
+sess_goal_budget=0
+sess_goal_time=0
+sess_goal_obj=""
 
-# Read active session metadata (model, thinking level, context tokens, cost, todo progress)
+# Read active session metadata (model, thinking level, context tokens, cost, todo progress, goal state)
 # with a lightweight mtime:size cache to stay ~1-2ms on repeat prompts.
 if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   raw_sig=$(stat -c '%Y:%s' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || stat -f '%m:%z' "$OMP_ZSH_SESSION_FILE" 2>/dev/null || true)
   file_sig=""
-  [ -n "$raw_sig" ] && file_sig="v3:${raw_sig}"
+  [ -n "$raw_sig" ] && file_sig="v4:${raw_sig}"
   cache_hit=0
   cache_file=""
 
@@ -60,6 +72,11 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
       c_cost=""
       c_todo_done=""
       c_todo_total=""
+      c_goal_status=""
+      c_goal_tokens=""
+      c_goal_budget=""
+      c_goal_time=""
+      c_goal_obj=""
       {
         IFS= read -r c_sig || c_sig=""
         IFS= read -r c_model || c_model=""
@@ -68,6 +85,11 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
         IFS= read -r c_cost || c_cost=""
         IFS= read -r c_todo_done || c_todo_done=""
         IFS= read -r c_todo_total || c_todo_total=""
+        IFS= read -r c_goal_status || c_goal_status=""
+        IFS= read -r c_goal_tokens || c_goal_tokens=""
+        IFS= read -r c_goal_budget || c_goal_budget=""
+        IFS= read -r c_goal_time || c_goal_time=""
+        IFS= read -r c_goal_obj || c_goal_obj=""
       } < "$cache_file"
       if [ "$c_sig" = "$file_sig" ]; then
         sess_model="$c_model"
@@ -76,11 +98,15 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
         sess_cost="${c_cost:-0}"
         sess_todo_done="${c_todo_done:-0}"
         sess_todo_total="${c_todo_total:-0}"
+        sess_goal_status="$c_goal_status"
+        sess_goal_tokens="${c_goal_tokens:-0}"
+        sess_goal_budget="${c_goal_budget:-0}"
+        sess_goal_time="${c_goal_time:-0}"
+        sess_goal_obj="$c_goal_obj"
         cache_hit=1
       fi
     fi
   fi
-
   if [ "$cache_hit" -eq 0 ]; then
     parsed=$(awk '
       function extract_str(line, key,    pat, s) {
@@ -153,6 +179,82 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
           i = end
         }
       }
+      function object_span(s, key,    i, end, start, depth, c) {
+        for (i = 1; i <= length(s); i++) {
+          if (substr(s, i, 1) != "\"") continue
+          end = string_end(s, i)
+          if (substr(s, i + 1, end - i - 1) == key) {
+            start = value_start(s, end + 1)
+            if (start && substr(s, start, 1) == "{") {
+              depth = 0
+              for (i = start; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\"") i = string_end(s, i)
+                else if (c == "{") depth++
+                else if (c == "}" && --depth == 0) return substr(s, start, i - start + 1)
+              }
+              return ""
+            }
+          }
+          i = end
+        }
+        return ""
+      }
+      function unescape_json_str(raw,    i, n, c, nx, out) {
+        out = ""
+        n = length(raw)
+        for (i = 1; i <= n; i++) {
+          c = substr(raw, i, 1)
+          if (c == "\\" && i < n) {
+            i++
+            nx = substr(raw, i, 1)
+            if (nx == "n" || nx == "r" || nx == "t") out = out " "
+            else if (nx == "\"" || nx == "\\" || nx == "/") out = out nx
+            else out = out "\\" nx
+          } else if (c == "\r" || c == "\n" || c == "\t") {
+            out = out " "
+          } else {
+            out = out c
+          }
+        }
+        gsub(/[[:space:]]+/, " ", out)
+        sub(/^[[:space:]]+/, "", out)
+        sub(/[[:space:]]+$/, "", out)
+        return out
+      }
+      function extract_json_str(s, key,    i, end, start, vend) {
+        for (i = 1; i <= length(s); i++) {
+          if (substr(s, i, 1) != "\"") continue
+          end = string_end(s, i)
+          if (substr(s, i + 1, end - i - 1) == key) {
+            start = value_start(s, end + 1)
+            if (start && substr(s, start, 1) == "\"") {
+              vend = string_end(s, start)
+              return unescape_json_str(substr(s, start + 1, vend - start - 1))
+            }
+          }
+          i = end
+        }
+        return ""
+      }
+      function extract_json_num(s, key,    i, end, start, rest) {
+        for (i = 1; i <= length(s); i++) {
+          if (substr(s, i, 1) != "\"") continue
+          end = string_end(s, i)
+          if (substr(s, i + 1, end - i - 1) == key) {
+            start = value_start(s, end + 1)
+            if (start) {
+              rest = substr(s, start)
+              if (match(rest, /^[0-9]+(\.[0-9]+)?/)) {
+                return substr(rest, RSTART, RLENGTH) + 0
+              }
+              return 0
+            }
+          }
+          i = end
+        }
+        return 0
+      }
       {
         type = extract_str($0, "type")
         if ((type == "custom" && extract_str($0, "customType") == "user_todo_edit") ||
@@ -161,6 +263,36 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
              $0 !~ /"isError"[[:space:]]*:[[:space:]]*true/)) {
           phases = phases_span($0)
           if (phases != "") count_todos(phases)
+        }
+        if (type == "mode_change") {
+          mc_mode = extract_json_str($0, "mode")
+          if (mc_mode == "goal" || mc_mode == "goal_paused") {
+            gobj = object_span($0, "goal")
+            if (gobj != "") {
+              gs = extract_json_str(gobj, "status")
+              if (gs == "") gs = (mc_mode == "goal" ? "active" : "paused")
+              if (gs == "dropped") {
+                goal_status = ""; goal_tokens = 0; goal_budget = 0; goal_time = 0; goal_obj = ""
+              } else {
+                goal_status = gs
+                goal_tokens = int(extract_json_num(gobj, "tokensUsed") + 0.5)
+                goal_budget = int(extract_json_num(gobj, "tokenBudget") + 0.5)
+                goal_time = int(extract_json_num(gobj, "timeUsedSeconds") + 0.5)
+                goal_obj = extract_json_str(gobj, "objective")
+              }
+            }
+          } else if (mc_mode != "") {
+            goal_status = ""; goal_tokens = 0; goal_budget = 0; goal_time = 0; goal_obj = ""
+          }
+        } else if (type == "custom" && extract_str($0, "customType") == "goal-completed") {
+          dobj = object_span($0, "data")
+          if (dobj != "") {
+            goal_status = "complete"
+            goal_tokens = int(extract_json_num(dobj, "tokensUsed") + 0.5)
+            goal_budget = int(extract_json_num(dobj, "tokenBudget") + 0.5)
+            goal_time = int(extract_json_num(dobj, "timeUsedSeconds") + 0.5)
+            goal_obj = extract_json_str(dobj, "objective")
+          }
         }
       }
       /"type"[[:space:]]*:[[:space:]]*"model_change"/ {
@@ -212,7 +344,7 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
       }
       END {
         out = (m != "" ? m : fallback)
-        printf "%s\n%s\n%d\n%.6f\n%d\n%d\n", out, tl, last_tok + 0, cost + 0, todo_done + 0, todo_total + 0
+        printf "%s\n%s\n%d\n%.6f\n%d\n%d\n%s\n%d\n%d\n%d\n%s\n", out, tl, last_tok + 0, cost + 0, todo_done + 0, todo_total + 0, goal_status, goal_tokens + 0, goal_budget + 0, goal_time + 0, goal_obj
       }
     ' "$OMP_ZSH_SESSION_FILE" 2>/dev/null)
 
@@ -224,12 +356,21 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
         IFS= read -r sess_cost || sess_cost="0"
         IFS= read -r sess_todo_done || sess_todo_done=0
         IFS= read -r sess_todo_total || sess_todo_total=0
+        IFS= read -r sess_goal_status || sess_goal_status=""
+        IFS= read -r sess_goal_tokens || sess_goal_tokens=0
+        IFS= read -r sess_goal_budget || sess_goal_budget=0
+        IFS= read -r sess_goal_time || sess_goal_time=0
+        IFS= read -r sess_goal_obj || sess_goal_obj=""
       } <<EOF
 $parsed
 EOF
       if [ -n "$cache_file" ] && [ -n "$file_sig" ]; then
         tmp_cache="${cache_file}.$$"
-        printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$file_sig" "$sess_model" "$sess_tl" "${sess_tokens:-0}" "${sess_cost:-0}" "${sess_todo_done:-0}" "${sess_todo_total:-0}" > "$tmp_cache" 2>/dev/null \
+        printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+          "$file_sig" "$sess_model" "$sess_tl" "${sess_tokens:-0}" "${sess_cost:-0}" \
+          "${sess_todo_done:-0}" "${sess_todo_total:-0}" \
+          "$sess_goal_status" "${sess_goal_tokens:-0}" "${sess_goal_budget:-0}" "${sess_goal_time:-0}" "$sess_goal_obj" \
+          > "$tmp_cache" 2>/dev/null \
           && mv -f "$tmp_cache" "$cache_file" 2>/dev/null \
           || rm -f "$tmp_cache" 2>/dev/null
       fi
@@ -268,6 +409,99 @@ if [ "$TODO" -eq 1 ]; then
     else
       printf '\033[1;38;5;171m%s\033[0m %s\n' "$badge" "$todo_indicator"
     fi
+  fi
+  exit 0
+fi
+
+# Format goal indicator (shared between standalone `--goal` and embedded `OMP_ZSH_PROMPT_GOAL=1`)
+goal_indicator=""
+goal_complete=0
+if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ -n "$sess_goal_status" ]; then
+  goal_pct=""
+  if [ "${sess_goal_budget:-0}" -gt 0 ] 2>/dev/null; then
+    goal_pct=$(awk -v u="${sess_goal_tokens:-0}" -v b="${sess_goal_budget:-0}" 'BEGIN {
+      p = int((u * 100 / b) + 0.5)
+      if (p > 999) p = 999
+      if (p < 0) p = 0
+      printf "%d%%", p
+    }')
+  fi
+  goal_label="goal"
+  case "$sess_goal_status" in
+    complete)
+      goal_complete=1
+      goal_icon="${OMP_ZSH_PROMPT_GOAL_ICON:-✓}"
+      goal_color='\033[2;38;5;244m'
+      ;;
+    paused)
+      goal_icon="${OMP_ZSH_PROMPT_GOAL_ICON:-⏸}"
+      goal_color='\033[1;33m'
+      [ -n "$goal_pct" ] && goal_label="goal ${goal_pct}"
+      ;;
+    budget-limited)
+      goal_icon="${OMP_ZSH_PROMPT_GOAL_ICON:-⚠}"
+      goal_color='\033[1;31m'
+      [ -n "$goal_pct" ] && goal_label="goal ${goal_pct}"
+      ;;
+    *)
+      goal_icon="${OMP_ZSH_PROMPT_GOAL_ICON:-◎}"
+      goal_color='\033[1;36m'
+      [ -n "$goal_pct" ] && goal_label="goal ${goal_pct}"
+      ;;
+  esac
+  if [ "$use_color" -eq 1 ]; then
+    goal_indicator=$(printf "${goal_color}%s %s\033[0m" "$goal_icon" "$goal_label")
+  else
+    goal_indicator="${goal_icon} ${goal_label}"
+  fi
+fi
+if [ "$GOAL" -eq 1 ]; then
+  if [ -n "$goal_indicator" ]; then
+    if [ "$use_color" -eq 0 ]; then
+      printf '%s %s\n' "$badge" "$goal_indicator"
+    elif [ "$goal_complete" -eq 1 ]; then
+      printf '\033[2;38;5;244m%s %s %s\033[0m\n' "$badge" "$goal_icon" "$goal_label"
+    else
+      printf '\033[1;38;5;171m%s\033[0m %s\n' "$badge" "$goal_indicator"
+    fi
+  fi
+  exit 0
+fi
+if [ "$GOAL_INFO" -eq 1 ]; then
+  if [ "$in_session" -eq 1 ] && [ -n "$sess_goal_status" ]; then
+    OMP_GOAL_OBJ="$sess_goal_obj" awk -v st="$sess_goal_status" -v tok="${sess_goal_tokens:-0}" -v bud="${sess_goal_budget:-0}" -v sec="${sess_goal_time:-0}" '
+      function fmt_tok(n) {
+        if (n >= 1000000) return sprintf("%.2fM", n / 1000000)
+        if (n >= 1000) return sprintf("%.1fk", n / 1000)
+        return sprintf("%d", n)
+      }
+      function fmt_dur(s,    m, rs, h, rm) {
+        s = int(s)
+        if (s < 60) return sprintf("%ds", s)
+        m = int(s / 60); rs = s % 60
+        if (m < 60) return (rs > 0 ? sprintf("%dm %ds", m, rs) : sprintf("%dm", m))
+        h = int(m / 60); rm = m % 60
+        return (rm > 0 ? sprintf("%dh %dm", h, rm) : sprintf("%dh", h))
+      }
+      BEGIN {
+        obj = ENVIRON["OMP_GOAL_OBJ"]
+        if (obj == "") obj = "(untitled goal)"
+        meta = ""
+        if (bud > 0) {
+          pct = int((tok * 100 / bud) + 0.5)
+          if (pct > 999) pct = 999
+          meta = fmt_tok(tok) " / " fmt_tok(bud) " tokens, " pct "%"
+        } else if (tok > 0) {
+          meta = fmt_tok(tok) " tokens"
+        }
+        if (sec > 0) {
+          d = fmt_dur(sec)
+          meta = (meta != "" ? meta ", " d : d)
+        }
+        if (meta != "") printf "%s · %s (%s)\n", st, obj, meta
+        else printf "%s · %s\n", st, obj
+      }
+    '
   fi
   exit 0
 fi
@@ -425,6 +659,7 @@ if [ "$use_color" -eq 0 ]; then
   fi
   [ -n "$tier_glyph" ] && printf ' %s' "$tier_glyph"
   [ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
+  [ "${OMP_ZSH_PROMPT_GOAL:-0}" = "1" ] && [ -n "$goal_indicator" ] && printf ' %s' "$goal_indicator"
   printf '\n'
   exit 0
 fi
@@ -466,4 +701,5 @@ else
 fi
 [ -n "$tier_glyph" ] && printf " ${tier_color}%s\033[0m" "$tier_glyph"
 [ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
+[ "${OMP_ZSH_PROMPT_GOAL:-0}" = "1" ] && [ -n "$goal_indicator" ] && printf ' %s' "$goal_indicator"
 printf '\n'

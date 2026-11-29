@@ -376,6 +376,11 @@ format = '$output'
 command = 'omp-starship-model --todo'
 when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
 format = '($output )'
+
+[custom.omp_goal]
+command = 'omp-starship-model --goal'
+when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
+format = '($output )'
 EOF
 )
     upsert_marked_block "$STARSHIP_CFG" "$starship_block"

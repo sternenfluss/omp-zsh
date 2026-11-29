@@ -416,7 +416,7 @@ export function formatGoalHelp(useColor = true): string {
   const h = (s: string) => (useColor ? `${BOLD}${CYAN}${s}${RESET}` : s);
   const d = (s: string) => (useColor ? `${DIM}${s}${RESET}` : s);
   return [
-    `${h("Usage:")} :goal [subcommand | --budget <N|50k> <objective>]`,
+    `${h("Usage:")} :goal [subcommand | --budget <N|50k> <objective>]  ${d("(alias: :>[objective])")}`,
     "",
     `  :goal                       ${d("Show current session's goal status")}`,
     `  :goal <objective>           ${d("Start foreground autonomous goal loop (Ctrl-C pauses)")}`,

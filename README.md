@@ -8,7 +8,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
 - **Interactive pickers & slash commands:** Unified git-graph session family browser (`:tree`) and rewind picker (`:branch`/`:rewind`), fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`), task board (`:todo`), skills (`:skills`), extensions (`:status`), and copyable artifacts (`:copy`) via responsive `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
 - **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
-- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus an optional top-line todo progress badge (`π ☐ 1/3` colored / `π ✓ 3/3` muted via `[custom.omp_todo]`).
+- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus optional top-line todo (`π ☐ 1/3` / `π ✓ 3/3` via `[custom.omp_todo]`) and goal (`π ◎ goal 25%` / `π ⏸ goal` / `π ✓ goal` via `[custom.omp_goal]`) badges.
 
 ## Documentation
 - [**Inline Command Reference**](docs/commands.md) — every `:` command, aliases, flags, and `fzf` keybindings
@@ -25,7 +25,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
 exec zsh
 ```
-This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
+This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]`, `[custom.omp_todo]`, and `[custom.omp_goal]` to `~/.config/starship.toml` if present.
 
 Other install methods (pinned `--version 0.5.7`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
@@ -38,8 +38,8 @@ omp-zsh uninstall         # clean removal
 ## Quick Command Overview
 | Command | Action |
 |---|---|
-| `: <prompt>` / `:ask <prompt>` / `:goal <obj>` | Send prompt inline, read-only Q&A (`:ask` / `:sage`), or foreground autonomous goal loop (`:goal` with `status\|resume\|pause\|drop\|--budget`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
-| `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
+| `: <prompt>` / `:ask <prompt>` / `:goal <obj>` (`:>`) | Send prompt inline, read-only Q&A (`:ask` / `:sage`), or foreground autonomous goal loop (`:goal` / `:>[obj]` with `status\|resume\|pause\|drop\|--budget`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
+| `:suggest <desc>` / `:?[desc]` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
 | `:ok [extra]` / `:init` / `:green` | Quick go-ahead (`:ok`), generate `AGENTS.md` (`:init`), or iterate on CI failures (`:green`) |
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
@@ -47,10 +47,10 @@ omp-zsh uninstall         # clean removal
 | `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
 | `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:tree`, `:branch`/`:rewind`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
-| `:btw` / `:todo` | Off-transcript side questions (`:btw`) and interactive `fzf` session task board (`:todo`) |
+| `:btw` (`:;`) / `:todo` | Off-transcript side questions (`:btw` / `:;[q]`) and interactive `fzf` session task board (`:todo`) |
 | `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |
 | `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:status` | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`) |
-| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui`, or inspect shell session/model/tier/dirs/todos (`:info` / `:session info`) |
+| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` (`:+`) / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui [prompt]` (`:+[prompt]`), or inspect shell session/model/tier/dirs/todos/goal (`:info` / `:session info`) |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 

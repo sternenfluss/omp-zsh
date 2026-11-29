@@ -50,8 +50,8 @@ print_starship_snippet() {
   cat <<'EOF'
 # Add `${custom.omp}` to your `format` or `right_format`, e.g.:
 # right_format = '${custom.omp}'
-# [custom.omp_todo] renders automatically inside `$all` (hidden when idle or at 0 todos).
-# Or set OMP_ZSH_PROMPT_TODO=1 to embed todo progress inside [custom.omp] instead.
+# [custom.omp_todo] and [custom.omp_goal] render automatically inside `$all` (hidden when idle or empty).
+# Or set OMP_ZSH_PROMPT_TODO=1 / OMP_ZSH_PROMPT_GOAL=1 to embed them inside [custom.omp] instead.
 
 [custom.omp]
 command = 'omp-starship-model'
@@ -60,6 +60,11 @@ format = '$output'
 
 [custom.omp_todo]
 command = 'omp-starship-model --todo'
+when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
+format = '($output )'
+
+[custom.omp_goal]
+command = 'omp-starship-model --goal'
 when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
 format = '($output )'
 EOF
