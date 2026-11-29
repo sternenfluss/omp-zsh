@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { runFzf, shQuote } from "./fzf.ts";
+import { formatFzfHeader, getFzfPaneWidth, runFzf, shQuote } from "./fzf.ts";
 import {
   THINKING_LEVELS,
   filterModels,
@@ -183,7 +183,17 @@ function cmdModelsPick(argv: string[]): number {
     "--height=65%",
     "--border=rounded",
     `--prompt=${includeAll ? "all models> " : "model> "}`,
-    `--header=Active: ${active || "default"}  |  Enter: select  Ctrl-T: +effort  Ctrl-A: all  Ctrl-R: configured  Ctrl-X: reset`,
+    `--header=${formatFzfHeader(
+      `Active: ${active || "default"}`,
+      [
+        ["Enter", "select"],
+        ["^T", "+effort"],
+        ["^A", "all"],
+        ["^R", "configured"],
+        ["^X", "reset"],
+      ],
+      { maxWidth: getFzfPaneWidth(0) },
+    )}`,
     "--expect=ctrl-t,ctrl-x",
     `--bind=ctrl-a:reload(${reloadAll})+change-prompt(all models> )`,
     `--bind=ctrl-r:reload(${reloadCfg})+change-prompt(model> )`,
@@ -605,7 +615,18 @@ function cmdSessionsPick(argv: string[]): number {
     "--height=75%",
     "--border=rounded",
     `--prompt=${cwd ? "session (cwd)> " : "session> "}`,
-    "--header=Enter: attach  Ctrl-O: TUI  Ctrl-D: delete  Ctrl-L: this dir  Ctrl-A: all dirs  Ctrl-N: new",
+    `--header=${formatFzfHeader(
+      null,
+      [
+        ["Enter", "attach"],
+        ["^O", "tui"],
+        ["^D", "delete"],
+        ["^L", "cwd"],
+        ["^A", "all"],
+        ["^N", "new"],
+      ],
+      { maxWidth: getFzfPaneWidth(0) },
+    )}`,
     "--expect=ctrl-o,ctrl-n,ctrl-d",
     `--preview=${previewCmd}`,
     "--preview-window=down:45%:wrap:border-top",

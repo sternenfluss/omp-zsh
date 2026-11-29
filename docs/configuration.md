@@ -2,10 +2,10 @@
 
 ## Prerequisites
 
-- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf`
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45 for `transform-prompt`/`transform-header` actions; tested through `0.75.0`)
 - **Optional:**
   - `bat` — syntax-highlighted fenced code blocks in streamed replies
-  - `starship` — live session/model/token/cost/effort prompt indicator
+  - `starship` — live session/model/token/cost/effort/todo/goal prompt indicator
   - `zsh-syntax-highlighting` — custom highlighting for `: <prompt>` and `:<cmd>` lines
 Run `omp-zsh doctor` to inspect your environment.
 
@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.5.5
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.6.0
 # or switch an existing installation:
-omp-zsh update --version 0.5.5
+omp-zsh update --version 0.6.0
 ```
-Environment variables `OMP_ZSH_VERSION=0.5.5` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.6.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.5.5
+bun add -g github:sternenfluss/omp-zsh#v0.6.0
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.5.5"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.5.5"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.6.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.6.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.5.5"
+  # tag = "v0.6.0"
   ```
 - **Local development checkout:**
   ```sh
@@ -80,7 +80,7 @@ command = 'omp-starship-model'
 when = 'command -v omp-starship-model >/dev/null 2>&1'
 format = '$output'
 
-# Optional top-line todo progress badge (renders automatically inside `$all` when active session has todos)
+# Optional top-line todo & goal badge (renders automatically inside `$all` when active session has todos or a goal)
 [custom.omp_todo]
 command = 'omp-starship-model --todo'
 when = 'test -n "$OMP_ZSH_SESSION_FILE" && command -v omp-starship-model >/dev/null 2>&1'
@@ -89,7 +89,7 @@ format = '($output )'
 
 ### Indicator Format
 - **Active session (`[custom.omp]`):** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
-- **Todo badge (`[custom.omp_todo]`):** hidden when idle or at 0 todos; colored (`π ☐ 1/3`) while tasks remain open and muted (`π ✓ 3/3`) when all tasks are completed (respects `OMP_ZSH_PROMPT_BADGE` and `OMP_ZSH_PROMPT_TODO_ICON`). Shares the same ~1–2 ms `mtime:size` cache as `[custom.omp]`. In a clean Starship config (using `$all`), `[custom.omp_todo]` sits on the top prompt line automatically while `${custom.omp}` stays in `right_format`. If your `format` omits `$all`, either place `${custom.omp_todo}` explicitly or set `OMP_ZSH_PROMPT_TODO=1` to embed the badge inside `[custom.omp]`.
+- **Todo & goal badge (`[custom.omp_todo]`):** hidden when idle or when the session has neither todos nor a goal. Renders todos (`☐ 1/3` amber while open, `✓ 3/3` muted when all completed) followed directly by goal status when present (`◎ goal [25%]` cyan while active, `⏸ goal [25%]` yellow when paused, `⚠ goal [100%]` red when budget-limited, `✓ goal` muted when complete) on a single `π` badge (e.g. `π ✓ 6/6 ⏸ goal`, or uniformly muted `π ✓ 6/6 ✓ goal` when everything is done). Respects `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`, and shares the same `v5:` ~1–2 ms `mtime:size` cache as `[custom.omp]`. Set `OMP_ZSH_PROMPT_TODO_GOAL=0` if you prefer a separate `[custom.omp_goal]` running `omp-starship-model --goal`, or set `OMP_ZSH_PROMPT_TODO=1` / `OMP_ZSH_PROMPT_GOAL=1` to embed them inside `[custom.omp]`.
 - **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
 
 ### Thinking Effort Glyph Scale
@@ -105,6 +105,12 @@ format = '($output )'
 | `max` | `█` |
 
 Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to the glyph (e.g. `▆ HIGH`). Respects `NO_COLOR`.
+
+### Fonts & Glyphs
+`omp-zsh` uses **standard BMP Unicode glyphs only** (Greek `π`, Block Elements `▁`–`█`, Box Drawing `┌─┐`/`├─╮`/`┆`, Geometric Shapes `◎`/`▽`/`●`, Misc Symbols `☐`/`✓`/`⚡`/`⚠`/`⏸`, and Braille spinners). **No Nerd Font or Private Use Area font is required**—any modern Unicode-capable monospace font (e.g., Cascadia Mono/Code, JetBrains Mono, Fira Code, Iosevka, MesloLGS, DejaVu Sans Mono) renders all indicators cleanly.
+
+- Legacy/minimal bitmap fonts missing Block Elements or `◎`/`☐` may display missing-glyph boxes (`□`); switch to a Unicode monospace font.
+- On some terminal font stacks (e.g., Windows Terminal or macOS color-emoji fallback), `⏸`, `⚡`, or `⚠` may render as wide color emoji if the primary monospace font lacks monochrome glyphs for those code points. If you prefer plain monochrome/ASCII indicators, override them via `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`.
 
 ---
 
@@ -138,6 +144,9 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
 | `OMP_ZSH_PROMPT_TODO` | `0` | Set to `1` to embed the todo progress badge (`☐ 1/3` / `✓ 3/3`) directly inside `[custom.omp]` (useful when `format` omits `$all`) |
 | `OMP_ZSH_PROMPT_TODO_ICON` | unset | Override the todo badge icon in `omp-starship-model --todo` (defaults: `☐` open, `✓` all completed) |
+| `OMP_ZSH_PROMPT_TODO_GOAL` | `1` | Append goal status directly after todos inside `omp-starship-model --todo` (`[custom.omp_todo]`); set to `0` to keep `--todo` strictly todos |
+| `OMP_ZSH_PROMPT_GOAL` | `0` | Set to `1` to embed the goal status badge (`◎ goal` / `⏸ goal` / `⚠ goal` / `✓ goal`) directly inside `[custom.omp]` right after todos |
+| `OMP_ZSH_PROMPT_GOAL_ICON` | unset | Override the goal badge icon in `omp-starship-model --goal` (defaults: `◎` active, `⏸` paused, `⚠` budget-limited, `✓` complete) |
 | `OMP_ZSH_OSC133` | `auto` | Emit OSC 133 `C`/`D` prompt/output boundary markers around `:` commands (`auto`, `on`, or `off`) |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
 ### Execution & Approvals

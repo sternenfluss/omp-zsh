@@ -2,10 +2,13 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -388,6 +391,8 @@ export function writeStateFile(stateFile: string, state: SessionState): void {
   writeFileSync(stateFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
 }
 
+export type ParentSessionKind = "fork" | "rewind";
+
 export interface SessionSummary {
   id: string;
   shortId: string;
@@ -398,8 +403,304 @@ export interface SessionSummary {
   mtimeMs: number;
   turnCount: number;
   pinned?: boolean;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
 }
 
+export interface SessionHeaderInfo {
+  id: string;
+  file: string;
+  cwd: string;
+  timestamp?: string;
+  mtimeMs: number;
+  parentSessionId?: string;
+  parentSessionKind?: ParentSessionKind;
+  cacheKeySessionId?: string;
+  firstEntryId?: string;
+  firstMessageId?: string;
+}
+/**
+ * Normalizes `parentSession` from an omp session JSONL header.
+ * - `fork` writes a bare parent session UUID -> kind: `"fork"`.
+ * - `branch` (`/rewind`) writes a `.jsonl` path (`.../<ts>_<uuid>.jsonl`) -> kind: `"rewind"`.
+ */
+export function normalizeParentSessionId(
+  raw: unknown,
+): { id: string; kind: ParentSessionKind } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const looksLikePath =
+    trimmed.endsWith(".jsonl") || trimmed.includes("/") || trimmed.includes("\\");
+  if (looksLikePath) {
+    const normalized = trimmed.replace(/\\/g, "/");
+    const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+    const stem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
+    const underscoreIdx = stem.lastIndexOf("_");
+    const extracted = underscoreIdx !== -1 ? stem.slice(underscoreIdx + 1) : stem;
+    return extracted ? { id: extracted, kind: "rewind" } : null;
+  }
+  return { id: trimmed, kind: "fork" };
+}
+
+function readHeadChunkFast(filePath: string, maxBytes = 16384): string {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const chunkSize = 4096;
+    let acc = "";
+    const buf = Buffer.allocUnsafe(chunkSize);
+    for (let total = 0; total < maxBytes; total += chunkSize) {
+      const bytes = readSync(fd, buf, 0, chunkSize, total);
+      if (bytes <= 0) break;
+      acc += buf.toString("utf8", 0, bytes);
+      if (bytes < chunkSize) break;
+      // Once we have seen both `"type":"session"` and at least one `"type":"message"`, stop early
+      if (acc.includes('"type":"session"') && acc.includes('"type":"message"')) {
+        const lastNl = acc.lastIndexOf("\n");
+        if (lastNl !== -1) break;
+      }
+    }
+    return acc;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function readSessionHeader(
+  sessionFile: string,
+  mtimeMs?: number,
+): SessionHeaderInfo | null {
+  if (!existsSync(sessionFile)) return null;
+  let resolvedMtime = mtimeMs ?? 0;
+  if (mtimeMs === undefined) {
+    try {
+      resolvedMtime = statSync(sessionFile).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+  // Scan early lines (omp v19 writes `{"type":"title",...}` on line 1 and `{"type":"session",...}` on line 2)
+  const head = readHeadChunkFast(sessionFile, 32768);
+  let id: string | null = null;
+  let cwd = "";
+  let timestamp: string | undefined;
+  let parentSessionId: string | undefined;
+  let parentSessionKind: ParentSessionKind | undefined;
+  let cacheKeySessionId: string | undefined;
+  let firstEntryId: string | undefined;
+  let firstMessageId: string | undefined;
+  let sawSession = false;
+
+  const lines = head.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      // Last line in fixed chunk may be truncated mid-JSON; stop scanning
+      continue;
+    }
+    const type = typeof obj.type === "string" ? obj.type : "";
+    if (type === "session" && !sawSession) {
+      sawSession = true;
+      if (typeof obj.id === "string" && obj.id) id = obj.id;
+      if (typeof obj.cwd === "string") cwd = obj.cwd;
+      if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
+      const parent = normalizeParentSessionId(obj.parentSession);
+      if (parent) {
+        parentSessionId = parent.id;
+        parentSessionKind = parent.kind;
+      }
+      const cacheParent = normalizeParentSessionId(obj.providerPromptCacheKey);
+      if (cacheParent && cacheParent.id !== id) {
+        cacheKeySessionId = cacheParent.id;
+      }
+      continue;
+    }
+    if (
+      type &&
+      type !== "title" &&
+      type !== "title_change" &&
+      type !== "label" &&
+      typeof obj.id === "string" &&
+      obj.id
+    ) {
+      if (!firstEntryId) firstEntryId = obj.id;
+      if (type === "message" && !firstMessageId) {
+        firstMessageId = obj.id;
+      }
+    }
+    if (sawSession && firstMessageId) break;
+  }
+
+  if (!id) {
+    const base = basename(sessionFile);
+    const idx = base.lastIndexOf("_");
+    if (idx !== -1 && base.endsWith(".jsonl")) {
+      id = base.slice(idx + 1, -".jsonl".length);
+    }
+  }
+  if (!id) return null;
+
+  return {
+    id,
+    file: sessionFile,
+    cwd,
+    ...(timestamp ? { timestamp } : {}),
+    mtimeMs: resolvedMtime,
+    ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    ...(cacheKeySessionId ? { cacheKeySessionId } : {}),
+    ...(firstEntryId ? { firstEntryId } : {}),
+    ...(firstMessageId ? { firstMessageId } : {}),
+  };
+}
+
+export function discoverSessionFamily(
+  activeSessionId: string,
+  opts: { activeSessionFile?: string; agentDir?: string } = {},
+): SessionHeaderInfo[] {
+  const agentDir = opts.agentDir ?? getAgentDir();
+  const sessionsRoot = join(agentDir, "sessions");
+  const byId = new Map<string, SessionHeaderInfo>();
+
+  const addHeader = (hdr: SessionHeaderInfo | null): void => {
+    if (!hdr) return;
+    const existing = byId.get(hdr.id);
+    if (!existing || hdr.mtimeMs >= existing.mtimeMs) {
+      byId.set(hdr.id, hdr);
+    }
+  };
+
+  if (opts.activeSessionFile && existsSync(opts.activeSessionFile)) {
+    addHeader(readSessionHeader(opts.activeSessionFile));
+  }
+
+  if (existsSync(sessionsRoot)) {
+    for (const dirEntry of readdirSync(sessionsRoot, { withFileTypes: true })) {
+      if (!dirEntry.isDirectory()) continue;
+      const subDir = join(sessionsRoot, dirEntry.name);
+      let entries: ReturnType<typeof readdirSync>;
+      try {
+        entries = readdirSync(subDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const name = entry.name;
+        if (!name.endsWith(".jsonl") || name.startsWith(".")) continue;
+        const fullPath = join(subDir, name);
+        try {
+          const st = statSync(fullPath);
+          addHeader(readSessionHeader(fullPath, st.mtimeMs));
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+  }
+
+  // Resolve active ID (exact or prefix)
+  let seedId = byId.has(activeSessionId) ? activeSessionId : "";
+  if (!seedId) {
+    for (const id of byId.keys()) {
+      if (id.startsWith(activeSessionId)) {
+        seedId = id;
+        break;
+      }
+    }
+  }
+  if (!seedId) return [];
+
+  // Build undirected adjacency across:
+  // 1. Explicit `parentSessionId` links
+  // 2. Shared `cacheKeySessionId` (providerPromptCacheKey from fork)
+  // 3. Shared `firstMessageId` (or `firstEntryId`) — stitches `aa -> (deleted bb) -> cc`!
+  const neighbors = new Map<string, Set<string>>();
+  const link = (a: string, b: string): void => {
+    if (!a || !b || a === b) return;
+    if (!byId.has(a) || !byId.has(b)) return;
+    let sa = neighbors.get(a);
+    if (!sa) {
+      sa = new Set<string>();
+      neighbors.set(a, sa);
+    }
+    sa.add(b);
+    let sb = neighbors.get(b);
+    if (!sb) {
+      sb = new Set<string>();
+      neighbors.set(b, sb);
+    }
+    sb.add(a);
+  };
+
+  const bySharedRootKey = new Map<string, string[]>();
+  const registerSharedKey = (key: string | undefined, sessId: string): void => {
+    if (!key) return;
+    const list = bySharedRootKey.get(key) ?? [];
+    list.push(sessId);
+    bySharedRootKey.set(key, list);
+  };
+
+  for (const hdr of byId.values()) {
+    if (hdr.parentSessionId) {
+      link(hdr.id, hdr.parentSessionId);
+      // Two orphaned children of the same deleted parent still belong to the same family
+      registerSharedKey(`parent:${hdr.parentSessionId}`, hdr.id);
+    }
+    if (hdr.cacheKeySessionId) {
+      link(hdr.id, hdr.cacheKeySessionId);
+      registerSharedKey(`cache:${hdr.cacheKeySessionId}`, hdr.id);
+    }
+    if (hdr.firstMessageId) {
+      registerSharedKey(`msg:${hdr.firstMessageId}`, hdr.id);
+    } else if (hdr.firstEntryId) {
+      registerSharedKey(`entry:${hdr.firstEntryId}`, hdr.id);
+    }
+  }
+
+  for (const group of bySharedRootKey.values()) {
+    if (group.length < 2) continue;
+    const anchor = group[0]!;
+    for (let i = 1; i < group.length; i++) {
+      link(anchor, group[i]!);
+    }
+  }
+
+  // Collect full connected component via BFS
+  const visited = new Set<string>();
+  const queue: string[] = [seedId];
+  visited.add(seedId);
+  while (queue.length > 0) {
+    const curId = queue.shift()!;
+    for (const nextId of neighbors.get(curId) ?? []) {
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
+      }
+    }
+  }
+  const family = [...visited].map((id) => byId.get(id)!).filter(Boolean);
+  // Stable chronological order (creation timestamp if available, else mtime ascending)
+  family.sort((a, b) => {
+    const ta = a.timestamp ? Date.parse(a.timestamp) : a.mtimeMs;
+    const tb = b.timestamp ? Date.parse(b.timestamp) : b.mtimeMs;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return a.id.localeCompare(b.id);
+  });
+  return family;
+}
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
@@ -438,7 +739,8 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
   let thinkingLevel: string | null = null;
   let assistantModel: string | null = null;
   let turnCount = 0;
-
+  let parentSessionId: string | undefined;
+  let parentSessionKind: ParentSessionKind | undefined;
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
     let obj: Record<string, unknown>;
@@ -453,6 +755,11 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     } else if (type === "session") {
       if (typeof obj.id === "string" && obj.id) id = obj.id;
       if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
+      const parent = normalizeParentSessionId(obj.parentSession);
+      if (parent) {
+        parentSessionId = parent.id;
+        parentSessionKind = parent.kind;
+      }
     } else if (type === "model_change" && typeof obj.model === "string" && obj.model) {
       model = obj.model;
     } else if (type === "thinking_level_change") {
@@ -498,6 +805,7 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     model: resolvedModel,
     mtimeMs: resolvedMtime,
     turnCount,
+    ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
   };
 }
 

@@ -6,9 +6,9 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Shell-scoped sessions & TUI handoff:** Every new Zsh shell starts clean; `: <prompt>` creates and continues a session scoped to that shell. Exiting `:tui` or plain `omp` automatically hands both the active session and any model/thinking switch back to Zsh.
 - **Tier 1 shell command context:** Passively records recent non-sensitive shell commands (`cmd`, exit code, `cwd`, timestamp) per shell and injects only the unsent, same-repo delta into your next turn via a bundled `omp` extension—preserving prompt prefix caching.
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
-- **Interactive pickers & slash commands:** Fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`), and copyable artifacts (`:copy`) via `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
+- **Interactive pickers, autonomous goals & slash commands:** Foreground autonomous `:goal` (`:>`) loop with clean `Ctrl-C` pause, unified git-graph session family browser (`:tree`) and rewind picker (`:branch`/`:rewind`), fuzzy-search models (`:model`, `:cm`), sessions (`:sessions`), off-transcript side questions (`:btw`/`:;`), task board (`:todo`), skills (`:skills`), extensions (`:status`), and copyable artifacts (`:copy`) via responsive `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tui [prompt]` (`:+`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`, `:commit`.
 - **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
-- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus an optional top-line todo progress badge (`π ☐ 1/3` colored / `π ✓ 3/3` muted via `[custom.omp_todo]`).
+- **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus a top-line todo & goal badge (`π ☐ 1/3 ⏸ goal` / `π ✓ 6/6 ✓ goal` via `[custom.omp_todo]`).
 
 ## Documentation
 - [**Inline Command Reference**](docs/commands.md) — every `:` command, aliases, flags, and `fzf` keybindings
@@ -17,8 +17,8 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - [**Architecture**](docs/architecture.md) — component layout, ZLE/RPC flows, and test suites
 
 ## Prerequisites
-- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf`
-- **Optional:** `bat` (code block highlighting), `starship` (prompt indicator), `zsh-syntax-highlighting` (custom `:` highlighting)
+- **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45)
+- **Optional:** `bat` (code block highlighting), `starship` (prompt indicator; standard Unicode monospace font—no Nerd Font required), `zsh-syntax-highlighting` (custom `:` highlighting)
 
 ## Quick Install
 ```sh
@@ -27,34 +27,34 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 0.5.5`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 0.6.0`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 0.5.5)
+omp-zsh update            # update in place (--check, --version 0.6.0)
 omp-zsh uninstall         # clean removal
 ```
 
 ## Quick Command Overview
 | Command | Action |
 |---|---|
-| `: <prompt>` / `:ask <prompt>` | Send prompt inline (or read-only Q&A via `:ask` / `:sage`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
-| `:suggest <desc>` / `:? <desc>` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
+| `: <prompt>` / `:ask <prompt>` / `:goal <obj>` (`:>`) | Send prompt inline, read-only Q&A (`:ask` / `:sage`), or foreground autonomous goal loop (`:goal` / `:>[obj]` with `status\|resume\|pause\|drop\|--budget`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
+| `:suggest <desc>` / `:?[desc]` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
 | `:ok [extra]` / `:init` / `:green` | Quick go-ahead (`:ok`), generate `AGENTS.md` (`:init`), or iterate on CI failures (`:green`) |
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
 | `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
-| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
+| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:tree`, `:branch`/`:rewind`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
-| `:btw` / `:todo` | Off-transcript side questions (`:btw`) and interactive `fzf` session task board (`:todo`) |
+| `:btw` (`:;`) / `:todo` | Off-transcript side questions (`:btw` / `:;[q]`) and interactive `fzf` session task board (`:todo`) |
 | `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |
 | `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:status` | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`) |
-| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui`, or inspect shell session/model/tier/dirs/todos (`:info` / `:session info`) |
+| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` (`:+`) / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui [prompt]` (`:+[prompt]`), or inspect shell session/model/tier/dirs/todos/goal (`:info` / `:session info`) |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
-Both `:<cmd>` and `:/<cmd>` work for meta-commands. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
+Both `:<cmd>` and `:/<cmd>` work for meta-commands, and single-symbol shortcuts (`:>`, `:;`, `:?`, `:+`, `:!`) accept text with or without a space. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
 
 ## Development
 ```sh

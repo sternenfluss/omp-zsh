@@ -7,21 +7,23 @@
 | File | Runtime | Responsibility |
 |---|---|---|
 | `omp-zsh.plugin.zsh` | Zsh | ZLE `accept-line` & `Tab` completion widgets, `zsh-vi-mode` hook, OSC 133 markers, `preexec`/`precmd` hooks, command dispatcher, `omp()` TUI wrapper, shell state env management, custom `zsh-syntax-highlighting` painter |
-| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator and `--plain` active model helper with `v2:<mtime>:<size>` cache |
+| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo+goal ticker, `--goal` standalone goal badge, `--goal-info` `:info` summary, `--plain` active model helper) with `v5:<mtime>:<size>` cache |
 | `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `:ask` read-only `--tools` / `--append-system-prompt`, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
+| `src/goal.ts` | Bun / TS | Foreground autonomous `:goal` loop over `omp --mode rpc` (`--config` overlay enabling `goal.continuationModes: ["rpc"]`), `status`/`resume`/`pause`/`drop`, `--budget`, turn banners, `/dev/tty` approvals, and clean `Ctrl-C` pause |
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
 | `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` cross-platform URL launcher |
-| `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `FZF_BASE_ARGS`, `shQuote`) used by interactive pickers |
-| `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset` (direct `config.yml` YAML persistence), `:ssh`, `:plugins`, `:marketplace`, `:skills`, and `:dirs`/`:add-dir`/`:remove-dir` (in-place `Ctrl-D` live reload) |
+| `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `formatFzfHeader`, `getFzfPaneWidth`, `getFzfPreviewWindow`, `FZF_BASE_ARGS`, `shQuote`) with responsive multi-line headers & narrow-terminal preview stacking |
+| `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset` (direct `config.yml` YAML persistence), `:ssh`, `:plugins`, `:marketplace`, unified `:skills`, `:status`/`:extensions` Control Center, and `:dirs`/`:add-dir`/`:remove-dir` (in-place `Ctrl-D` live reload) |
+| `src/tree-graph.ts` | Bun / TS | Unified multi-session git-graph DAG builder (`parentSession` + deleted-ancestor stitching via shared entry IDs), crossing-free sequential `L+1` lane rails, collapsible linear runs, monochrome role typography, and Markdown previews for `:tree` |
 | `src/rpc-ui.ts` | Bun / TS | RPC v2 `rpc_chunk` frame reassembly, `@image` attachment extraction, `/dev/tty` interactive approval prompts (`select`, `confirm`, `input`, `editor`) |
-| `src/rpc-cmd.ts` | Bun / TS | One-shot RPC maintenance & inspection commands (`compact`, `handoff`, `shake`, `rename`, `fork`, `btw`, `todo` `fzf` board, `context`, `tools`, `login`, `logout`, `mcp`, `memory`, `move`, `add-dir`/`remove-dir`/`dirs`, `forget-approvals`, `changelog`, `trace`, `fresh`, `reload-plugins`, `modelpreset`, `export-themes`, `bash`) |
+| `src/rpc-cmd.ts` | Bun / TS | One-shot RPC maintenance & inspection commands (`compact`, `handoff`, `shake`, `rename`, `fork`, `:tree` git-graph browser, `:branch`/`:rewind`, `btw`, `todo` `fzf` board, `context`, `tools`, `login`, `logout`, `mcp`, `memory`, `move`, `add-dir`/`remove-dir`/`dirs`, `forget-approvals`, `changelog`, `trace`, `fresh`, `reload-plugins`, `modelpreset`, `export-themes`, `bash`) |
 | `src/cli.ts` | Bun / TS | Fast local CLI commands (`models-*`, `models-change`, `sessions-*`, `session-*`, `effort`, `tui-sync`) and `fzf` orchestration |
-| `src/session.ts` | Bun / TS | Session JSONL parsing, summaries, previews, pin store (`session-pins.json`), YAML config default updates, lease checking, safe deletion, `reset_boundary` (`/clear`), copy extraction, transcript dump, TUI exit reconciliation |
+| `src/session.ts` | Bun / TS | Session JSONL parsing, fast header-only `discoverSessionFamily` (`parentSession` + shared root entry IDs), summaries, previews, pin store (`session-pins.json`), YAML config default updates, lease checking, safe deletion, `reset_boundary` (`/clear`), copy extraction, transcript dump, TUI exit reconciliation |
 | `src/models.ts` | Bun / TS | Model discovery (`models.yml`, `agent.db` usage/recency, `omp --complete-models`), filtering, thinking-level spec parsing |
 | `src/term-context.ts` | Bun / TS | Tier 1 shell command parsing, secret scrubbing, noise filtering, repo scoping, TTL/cap enforcement, `<shell_activity>` XML formatting, ack file writer |
 | `src/term-context-ext.ts` | Bun / TS (`omp -e`) | Bundled `omp` extension: injects Tier 1 shell context on `before_agent_start`, commits ack on `agent_start`, and records main-session exit state on `session_shutdown` |
-| `src/markdown.ts` | Bun / TS | Streaming terminal Markdown renderer with `bat`-backed fenced code highlighting |
+| `src/markdown.ts` | Bun / TS | Streaming terminal Markdown renderer with box-drawn aligned Unicode tables, OSC-8 hyperlinks, task lists, nested bullets/blockquotes, ANSI-safe wrapping, and `bat`-backed fenced code highlighting |
 ---
 
 ## Execution Flows
@@ -58,11 +60,15 @@ bun test
 ```
 
 Test suites live under `tests/`:
-- `tests/markdown.test.ts` — streaming Markdown & code block formatting
+- `tests/goal.test.ts` — `:goal` arg/budget parsing, status/banner formatting, mock-RPC multi-turn completion & `Ctrl-C` pause lifecycle
+- `tests/local-cmd.test.ts` — test/lint detection, clipboard import, `:local`, `:browse`
+- `tests/markdown.test.ts` — streaming Markdown, box tables, wrapping, OSC-8 links & code block formatting
 - `tests/models.test.ts` — model spec splitting, `models.yml` / `agent.db` loading, filtering
+- `tests/omp-pickers.test.ts` — `:modelpreset`, `:skills`, `:status`/`:extensions`, `:dirs`, `:plugins`, `:ssh`
 - `tests/rpc-ui.test.ts` — RPC chunk reassembly, image extraction, TTY UI handling
 - `tests/session.test.ts` — JSONL parsing, deletion, breadcrumbs, TUI exit reconciliation
-- `tests/slash-commands.test.ts` — slash command helpers, `:effort`, `:cm`, `:btw`, `:tools`, `:logout`
-- `tests/starship.test.ts` — `bin/omp-starship-model` formatting, effort glyphs, compaction/reset handling, caching
+- `tests/slash-commands.test.ts` — slash command helpers, `:effort`, `:cm`, `:btw`, `:tools`, `:logout`, `:tree`/`:branch`
+- `tests/starship.test.ts` — `bin/omp-starship-model` formatting, effort glyphs, todo ticker, compaction/reset handling, caching
 - `tests/suggest.test.ts` — `:suggest` / `:?` command cleaning, `smol` model resolution, and `omp` argument building
 - `tests/term-context.test.ts` — secret/noise filtering, repo scoping, extension injection/ack & shutdown state capture
+- `tests/tree-graph.test.ts` — `parentSession` & deleted-parent family stitching, sequential lane rails, depth capping, wrapped headers, confirmation guards
