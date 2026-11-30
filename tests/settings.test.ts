@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSettingsArgs, parseSettingsPickOutput, renderSettingPreview, safeSetting } from "../src/settings.ts";
+import { formatSettingsList, formatSettingsPickerRows, parseSettingsArgs, parseSettingsPickOutput, renderSettingPreview, renderSettingsTabBar, resolveInitialTabAndQuery, safeSetting } from "../src/settings.ts";
 import type { SettingEntry } from "../src/settings-data.ts";
 
 const CLI = fileURLToPath(new URL("../src/settings.ts", import.meta.url));
@@ -104,6 +104,52 @@ describe("settings argument and preview helpers", () => {
     expect(preview).not.toContain("secret");
     expect(preview).toContain("[redacted]");
   });
+
+  test("list and picker rows align columns without raw tab stops", () => {
+    const entries: SettingEntry[] = [
+      { key: "commit.changelogMaxDiffChars", tab: "internal", type: "number", description: "", value: 120000 },
+      { key: "gc.wal", tab: "internal", type: "boolean", description: "", value: true },
+      { key: "theme.dark", tab: "appearance", type: "string", description: "Dark theme", value: "titanium" },
+      { key: "colorBlindMode", tab: "appearance", type: "boolean", description: "Accessible palette", value: false },
+    ];
+    const listed = formatSettingsList(entries, { useColor: false });
+    expect(listed).not.toContain("\t");
+    const lines = listed.split("\n");
+    expect(lines[0]).toBe("[appearance]");
+    const themeLine = lines.find((l) => l.includes("theme.dark"))!;
+    const cbLine = lines.find((l) => l.includes("colorBlindMode"))!;
+    expect(themeLine.indexOf("titanium")).toBe(cbLine.indexOf("false"));
+    expect(themeLine.indexOf("Dark theme")).toBe(cbLine.indexOf("Accessible palette"));
+    const commitLine = lines.find((l) => l.includes("commit.changelogMaxDiffChars"))!;
+    const walLine = lines.find((l) => l.includes("gc.wal"))!;
+    expect(commitLine.indexOf("120000")).toBe(walLine.indexOf("true"));
+    expect(walLine).toBe(walLine.trimEnd());
+
+    const tabRows = formatSettingsPickerRows(entries.slice(0, 2), { showTab: false, paneWidth: 100, useColor: false });
+    expect(tabRows).toHaveLength(2);
+    const display0 = tabRows[0]!.split("\t")[1]!;
+    const display1 = tabRows[1]!.split("\t")[1]!;
+    expect(tabRows[0]!.split("\t")).toHaveLength(2);
+    expect(display0.indexOf("120000")).toBe(display1.indexOf("true"));
+
+    const allRows = formatSettingsPickerRows(entries, { showTab: true, paneWidth: 120, useColor: false });
+    const allDisplays = allRows.map((row) => row.split("\t")[1]!);
+    expect(allDisplays[0]!.indexOf("[internal]")).toBe(allDisplays[2]!.indexOf("[appearance]"));
+  });
+
+  test("by-tab layout defaults to first tab, supports case-insensitive tab args, and opens all for queries", () => {
+    const tabs = ["appearance", "model", "omp-zsh", "all"];
+    expect(resolveInitialTabAndQuery(tabs, "")).toEqual({ tab: "appearance", query: "" });
+    expect(resolveInitialTabAndQuery(tabs, "Model")).toEqual({ tab: "model", query: "" });
+    expect(resolveInitialTabAndQuery(tabs, "omp-zsh")).toEqual({ tab: "omp-zsh", query: "" });
+    expect(resolveInitialTabAndQuery(tabs, "all")).toEqual({ tab: "all", query: "" });
+    expect(resolveInitialTabAndQuery(tabs, "maxFps")).toEqual({ tab: "all", query: "maxFps" });
+    const bar = renderSettingsTabBar(tabs, "model", 100, false);
+    expect(bar).toContain("[Model]");
+    expect(bar).toContain("Appearance");
+    expect(bar).toContain("omp-zsh");
+    expect(bar).toContain("All");
+  });
 });
 
 describe("settings CLI with fake native omp", () => {
@@ -112,7 +158,9 @@ describe("settings CLI with fake native omp", () => {
     try {
       const plain = f.run([]);
       expect(plain.status).toBe(0);
-      expect(plain.stdout).toContain("theme\tdark");
+      expect(plain.stdout).toContain("[appearance]");
+      expect(plain.stdout).toMatch(/theme\s+dark/);
+      expect(plain.stdout).not.toContain("\t");
       expect(plain.stdout).not.toContain("PRIVATE_TOKEN");
       expect(plain.stdout).not.toContain("SHOULD_NOT_READ_HUMAN_VALUE");
       const json = f.run(["list", "--json"]);
@@ -204,6 +252,8 @@ const snapshot = preview.match(/--preview '([^']+)'/)[1];
 appendFileSync(log, JSON.stringify({args, snapshot, fileMode: statSync(snapshot).mode & 511, dirMode: statSync(dirname(snapshot)).mode & 511, data: readFileSync(snapshot, "utf8")}) + "\\n");
 if (n === 0) console.log("sticky query\\n\\nOMP_ZSH_SHOW_THINKING\\tselected");
 else if (n === 1) console.log("sticky query\\nctrl-r\\ntheme\\tselected");
+else if (n === 2) console.log("sticky query\\ntab\\n");
+else if (n === 3) console.log("sticky query\\nctrl-a\\n");
 else process.exit(130);
 `);
       chmodSync(fzf, 0o700);
@@ -214,9 +264,15 @@ else process.exit(130);
       expect(result.status).toBe(0);
       expect(readFileSync(state, "utf8")).toContain("export OMP_ZSH_SHOW_THINKING='1'");
       const calls = readFileSync(fzfLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-      expect(calls).toHaveLength(3);
+      expect(calls).toHaveLength(5);
+      expect(calls[0].args).toContain("--header-first");
+      expect(calls[0].args).toContain("--with-nth=2");
+      expect(calls[0].args).toContain("--prompt=Search Appearance> ");
+      expect(calls[0].args.find((arg: string) => arg.startsWith("--preview-window="))).toMatch(/^--preview-window=down:/);
       expect(calls[1].args).toContain("sticky query");
       expect(calls[2].args.find((arg: string) => arg.startsWith("--header="))).toContain("Error:");
+      expect(calls[3].args).toContain("--prompt=Search Tools> ");
+      expect(calls[4].args).toContain("--prompt=Search All> ");
       for (const call of calls) {
         expect(call.fileMode).toBe(0o600);
         expect(call.dirMode).toBe(0o700);

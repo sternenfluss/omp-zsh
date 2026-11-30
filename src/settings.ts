@@ -3,14 +3,38 @@ import { chmodSync, closeSync, fchmodSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canUseInteractiveFzf, FZF_BASE_ARGS, formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, runFzf, shQuote } from "./fzf.ts";
+import { canUseInteractiveFzf, FZF_BASE_ARGS, formatFzfHeader, getFzfPaneWidth, runFzf, shQuote } from "./fzf.ts";
 import { changeSetting, formatSettingValue, isSecretSettingKey as secretKey, loadSettings, resolveSettingsConfigPath, SETTINGS_TABS, shellState, type SettingEntry } from "./settings-data.ts";
 
 const SELF = fileURLToPath(import.meta.url);
+const RESET = "\x1b[0m";
+const BOLD = "\x1b[1m";
+const DIM = "\x1b[2m";
+const CYAN = "\x1b[36m";
+const GREEN = "\x1b[32m";
+const YELLOW = "\x1b[33m";
+const ACTIVE_TAB = "\x1b[1;7;36m";
+
+const TAB_LABELS: Record<string, string> = {
+  appearance: "Appearance",
+  model: "Model",
+  interaction: "Interaction",
+  context: "Context",
+  memory: "Memory",
+  files: "Files",
+  shell: "Shell",
+  tools: "Tools",
+  tasks: "Tasks",
+  providers: "Providers",
+  internal: "Internal",
+  "omp-zsh": "omp-zsh",
+  all: "All",
+};
+
 const HELP = `Usage: :settings [CATEGORY | SEARCH | COMMAND]
 
-No arguments: browse all settings (safe list when not interactive).
-  list [--json]       List settings without exposing credentials
+No arguments: browse settings by tab starting on Appearance (aligned list when not interactive).
+  list [--json]      List settings grouped by category without exposing credentials
   get KEY            Show the effective value (credentials are masked)
   set KEY VALUE...   Save globally, or change an omp-zsh preference in this shell
   reset KEY          Remove the global override, or reset a shell preference
@@ -18,7 +42,7 @@ No arguments: browse all settings (safe list when not interactive).
   path               Print the global config file path
   help               Show this help
 
-Tab / Shift-Tab: categories; Ctrl-G: choose category; Ctrl-A: all settings.
+Tab / Shift-Tab (or Alt-Right / Alt-Left): switch tabs; Ctrl-G: jump to tab; Ctrl-A: search all.
 Enter: toggle boolean, choose enum, or edit value; Ctrl-R: reset global override.
 Ctrl-E: edit global config; Esc closes picker; Ctrl-C cancels value input or closes picker.
 Native changes save immediately to GLOBAL config; project overrides may still win.
@@ -76,9 +100,155 @@ function displayValue(value: unknown, redacted?: boolean): string {
   return redacted ? "[redacted]" : value === undefined ? "(not set)" : formatSettingValue(value);
 }
 
+function tabLabel(tab: string): string {
+  return TAB_LABELS[tab] ?? tab;
+}
+
+function fitCell(text: string, width: number): string {
+  if (text.length <= width) return text.padEnd(width);
+  return width <= 1 ? "…" : `${text.slice(0, width - 1)}…`;
+}
+
+function styleValue(text: string, value: unknown, redacted: boolean | undefined, useColor: boolean): string {
+  if (!useColor) return text;
+  if (redacted) return `${YELLOW}${text}${RESET}`;
+  if (value === true) return `${GREEN}${text}${RESET}`;
+  if (value === false || value === undefined) return `${DIM}${text}${RESET}`;
+  return `${CYAN}${text}${RESET}`;
+}
+
+export function settingsTabsFor(entries: readonly SettingEntry[]): string[] {
+  const present = new Set(entries.map((entry) => entry.tab));
+  const ordered = SETTINGS_TABS.filter((tab) => tab !== "all" && present.has(tab));
+  const extra = [...present].filter((tab) => tab !== "all" && !SETTINGS_TABS.includes(tab)).sort();
+  return [...ordered, ...extra];
+}
+
+export function resolveInitialTabAndQuery(tabs: readonly string[], filter: string): { tab: string; query: string } {
+  const trimmed = filter.trim();
+  if (!trimmed) return { tab: tabs[0] ?? "all", query: "" };
+  const lowered = trimmed.toLowerCase();
+  const exact = tabs.find((tab) => tab.toLowerCase() === lowered);
+  if (exact) return { tab: exact, query: "" };
+  return { tab: "all", query: trimmed };
+}
+
+export function renderSettingsTabBar(
+  tabs: readonly string[],
+  activeTab: string,
+  maxWidth: number,
+  useColor = true,
+): string {
+  const width = Math.max(30, maxWidth);
+  const sep = "  ";
+  const lines: string[] = [];
+  let curPlain = "";
+  let curRendered = "";
+  for (const tab of tabs) {
+    const label = tabLabel(tab);
+    const active = tab === activeTab;
+    const plain = active ? ` ${label} ` : label;
+    const rendered = active
+      ? (useColor ? `${ACTIVE_TAB} ${label} ${RESET}` : `[${label}]`)
+      : (useColor ? `${DIM}${label}${RESET}` : label);
+    if (!curPlain) {
+      curPlain = plain;
+      curRendered = rendered;
+    } else if (curPlain.length + sep.length + plain.length <= width) {
+      curPlain += sep + plain;
+      curRendered += sep + rendered;
+    } else {
+      lines.push(curRendered);
+      curPlain = plain;
+      curRendered = rendered;
+    }
+  }
+  if (curRendered) lines.push(curRendered);
+  return lines.join("\n");
+}
+
+export function formatSettingsList(entries: readonly SettingEntry[], opts: { useColor?: boolean } = {}): string {
+  const useColor = opts.useColor ?? false;
+  if (!entries.length) return "";
+  const safe = entries.map(safeSetting);
+  const tabs = settingsTabsFor(safe);
+  const sections: string[] = [];
+  for (const tab of tabs) {
+    const group = safe.filter((entry) => entry.tab === tab);
+    if (!group.length) continue;
+    const keyWidth = Math.max(...group.map((entry) => entry.key.length));
+    const values = group.map((entry) => displayValue(entry.value, entry.redacted));
+    const valWidth = Math.min(24, Math.max(8, ...values.map((val) => val.length)));
+    const header = useColor ? `${BOLD}${CYAN}[${tab}]${RESET}` : `[${tab}]`;
+    const lines = [header];
+    for (let i = 0; i < group.length; i++) {
+      const entry = group[i]!;
+      const rawVal = values[i]!;
+      const keyCol = entry.key.padEnd(keyWidth);
+      if (entry.description) {
+        const valCol = rawVal.length <= valWidth ? rawVal.padEnd(valWidth) : rawVal;
+        const descCol = useColor ? `${DIM}${entry.description}${RESET}` : entry.description;
+        lines.push(`  ${keyCol}  ${styleValue(valCol, entry.value, entry.redacted, useColor)}  ${descCol}`);
+      } else {
+        lines.push(`  ${keyCol}  ${styleValue(rawVal, entry.value, entry.redacted, useColor)}`);
+      }
+    }
+    sections.push(lines.join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+export function formatSettingsPickerRows(
+  entries: readonly SettingEntry[],
+  opts: { showTab?: boolean; paneWidth?: number; useColor?: boolean } = {},
+): string[] {
+  if (!entries.length) return [];
+  const showTab = opts.showTab ?? false;
+  const useColor = opts.useColor ?? true;
+  const paneWidth = Math.max(40, opts.paneWidth ?? getFzfPaneWidth(0));
+  const safe = entries.map(safeSetting);
+  const values = safe.map((entry) => displayValue(entry.value, entry.redacted));
+  const maxKey = Math.max(12, ...safe.map((entry) => entry.key.length));
+  const keyWidth = Math.min(maxKey, Math.max(20, Math.floor(paneWidth * 0.42)));
+  const valWidth = Math.min(22, Math.max(10, ...values.map((val) => val.length)));
+  const tabWidth = showTab ? Math.max(...safe.map((entry) => entry.tab.length + 2)) : 0;
+
+  return safe.map((entry, i) => {
+    const rawVal = values[i]!;
+    const keyCol = fitCell(entry.key, keyWidth);
+    const valFit = fitCell(rawVal, valWidth);
+    const hasTail = showTab || Boolean(entry.description);
+    const valDisplay = hasTail ? valFit : (rawVal.length <= valWidth ? rawVal : valFit);
+    const valCol = styleValue(valDisplay, entry.value, entry.redacted, useColor);
+    if (!hasTail) return `${entry.key}\t${keyCol}  ${valCol}`;
+    const parts: string[] = [];
+    if (showTab) {
+      const tag = `[${entry.tab}]`;
+      const paddedTag = entry.description ? tag.padEnd(tabWidth) : tag;
+      parts.push(useColor ? `${DIM}${paddedTag}${RESET}` : paddedTag);
+    }
+    if (entry.description) {
+      parts.push(useColor ? `${DIM}${entry.description}${RESET}` : entry.description);
+    }
+    return `${entry.key}\t${keyCol}  ${valCol}  ${parts.join("  ")}`;
+  });
+}
+
+function settingsPreviewWindow(): string {
+  const rows = process.stdout.rows || process.stderr.rows || Number(process.env.LINES) || 32;
+  if (rows >= 34) return "down:11:wrap";
+  if (rows >= 26) return "down:9:wrap";
+  return "down:35%:wrap";
+}
+
 export function renderSettingPreview(raw: SettingEntry): string {
   const entry = safeSetting(raw);
-  const lines = [entry.key, "", entry.description, "", `Category: ${entry.tab}`, `Type: ${entry.type}`, `Effective value: ${displayValue(entry.value, entry.redacted)}`];
+  const lines = [
+    `${entry.key}  [${entry.tab} · ${entry.type}]`,
+    ...(entry.description ? [entry.description] : []),
+    "",
+    `Effective value: ${displayValue(entry.value, entry.redacted)}`,
+  ];
   if (entry.choices?.length) lines.push(`Choices: ${entry.choices.join(" | ")}`);
   if (entry.shell) {
     if (entry.defaultValue !== undefined) lines.push(`Shell default: ${displayValue(entry.defaultValue)}`);
@@ -86,8 +256,8 @@ export function renderSettingPreview(raw: SettingEntry): string {
   } else {
     lines.push(`Explicit global: ${entry.global ? displayValue(entry.global.value, entry.global.redacted) : "(not set)"}`);
     lines.push(`Explicit project: ${entry.project ? displayValue(entry.project.value, entry.project.redacted) : "(not set)"}`);
-    lines.push("", "Changes save immediately to GLOBAL config.", "Reset removes only the global override, not project settings.", "Project / environment overrides may keep the effective value unchanged.");
-    if (secretKey(entry.key) || entry.redacted) lines.push("", "Credential values are never shown. Enter opens the global config editor.");
+    lines.push("", "Changes save immediately to GLOBAL config; reset removes only the global override.", "Project / environment overrides may keep the effective value unchanged.");
+    if (secretKey(entry.key) || entry.redacted) lines.push("Credential values are never shown. Enter opens the global config editor.");
   }
   return lines.join("\n") + "\n";
 }
@@ -182,46 +352,72 @@ async function editValue(entry: SettingEntry): Promise<string | null> {
 
 function listSettings(entries: SettingEntry[], json: boolean): void {
   if (json) console.log(JSON.stringify(entries.map(safeSetting), null, 2));
-  else for (const raw of entries) {
-    const entry = safeSetting(raw);
-    console.log(`${entry.key}\t${displayValue(entry.value, entry.redacted)}\t[${entry.tab}] ${entry.description}`);
+  else {
+    const text = formatSettingsList(entries, { useColor: Boolean(process.stdout.isTTY) && !process.env.NO_COLOR });
+    if (text) console.log(text);
   }
 }
 
 async function picker(initial: SettingEntry[], filter: string): Promise<void> {
-  const tabs = ["all", ...new Set([...SETTINGS_TABS.filter((tab) => tab !== "all"), "internal", "omp-zsh"])];
-  let tab = tabs.includes(filter) ? filter : "all";
-  let query = tab === "all" && filter !== "all" ? filter : "";
-  let status = "";
   let entries = initial;
+  const computeTabs = (list: readonly SettingEntry[]): string[] => {
+    const categories = settingsTabsFor(list);
+    return categories.length ? [...categories, "all"] : ["all"];
+  };
+  let tabs = computeTabs(entries);
+  let { tab, query } = resolveInitialTabAndQuery(tabs, filter);
+  let status = "";
   const directory = privateDirectory();
   const snapshot = join(directory, "settings.json");
   try {
     while (true) {
+      tabs = computeTabs(entries);
+      if (!tabs.includes(tab)) tab = tabs[0] ?? "all";
       const visible = entries.filter((entry) => tab === "all" || entry.tab === tab);
+      const paneWidth = getFzfPaneWidth(0);
       writePrivate(snapshot, JSON.stringify(entries.map(safeSetting)));
-      const result = runFzf(visible.map((raw) => {
-        const entry = safeSetting(raw);
-        return `${entry.key}\t${entry.key}\t${displayValue(entry.value, entry.redacted)}\t${entry.description}`;
-      }), [
-        ...FZF_BASE_ARGS, "--no-multi", "--print-query", "--delimiter=\t", "--with-nth=2..", "--query", query,
-        `--prompt=settings [${tab}]> `,
-        `--header=${formatFzfHeader(`${status ? `${status}\n` : ""}Native: save GLOBAL · omp-zsh: current shell only`, [["Enter", "edit"], ["Tab/S-Tab", "category"], ["^G", "categories"], ["^A", "all"], ["^R", "reset global/shell"], ["^E", "config editor"], ["Esc", "close; keep changes"]], { maxWidth: getFzfPaneWidth(52) })}`,
-        "--expect=tab,shift-tab,ctrl-g,ctrl-a,ctrl-r,ctrl-e",
+      const scopeNote = tab === "omp-zsh"
+        ? "Current shell only (export in .zshrc to persist)"
+        : tab === "all"
+          ? "Native: save GLOBAL · omp-zsh: current shell only"
+          : "Native settings save GLOBAL";
+      const tabBar = renderSettingsTabBar(tabs, tab, paneWidth, true);
+      const summary = `${BOLD}${tabLabel(tab)}${RESET} ${DIM}(${visible.length}) · ${scopeNote}${RESET}`;
+      const statusBlock = status ? `${tabBar}\n${YELLOW}${status}${RESET}\n${summary}` : `${tabBar}\n${summary}`;
+      const header = formatFzfHeader(
+        statusBlock,
+        [["Enter", "edit"], ["Tab/S-Tab", "switch tabs"], ["^A", "all"], ["^G", "jump tab"], ["^R", "reset"], ["^E", "config editor"], ["Esc", "close"]],
+        { maxWidth: paneWidth },
+      );
+      const rows = formatSettingsPickerRows(visible, { showTab: tab === "all", paneWidth, useColor: true });
+      const result = runFzf(rows, [
+        ...FZF_BASE_ARGS, "--no-multi", "--print-query", "--header-first", "--delimiter=\t", "--with-nth=2", "--nth=1,2", "--query", query,
+        `--prompt=Search ${tabLabel(tab)}> `,
+        `--header=${header}`,
+        "--expect=tab,shift-tab,alt-right,alt-left,ctrl-g,ctrl-a,ctrl-r,ctrl-e",
         `--preview=${shQuote(process.execPath)} ${shQuote(SELF)} --preview ${shQuote(snapshot)} {1}`,
-        `--preview-window=${getFzfPreviewWindow()}`,
+        `--preview-window=${settingsPreviewWindow()}`,
       ]);
       if (!fzfSucceeded(result.code)) return;
       const selected = parseSettingsPickOutput(result.stdout);
       query = selected.query;
-      if (selected.action === "tab" || selected.action === "shift-tab") {
-        tab = tabs[(tabs.indexOf(tab) + (selected.action === "tab" ? 1 : tabs.length - 1)) % tabs.length];
+      if (selected.action === "tab" || selected.action === "alt-right" || selected.action === "shift-tab" || selected.action === "alt-left") {
+        const delta = selected.action === "tab" || selected.action === "alt-right" ? 1 : tabs.length - 1;
+        tab = tabs[(tabs.indexOf(tab) + delta) % tabs.length]!;
         continue;
       }
       if (selected.action === "ctrl-a") { tab = "all"; continue; }
       if (selected.action === "ctrl-g") {
-        const category = runFzf(tabs, [...FZF_BASE_ARGS, "--no-multi", "--prompt=category> "]);
-        if (fzfSucceeded(category.code)) tab = category.stdout.trim();
+        const labelWidth = Math.max(...tabs.map((item) => tabLabel(item).length));
+        const tabRows = tabs.map((item) => {
+          const count = item === "all" ? entries.length : entries.filter((entry) => entry.tab === item).length;
+          return `${item}\t${tabLabel(item).padEnd(labelWidth)}  ${DIM}(${count})${RESET}`;
+        });
+        const category = runFzf(tabRows, [...FZF_BASE_ARGS, "--no-multi", "--delimiter=\t", "--with-nth=2", "--prompt=Jump to tab> "]);
+        if (fzfSucceeded(category.code)) {
+          const picked = category.stdout.split("\t")[0]?.trim();
+          if (picked && tabs.includes(picked)) tab = picked;
+        }
         continue;
       }
       const entry = entries.find((item) => item.key === selected.key);
@@ -288,9 +484,11 @@ export async function settingsMain(argv: string[]): Promise<number> {
     }
     const filter = parsed.args.join(" ");
     if (!canUseInteractiveFzf()) {
-      const category = SETTINGS_TABS.includes(filter) || filter === "internal" || filter === "omp-zsh";
-      const terms = filter.toLowerCase().split(/\s+/).filter(Boolean);
-      listSettings(entries.filter((entry) => !filter || filter === "all" || (category ? entry.tab === filter : terms.every((term) => `${entry.key} ${entry.description} ${entry.tab}`.toLowerCase().includes(term)))), false);
+      const normalized = filter.trim().toLowerCase();
+      const categories = settingsTabsFor(entries);
+      const matchedCategory = categories.find((tab) => tab.toLowerCase() === normalized);
+      const terms = normalized.split(/\s+/).filter(Boolean);
+      listSettings(entries.filter((entry) => !normalized || normalized === "all" || (matchedCategory ? entry.tab === matchedCategory : terms.every((term) => `${entry.key} ${entry.description} ${entry.tab}`.toLowerCase().includes(term)))), false);
     } else await picker(entries, filter);
     return 0;
   } catch (error) {

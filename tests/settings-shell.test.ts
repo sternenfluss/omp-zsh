@@ -72,4 +72,25 @@ print -r -- "rc=$? size=$OMP_ZSH_TERM_BUFFER_SIZE"
       expect(readFileSync(config, "utf8")).toBe("# existing configuration\ncolorBlindMode: true\n");
     });
   });
+
+  test(":help aligns every command description to a uniform column without tabs", () => {
+    fixture((_root, env) => {
+      const result = zsh("_omp_zsh_print_help", env);
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain("\t");
+      const cmdLines = result.stdout
+        .split("\n")
+        .filter((line) => line.startsWith("  :"));
+      expect(cmdLines.length).toBeGreaterThan(50);
+      const goalLine = cmdLines.find((line) => line.includes(":goal "))!;
+      const todoLine = cmdLines.find((line) => line.includes(":todo "))!;
+      const dirsLine = cmdLines.find((line) => line.includes(":dirs "))!;
+      const exportLine = cmdLines.find((line) => line.includes(":export "))!;
+      const descStart = goalLine.indexOf("Foreground autonomous");
+      expect(descStart).toBeGreaterThan(30);
+      expect(todoLine.indexOf("Interactive fzf task board")).toBe(descStart);
+      expect(dirsLine.indexOf("Manage extra workspace")).toBe(descStart);
+      expect(exportLine.indexOf("Export active session")).toBe(descStart);
+    });
+  });
 });

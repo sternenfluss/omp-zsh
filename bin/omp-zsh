@@ -21,7 +21,7 @@ get_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
     awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
   else
-    printf '0.10.0\n'
+    printf '0.10.1\n'
   fi
 }
 
@@ -141,7 +141,7 @@ Usage:
 
 Options:
   --check                 Check if an update is available without modifying files
-  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.10.0 or v0.10.0)
+  -v, --version <ver>     Switch/update to a specific version tag (e.g. 0.10.1 or v0.10.1)
   --ref <ref>             Switch/update to a specific git branch, tag, or commit SHA
   --repo <url>            Override git repository URL
   -h, --help              Show this help
