@@ -479,7 +479,7 @@ function cmdModelsChange(argv: string[]): number {
         );
       } else {
         process.stderr.write(
-          `${DIM}Usage: :changemodel [--project] <provider/model[:effort]|:effort>${RESET}\n`,
+          `${DIM}Usage: :config-model [--project] <provider/model[:effort]|:effort>${RESET}\n`,
         );
       }
       return 1;

@@ -45,14 +45,14 @@ omp-zsh uninstall         # clean removal
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
-| `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
-| `:settings` / `:config` / `:config-edit` | Browse and edit settings, inspect effective values, or open global config in `$EDITOR` (`:ce`) |
-| `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:tree`, `:branch`/`:rewind`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
-| `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
-| `:btw` (`:;`) / `:todo` | Off-transcript side questions (`:btw` / `:;[q]`) and interactive `fzf` session task board (`:todo`) |
-| `:copy` / `:local` / `:browse` / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser (`:browse`/`:url`), dump Markdown, export HTML, or share |
-| `:tools` / `:mcp` / `:ssh` / `:plugins` / `:skills` / `:status` | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`) |
-| `:login` / `:logout` / `:usage` / `:stats` / `:commit` / `:tui` (`:+`) / `:info` | Manage provider auth, view usage/stats, generate commits, open `:tui [prompt]` (`:+[prompt]`), or inspect shell session/model/tier/dirs/todos/goal (`:info` / `:session info`) |
+| `:model` (`:m`) / `:config-model` (`:cm`) / `:modelpreset` (`:mp`) | Switch shell model (`:model`/`:m`/`:switch`), persist default (`:config-model`/`:cm [--project]`), manage presets (`:modelpreset`/`:preset`/`:mp`), set effort (`:effort`/`:ef`), or toggle `:fast`/`:slow` service tier |
+| `:settings` (`:se`) / `:config` (`:cf`) / `:config-edit` (`:ce`) | Browse and edit settings by tab, inspect effective values, or open global config in `$EDITOR` |
+| `:sessions` (`:s`) / `:continue` (`:c`) / `:new` (`:n`) | Interactive session picker (`:resume`/`:rs`, `:continue`/`:c`, `:pin`, `:unpin`, `:rename`/`:rn`, `:fork`/`:clone`, `:tree`/`:tr`, `:branch`/`:rewind`/`:rw`, `:delete`/`:rm`, `:new`/`:n`, `:move`/`:mv`, `:fresh`, `:trace`) |
+| `:compact` (`:co`) / `:clear` / `:shake` / `:handoff` (`:ho`) | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:ad`/`:remove-dir`/`:rd` for extra workspace roots) |
+| `:btw` (`:;`) / `:todo` (`:td`) | Off-transcript side questions (`:btw` / `:;[q]`) and interactive `fzf` session task board (`:todo`/`:td`) |
+| `:copy` (`:y`) / `:local` / `:browse` (`:url`, `:open`) / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser, dump Markdown, export HTML, or share |
+| `:tools` / `:mcp` / `:ssh` / `:plugins` (`:pl`) / `:skills` (`:sk`) / `:status` (`:ex`) | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`/`:ex`) |
+| `:login` / `:logout` / `:usage` / `:stats` / `:commit` (`:gc`) / `:undo` (`:u`) / `:tui` (`:+`) / `:info` (`:i`) | Manage provider auth, view usage/stats, generate commits, rollback, open `:tui [prompt]` (`:+[prompt]`), or inspect shell state (`:info`/`:i`) |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 

@@ -170,11 +170,10 @@ export function formatContextReport(
   return lines.join("\n") + "\n";
 }
 
-export function parseRunArgs(argv: string[]): { yes: boolean; exclude: boolean; command: string } {
+export function parseRunArgs(argv: string[]): { yes: boolean; command: string } {
   const input = argv.join(" ").trim();
   const tokens = /\S+\s*/y;
   let yes = false;
-  let exclude = false;
   let offset = 0;
   for (let match = tokens.exec(input); match; match = tokens.exec(input)) {
     switch (match[0].trimEnd()) {
@@ -182,23 +181,18 @@ export function parseRunArgs(argv: string[]): { yes: boolean; exclude: boolean; 
       case "--yes":
         yes = true;
         break;
-      case "--no-context":
-      case "--exclude":
-        exclude = true;
-        break;
       case "--":
-        return { yes, exclude, command: input.slice(tokens.lastIndex) };
+        return { yes, command: input.slice(tokens.lastIndex) };
       default:
-        return { yes, exclude, command: input.slice(offset) };
+        return { yes, command: input.slice(offset) };
     }
     offset = tokens.lastIndex;
   }
-  return { yes, exclude, command: "" };
+  return { yes, command: "" };
 }
 
 export function formatBashExecutionFooter(
   res: Record<string, unknown>,
-  includedInContext: boolean,
   useColor = true,
 ): string {
   const exitCode = typeof res.exitCode === "number" ? res.exitCode : undefined;
@@ -217,8 +211,8 @@ export function formatBashExecutionFooter(
   if (typeof res.artifactId === "string" && res.artifactId) details.push(`artifact ${res.artifactId}`);
 
   const summary = status
-    ? `${status} — ${includedInContext ? "output added to session context" : "output not added to context"}`
-    : includedInContext ? "Added output to session context" : "Executed without adding to context";
+    ? `${status} — output added to session context`
+    : "Added output to session context";
   const footer = `${status ? "✗" : "✓"} ${summary}${details.length ? ` (${details.join(", ")})` : ""}`;
   return useColor ? `${DIM}${footer}${RESET}` : footer;
 }
@@ -2871,7 +2865,7 @@ async function main(): Promise<number> {
 
   const run = sub === "bash" ? parseRunArgs(rest) : undefined;
   if (run && !run.command) {
-    process.stderr.write(`${RED}Usage: :run [-y] [--no-context] <command> (alias: :!<command>)${RESET}\n`);
+    process.stderr.write(`${RED}Usage: :run [-y] <command> (alias: :!<command>)${RESET}\n`);
     return 1;
   }
 
@@ -2892,7 +2886,7 @@ async function main(): Promise<number> {
 
   let rpc: RpcSessionHandle | null = null;
   try {
-    if (run && !run.yes && !run.exclude && process.stdin.isTTY && process.stdout.isTTY &&
+    if (run && !run.yes && process.stdin.isTTY && process.stdout.isTTY &&
         !confirmBashInjection(run.command)) {
       process.stderr.write(`${DIM}Cancelled.${RESET}\n`);
       return 0;
@@ -2920,8 +2914,8 @@ async function main(): Promise<number> {
     if (showSpinner) process.stderr.write("\r\x1b[2K");
     switch (sub) {
       case "bash": {
-        const { command, exclude } = run!;
-        const resp = await rpc.request({ type: "bash", command, excludeFromContext: exclude }, 300_000);
+        const { command } = run!;
+        const resp = await rpc.request({ type: "bash", command }, 300_000);
         if (!resp.success) {
           process.stderr.write(`${RED}${resp.error || "Command execution failed"}${RESET}\n`);
           return 1;
@@ -2931,7 +2925,7 @@ async function main(): Promise<number> {
           process.stdout.write(data.output);
           if (!data.output.endsWith("\n")) process.stdout.write("\n");
         }
-        process.stderr.write(`${formatBashExecutionFooter(data, !exclude, Boolean(process.stderr.isTTY))}\n`);
+        process.stderr.write(`${formatBashExecutionFooter(data, Boolean(process.stderr.isTTY))}\n`);
         if (data.cancelled === true) return 130;
         if (data.timedOut === true) return 124;
         return typeof data.exitCode === "number" ? data.exitCode : 0;

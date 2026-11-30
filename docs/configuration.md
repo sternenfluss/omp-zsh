@@ -116,7 +116,7 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 
 ## Persistent Default Model
 
-`:model` and `:effort` apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells, use `:changemodel` (alias `:cm`):
+`:model` (`:m`, `:switch`) and `:effort` (`:ef`) apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells, use `:config-model` (alias `:cm`):
 
 - **Global default** (`~/.omp/agent/config.yml`):
   ```zsh

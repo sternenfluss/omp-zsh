@@ -259,7 +259,7 @@ export function saveModelPresetToConfig(
     if (split.thinking) thinking = split.thinking;
   }
   if (Object.keys(roles).length === 0) {
-    throw new Error("No model roles configured to save. Set a model first with ':changemodel' or ':model'.");
+    throw new Error("No model roles configured to save. Set a model first with ':config-model' or ':model'.");
   }
 
   const existing = readGlobalPresetsMap(agentDir);
