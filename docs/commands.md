@@ -23,6 +23,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:ok [extra]` | Send `Ok, please go ahead and make those changes.` as an inline prompt. Appends `[extra]` after a space when provided. |
 | `:init [args]` | Generate `AGENTS.md` for the current codebase (alias for `: /init [args]`). |
 | `:green [args]` | Iterate on CI failures until the branch is green (alias for `: /green [args]`). |
+| `:autoresearch [goal\|off\|clear]` | Start, resume, disable, or clear an autonomous optimization loop (alias for `: /autoresearch [args]`). |
 | `:skill:<name> [args]` | Invoke a skill command directly (alias for `: /skill:<name> [args]`; `:skill <name> [args]` also works). |
 | `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/review`, `/ratchet`, `/autoresearch`, custom `.omp/commands/*.md`, etc.) through to the active session. |
@@ -171,6 +172,9 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | Command | Action |
 |---|---|
 | `:todo [subcmd]` | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
+| `:agents [action] [flags]` | Manage bundled task agents via `omp agents` (e.g. `:agents unpack`, `:agents unpack --project --force`, `:agents unpack --dir <d> --json`). |
+| `:cleanse [request] [flags]` | Detect and fix project diagnostics with weighted parallel subagents (`omp cleanse`; supports `-n`/`--agents`, `-m`/`--model`, `-t`/`--tests`, `-a`/`--all`). |
+| `:ps [action] [args]` | List and control daemon-supervised background processes (`omp ps`: `list`, `info`, `logs`, `stop`, `kill`, `restart`, `send`, `mode`). |
 | `:dirs` / `:add-dir [path]` / `:remove-dir [path]` | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
 | `:move [path]` | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
 | `:fresh` | Reset provider stream state for the active session without changing the local transcript |

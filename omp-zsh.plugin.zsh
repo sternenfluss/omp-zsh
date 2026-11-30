@@ -75,6 +75,7 @@ _omp_zsh_print_help() {
   print -r -- "  :ok [extra]           Send a quick go-ahead prompt"
   print -r -- "  :init [args]          Generate AGENTS.md for the current codebase (/init)"
   print -r -- "  :green [args]         Iterate on CI failures until the branch is green (/green)"
+  print -r -- "  :autoresearch [args]  Autonomous optimization loop (/autoresearch [goal|off|clear])"
   print -r -- "  :skill:<name> [args]  Run a skill command (/skill:<name>; or :skill <name> [args])"
   print -r -- "  :test [cmd]           Run tests locally; send failures to omp"
   print -r -- "  :lint [cmd]           Run lint locally; send failures to omp"
@@ -123,6 +124,9 @@ _omp_zsh_print_help() {
   print -r -- "  :ssh [subcmd]         Interactive fzf SSH host browser or omp ssh subcommand"
   print -r -- "  :plugins [subcmd]     Interactive fzf plugin browser (:marketplace, :reload-plugins)"
   print -r -- "  :skills [subcmd]      Interactive fzf skills browser (Enter runs /skill:<name>, Ctrl-F search)"
+  print -r -- "  :agents [args]        Manage bundled task agents (omp agents; e.g. unpack --project)"
+  print -r -- "  :cleanse [args]       Detect & fix diagnostics with parallel subagents (omp cleanse)"
+  print -r -- "  :ps [args]            Manage daemon-supervised background processes (omp ps)"
   print -r -- "  :memory [subcmd]      Long-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)"
   print -r -- "  :forget-approvals     Clear remembered tool approvals"
   print -r -- "  :changelog [args]     Show omp changelog (alias: :news)"
@@ -1539,7 +1543,7 @@ _omp_zsh_dispatch() {
         bun "$cli" session-dump "${dmp_args[@]}"
         return $?
         ;;
-      usage|stats)
+      usage|stats|agents|cleanse|ps)
         if [[ -n "$arg" ]]; then
           local -a pass_parts=("${(Q)${(z)arg}[@]}")
           command omp "$cmd" "${pass_parts[@]}"
@@ -1980,6 +1984,12 @@ _omp_zsh_dispatch() {
         local green_prompt="/green"
         [[ -n "$arg" ]] && green_prompt="/green ${arg}"
         _omp_zsh_run_prompt -- "$green_prompt"
+        return $?
+        ;;
+      autoresearch)
+        local ar_prompt="/autoresearch"
+        [[ -n "$arg" ]] && ar_prompt="/autoresearch ${arg}"
+        _omp_zsh_run_prompt -- "$ar_prompt"
         return $?
         ;;
       skill:*)
@@ -2571,6 +2581,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'ok\tSend a quick go-ahead prompt'
   print -r -- $'init\tGenerate AGENTS.md for current codebase (/init)'
   print -r -- $'green\tIterate on CI failures until branch is green (/green)'
+  print -r -- $'autoresearch\tAutonomous optimization loop (/autoresearch [goal|off|clear])'
   print -r -- $'test\tRun tests locally; send failures to omp'
   print -r -- $'lint\tRun lint locally; send failures to omp'
   print -r -- $'run\tRun in the active session without a model turn (alias: :!)'
@@ -2622,6 +2633,9 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'reload-plugins\tReload all omp plugins, skills, hooks, tools, and MCP'
   print -r -- $'skills\tInteractive fzf skills browser (Enter runs /skill:<name>, Ctrl-F search)'
   print -r -- $'skill\tRun /skill:<name> [args] or open unified skills picker'
+  print -r -- $'agents\tManage bundled task agents (omp agents; e.g. unpack --project)'
+  print -r -- $'cleanse\tDetect and fix diagnostics with parallel subagents (omp cleanse)'
+  print -r -- $'ps\tList and control daemon-supervised background processes (omp ps)'
   print -r -- $'memory\tLong-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)'
   print -r -- $'forget-approvals\tClear remembered tool approvals'
   print -r -- $'changelog\tShow omp changelog (alias: :news)'
@@ -2912,7 +2926,7 @@ _omp_zsh_highlight_paint() {
       cmd="${buf[2,i-1]}"
       norm_cmd="${cmd#/}"
       case "$norm_cmd" in
-        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|agents|cleanse|ps|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|test|lint|run|'!'|paste)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -2922,7 +2936,7 @@ _omp_zsh_highlight_paint() {
     fi
 
     case "$norm_cmd" in
-      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
+      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -3013,6 +3027,28 @@ _omp_zsh_highlight_paint() {
         if (( arg_idx == 1 )) && [[ "$token" != -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == agents ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == unpack ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == ps ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|info|logs|stop|kill|restart|send|mode) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == cleanse ]]; then
+        if [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
