@@ -27,14 +27,18 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 export interface CliArgs {
   sessionId?: string;
   model?: string;
+  thinking?: string;
   stateFile?: string;
   resolveSession?: string;
   approvalMode?: string;
   tools?: string;
+  skills?: string;
   serviceTier?: string;
   addDirs: string[];
+  systemPrompt?: string;
   appendSystemPrompt?: string;
   allowHome: boolean;
+  advisor: boolean;
   prewalk: boolean;
   prewalkInto?: string;
   planYolo: boolean;
@@ -46,6 +50,7 @@ export function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     addDirs: [],
     allowHome: false,
+    advisor: false,
     prewalk: false,
     planYolo: false,
     prompt: "",
@@ -65,6 +70,8 @@ export function parseArgs(argv: string[]): CliArgs {
       result.sessionId = argv[++i];
     } else if (arg === "--model" && i + 1 < argv.length) {
       result.model = argv[++i];
+    } else if (arg === "--thinking" && i + 1 < argv.length) {
+      result.thinking = argv[++i];
     } else if (arg === "--state-file" && i + 1 < argv.length) {
       result.stateFile = argv[++i];
     } else if (arg === "--resolve-session" && i + 1 < argv.length) {
@@ -73,14 +80,20 @@ export function parseArgs(argv: string[]): CliArgs {
       result.approvalMode = argv[++i];
     } else if (arg === "--tools" && i + 1 < argv.length) {
       result.tools = argv[++i];
+    } else if (arg === "--skills" && i + 1 < argv.length) {
+      result.skills = argv[++i];
     } else if (arg === "--service-tier" && i + 1 < argv.length) {
       result.serviceTier = argv[++i];
     } else if (arg === "--add-dir" && i + 1 < argv.length) {
       result.addDirs.push(argv[++i]);
+    } else if (arg === "--system-prompt" && i + 1 < argv.length) {
+      result.systemPrompt = argv[++i];
     } else if (arg === "--append-system-prompt" && i + 1 < argv.length) {
       result.appendSystemPrompt = argv[++i];
     } else if (arg === "--allow-home") {
       result.allowHome = true;
+    } else if (arg === "--advisor") {
+      result.advisor = true;
     } else if (arg === "--prewalk") {
       result.prewalk = true;
     } else if (arg === "--prewalk-into" && i + 1 < argv.length) {
@@ -108,10 +121,17 @@ export function buildRunnerOmpCmd(
   if (args.sessionId) {
     ompCmd.push("--resume", args.sessionId);
   }
+  let emittedThinking = false;
   if (args.model) {
     const { model, thinking } = splitModelSpec(args.model);
     if (model) ompCmd.push("--model", model);
-    if (thinking) ompCmd.push("--thinking", thinking);
+    if (thinking) {
+      ompCmd.push("--thinking", thinking);
+      emittedThinking = true;
+    }
+  }
+  if (!emittedThinking && args.thinking?.trim()) {
+    ompCmd.push("--thinking", args.thinking.trim());
   }
   if (args.allowHome || env.OMP_ZSH_ALLOW_HOME === "1") {
     ompCmd.push("--allow-home");
@@ -130,8 +150,16 @@ export function buildRunnerOmpCmd(
   if (args.tools) {
     ompCmd.push("--tools", args.tools);
   }
-  if (args.appendSystemPrompt) {
+  if (args.skills) {
+    ompCmd.push("--skills", args.skills);
+  }
+  if (args.systemPrompt) {
+    ompCmd.push("--system-prompt", args.systemPrompt);
+  } else if (args.appendSystemPrompt) {
     ompCmd.push("--append-system-prompt", args.appendSystemPrompt);
+  }
+  if (args.advisor) {
+    ompCmd.push("--advisor");
   }
   if (args.prewalkInto?.trim()) {
     ompCmd.push("--prewalk-into", args.prewalkInto.trim());

@@ -611,7 +611,7 @@ _omp_zsh_run_prompt() {
   print -r -- "PROMPT:$*" >> ${JSON.stringify(logFile)}
   return 0
 }
-_omp_zsh_dispatch ":agents"
+_omp_zsh_dispatch ":agents --help"
 _omp_zsh_dispatch ":agents unpack --project --force"
 _omp_zsh_dispatch ':cleanse "ts errors" -n 4 --tests'
 _omp_zsh_dispatch ":ps logs web --follow"
@@ -647,7 +647,7 @@ check_hl ":autoresearch optimize @src/a.ts"
     expect(res.exitCode).toBe(0);
     const logLines = readFileSync(logFile, "utf8").trim().split("\n");
     expect(logLines).toEqual([
-      "OMP:[agents]",
+      "OMP:[agents][--help]",
       "OMP:[agents][unpack][--project][--force]",
       "OMP:[cleanse][ts errors][-n][4][--tests]",
       "OMP:[ps][logs][web][--follow]",
