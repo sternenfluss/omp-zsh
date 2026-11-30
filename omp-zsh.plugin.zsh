@@ -23,9 +23,16 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   typeset -g OMP_ZSH_UNDO_REDO_ROOT=""
   typeset -g OMP_ZSH_UNDO_REDO_TREE=""
   typeset -g OMP_ZSH_PLAN_RETURN_MODEL=""
+  export OMP_ZSH_AGENT=""
+  export OMP_ZSH_AGENT_BADGE=""
+  typeset -g OMP_ZSH_PREV_AGENT=""
+  typeset -ga _OMP_ZSH_AGENT_NAMES=()
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
+fi
+if (( ! ${+_OMP_ZSH_AGENT_NAMES} )); then
+  typeset -ga _OMP_ZSH_AGENT_NAMES=()
 fi
 
 # Shell-local terminal command context ring buffer (Tier 1: metadata only).
@@ -75,6 +82,7 @@ _omp_zsh_print_help() {
   print -r -- "  :ok [extra]           Send a quick go-ahead prompt"
   print -r -- "  :init [args]          Generate AGENTS.md for the current codebase (/init)"
   print -r -- "  :green [args]         Iterate on CI failures until the branch is green (/green)"
+  print -r -- "  :autoresearch [args]  Autonomous optimization loop (/autoresearch [goal|off|clear])"
   print -r -- "  :skill:<name> [args]  Run a skill command (/skill:<name>; or :skill <name> [args])"
   print -r -- "  :test [cmd]           Run tests locally; send failures to omp"
   print -r -- "  :lint [cmd]           Run lint locally; send failures to omp"
@@ -123,6 +131,12 @@ _omp_zsh_print_help() {
   print -r -- "  :ssh [subcmd]         Interactive fzf SSH host browser or omp ssh subcommand"
   print -r -- "  :plugins [subcmd]     Interactive fzf plugin browser (:marketplace, :reload-plugins)"
   print -r -- "  :skills [subcmd]      Interactive fzf skills browser (Enter runs /skill:<name>, Ctrl-F search)"
+  print -r -- "  :agent [name|-|reset] Switch active primary agent (fzf picker, Alt-A cycle, or :<agent> <prompt>)"
+  print -r -- "  :agents [ui|unpack]   Interactive fzf agents hub (overrides, edit, unpack) or omp agents CLI"
+  print -r -- "  :hub / :subagents     Browse persisted subagent transcripts via fzf (history mode)"
+  print -r -- "  :cleanse [args]       Detect & fix diagnostics with parallel subagents (omp cleanse)"
+  print -r -- "  :ps [args]            Interactive fzf monitor for omp ps daemon services (or subcommand)"
+  print -r -- "  :jobs / :tan / :vibe  Show status/guidance for persistent-process omp commands"
   print -r -- "  :memory [subcmd]      Long-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)"
   print -r -- "  :forget-approvals     Clear remembered tool approvals"
   print -r -- "  :changelog [args]     Show omp changelog (alias: :news)"
@@ -683,6 +697,89 @@ _omp_zsh_apply_btw_state() {
       ;;
   esac
 }
+
+_omp_zsh_refresh_agent_names() {
+  emulate -L zsh
+  setopt localoptions null_glob
+  local -a names=(review scout reviewer security-reviewer)
+  local agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}"
+  local f stem
+  for f in "${agent_dir}/agents/"*.md(N) "${PWD}/.omp/agents/"*.md(N); do
+    stem="${${f:t:r}:l}"
+    [[ -z "$stem" || "$stem" == (main|sub|build) ]] && continue
+    (( ${names[(Ie)$stem]} == 0 )) && names+=("$stem")
+  done
+  _OMP_ZSH_AGENT_NAMES=("${names[@]}")
+}
+
+_omp_zsh_refresh_agent_names
+
+_omp_zsh_apply_agent_state() {
+  local state_file="$1"
+  [[ -s "$state_file" ]] || return 0
+  local OMP_ZSH_AGENT_ACTION="" OMP_ZSH_AGENT_NEXT="" OMP_ZSH_AGENT_PREV=""
+  local OMP_ZSH_AGENT_LABEL="" OMP_ZSH_AGENT_EDIT=""
+  source "$state_file"
+  case "$OMP_ZSH_AGENT_ACTION" in
+    switch|switch_prompt)
+      OMP_ZSH_PREV_AGENT="$OMP_ZSH_AGENT_PREV"
+      export OMP_ZSH_AGENT="$OMP_ZSH_AGENT_NEXT"
+      export OMP_ZSH_AGENT_BADGE
+      _omp_zsh_refresh_agent_names
+      local disp="${OMP_ZSH_AGENT_BADGE:+${OMP_ZSH_AGENT_BADGE} }${OMP_ZSH_AGENT_LABEL:-build}"
+      if [[ -z "$OMP_ZSH_AGENT" ]]; then
+        _omp_zsh_dim "Agent: build (default)"
+      else
+        _omp_zsh_dim "Agent: ${disp} (sticky for ':' prompts; Alt-A to cycle, ':agent reset' for build)"
+      fi
+      if [[ "$OMP_ZSH_AGENT_ACTION" == "switch_prompt" && -o interactive ]]; then
+        print -z -- ": "
+      fi
+      ;;
+    edit)
+      if [[ -n "$OMP_ZSH_AGENT_EDIT" && -f "$OMP_ZSH_AGENT_EDIT" ]]; then
+        local ed="${VISUAL:-${EDITOR:-vi}}"
+        if [[ -o interactive ]]; then
+          ${=ed} "$OMP_ZSH_AGENT_EDIT" </dev/tty >/dev/tty
+        else
+          ${=ed} "$OMP_ZSH_AGENT_EDIT"
+        fi
+        _omp_zsh_refresh_agent_names
+      fi
+      ;;
+  esac
+}
+
+_omp_zsh_run_oneshot_agent() {
+  local agent_cmd="$1"
+  local agent_prompt="$2"
+  local -a res_flags=(resolve "$agent_cmd" --cwd "$PWD" --format sh)
+  [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && res_flags+=(--has-model-override)
+  [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && res_flags+=(--has-tier-override)
+  [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && res_flags+=(--has-approval-override)
+  local resolved_out
+  resolved_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${res_flags[@]}" 2>/dev/null) || return 2
+  local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
+  local -a OMP_ZSH_RESOLVED_ARGS=()
+  eval "$resolved_out"
+  if [[ "$OMP_ZSH_RESOLVED_MODE" != (primary|all) ]]; then
+    return 2
+  fi
+  if [[ -z "$agent_prompt" ]]; then
+    _omp_zsh_err "Usage: :${agent_cmd} <prompt> (or ':agent ${OMP_ZSH_RESOLVED_AGENT}' to switch persistently)"
+    return 1
+  fi
+  if [[ -n "$OMP_ZSH_RESOLVED_MODEL" ]]; then
+    local prev_model
+    prev_model=$(_omp_zsh_resolve_effective_model)
+    if [[ -n "$prev_model" && "$OMP_ZSH_RESOLVED_MODEL" != "$prev_model" ]]; then
+      [[ -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]] && OMP_ZSH_PLAN_RETURN_MODEL="$prev_model"
+    fi
+  fi
+  local badge_str="${OMP_ZSH_RESOLVED_BADGE:+${OMP_ZSH_RESOLVED_BADGE} }"
+  _omp_zsh_dim "Agent ${badge_str}${OMP_ZSH_RESOLVED_AGENT} (one-shot)…"
+  _omp_zsh_run_prompt --no-agent --keep-plan-return -- "$agent_prompt" "${OMP_ZSH_RESOLVED_ARGS[@]}"
+}
 _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
@@ -952,11 +1049,11 @@ _omp_zsh_run_plan() {
     _omp_zsh_dim "Planning with ${plan_model} (will restore ${OMP_ZSH_PLAN_RETURN_MODEL:-default} on next turn)…"
   fi
 
-  _omp_zsh_run_prompt --keep-plan-return -- "$plan_prompt" "${plan_args[@]}"
+  _omp_zsh_run_prompt --no-agent --keep-plan-return -- "$plan_prompt" "${plan_args[@]}"
 }
 
 _omp_zsh_run_prompt() {
-  local skip_term_ctx=0 keep_plan_return=0
+  local skip_term_ctx=0 keep_plan_return=0 no_agent=0
   while (( $# > 0 )); do
     case "$1" in
       --no-term-context)
@@ -965,6 +1062,10 @@ _omp_zsh_run_prompt() {
         ;;
       --keep-plan-return)
         keep_plan_return=1
+        shift
+        ;;
+      --no-agent)
+        no_agent=1
         shift
         ;;
       --)
@@ -984,6 +1085,34 @@ _omp_zsh_run_prompt() {
   _omp_zsh_prune_stale_session || true
   _omp_zsh_git_capture_turn_snapshot || true
 
+  local -a agent_extra_args=()
+  if (( ! no_agent )) && [[ -n "${OMP_ZSH_AGENT:-}" && "$OMP_ZSH_AGENT" != "build" ]]; then
+    local has_exp_model=0 _aea
+    for _aea in "${extra_args[@]}"; do
+      [[ "$_aea" == "--model" ]] && has_exp_model=1
+    done
+    local -a ag_res_flags=(resolve "$OMP_ZSH_AGENT" --cwd "$PWD" --format sh)
+    if (( has_exp_model )) || [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+      ag_res_flags+=(--has-model-override)
+    fi
+    [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ag_res_flags+=(--has-tier-override)
+    [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && ag_res_flags+=(--has-approval-override)
+    local ag_out
+    if ag_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${ag_res_flags[@]}" 2>/dev/null); then
+      local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
+      local -a OMP_ZSH_RESOLVED_ARGS=()
+      eval "$ag_out"
+      agent_extra_args=("${OMP_ZSH_RESOLVED_ARGS[@]}")
+      if [[ -n "$OMP_ZSH_RESOLVED_MODEL" ]]; then
+        local prev_m
+        prev_m=$(_omp_zsh_resolve_effective_model)
+        if [[ -n "$prev_m" && "$OMP_ZSH_RESOLVED_MODEL" != "$prev_m" && -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
+          OMP_ZSH_PLAN_RETURN_MODEL="$prev_m"
+        fi
+        keep_plan_return=1
+      fi
+    fi
+  fi
   local restored_plan_model=""
   if (( ! keep_plan_return )) && [[ -n "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
     local has_explicit_model=0 _ea
@@ -1015,6 +1144,9 @@ _omp_zsh_run_prompt() {
   for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
     [[ -n "$_omp_ed" ]] && runner_args+=(--add-dir "$_omp_ed")
   done
+  if (( ${#agent_extra_args[@]} > 0 )); then
+    runner_args+=("${agent_extra_args[@]}")
+  fi
   if (( ${#extra_args[@]} > 0 )); then
     runner_args+=("${extra_args[@]}")
   fi
@@ -1092,6 +1224,7 @@ _omp_zsh_print_info() {
   esac
   print -r -- "session:  ${OMP_ZSH_SESSION_ID:-<none (next ':' starts new)>}"
   print -r -- "file:     ${OMP_ZSH_SESSION_FILE:-<none>}"
+  print -r -- "agent:    ${OMP_ZSH_AGENT_BADGE:+${OMP_ZSH_AGENT_BADGE} }${OMP_ZSH_AGENT:-build (default)}"
   print -r -- "model:    ${current:-<default>}"
   [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
   print -r -- "tier:     ${tier_disp}"
@@ -1539,7 +1672,7 @@ _omp_zsh_dispatch() {
         bun "$cli" session-dump "${dmp_args[@]}"
         return $?
         ;;
-      usage|stats)
+      usage|stats|cleanse)
         if [[ -n "$arg" ]]; then
           local -a pass_parts=("${(Q)${(z)arg}[@]}")
           command omp "$cmd" "${pass_parts[@]}"
@@ -1547,6 +1680,121 @@ _omp_zsh_dispatch() {
           command omp "$cmd"
         fi
         return $?
+        ;;
+      agent)
+        local ag_sub="${arg%%[[:space:]]*}"
+        local ag_rest="${arg#"$ag_sub"}"
+        ag_rest="${ag_rest#"${ag_rest%%[![:space:]]*}"}"
+        case "$ag_sub" in
+          list|ls)
+            bun "${_OMP_ZSH_DIR}/src/agents.ts" list --primary --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}"
+            return $?
+            ;;
+          cycle|next)
+            state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-agent.XXXXXX") || return 1
+            bun "${_OMP_ZSH_DIR}/src/agents.ts" cycle --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}" --state-file "$state_file"
+            rc=$?
+            (( rc == 0 )) && _omp_zsh_apply_agent_state "$state_file"
+            rm -f "$state_file"
+            return $rc
+            ;;
+          new|create)
+            if [[ -z "$ag_rest" ]]; then
+              _omp_zsh_err "Usage: :agent new <name> [--user]"
+              return 1
+            fi
+            local new_scope="project" new_name="$ag_rest"
+            if [[ "$ag_rest" == *"--user"* ]]; then
+              new_scope="user"
+              new_name="${ag_rest//--user/}"
+              new_name="${new_name#"${new_name%%[![:space:]]*}"}"
+              new_name="${new_name%"${new_name##*[![:space:]]}"}"
+            fi
+            local created_path
+            created_path=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" scaffold "$new_name" --scope "$new_scope" --cwd "$PWD") || return $?
+            if [[ -n "$created_path" && -f "$created_path" ]]; then
+              local ed="${VISUAL:-${EDITOR:-vi}}"
+              if [[ -o interactive ]]; then
+                ${=ed} "$created_path" </dev/tty >/dev/tty
+              else
+                print -r -- "$created_path"
+              fi
+              _omp_zsh_refresh_agent_names
+            fi
+            return 0
+            ;;
+          *)
+            state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-agent.XXXXXX") || return 1
+            local -a sw_args=(switch --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}" --prev "${OMP_ZSH_PREV_AGENT:-}" --state-file "$state_file")
+            [[ -n "$arg" ]] && sw_args+=(-- "$arg")
+            bun "${_OMP_ZSH_DIR}/src/agents.ts" "${sw_args[@]}"
+            rc=$?
+            (( rc == 0 )) && _omp_zsh_apply_agent_state "$state_file"
+            rm -f "$state_file"
+            return $rc
+            ;;
+        esac
+        ;;
+      agents)
+        local ags_sub="${arg%%[[:space:]]*}"
+        if [[ -z "$arg" || "$ags_sub" == (ui|panel) ]]; then
+          state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-agents.XXXXXX") || return 1
+          bun "${_OMP_ZSH_DIR}/src/agents.ts" dashboard --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}" --state-file "$state_file"
+          rc=$?
+          (( rc == 0 )) && _omp_zsh_apply_agent_state "$state_file"
+          rm -f "$state_file"
+          return $rc
+        elif [[ "$ags_sub" == (list|ls) ]]; then
+          bun "${_OMP_ZSH_DIR}/src/agents.ts" list --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}"
+          return $?
+        else
+          local -a ag_pass_parts=("${(Q)${(z)arg}[@]}")
+          command omp agents "${ag_pass_parts[@]}"
+          return $?
+        fi
+        ;;
+      ps)
+        if [[ -z "$arg" || "$arg" == (-a|--all) ]]; then
+          local -a ps_ui_args=(ps --cwd "$PWD")
+          [[ "$arg" == (-a|--all) ]] && ps_ui_args+=(--all)
+          bun "${_OMP_ZSH_DIR}/src/agents.ts" "${ps_ui_args[@]}"
+          return $?
+        else
+          local -a ps_pass_parts=("${(Q)${(z)arg}[@]}")
+          command omp ps "${ps_pass_parts[@]}"
+          return $?
+        fi
+        ;;
+      hub|subagents)
+        _omp_zsh_prune_stale_session || true
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-hub.XXXXXX") || return 1
+        bun "${_OMP_ZSH_DIR}/src/agents.ts" hub --session-file "${OMP_ZSH_SESSION_FILE:-}" --cwd "$PWD" --state-file "$state_file"
+        rc=$?
+        (( rc == 0 )) && _omp_zsh_apply_agent_state "$state_file"
+        rm -f "$state_file"
+        return $rc
+        ;;
+      jobs)
+        _omp_zsh_dim "In-process async /jobs require a persistent process (planned omp-zshd Phase 3, or ':tui' → '/jobs')."
+        _omp_zsh_dim "Daemon-supervised background processes (':ps'):"
+        command omp ps --plain 2>/dev/null || true
+        return 0
+        ;;
+      vibe)
+        if [[ "$arg" == "tui" ]]; then
+          _omp_zsh_open_tui ""
+          return $?
+        fi
+        _omp_zsh_dim "/vibe requires a persistent director process + TUI (no RPC hooks in omp v19.3.0 yet). Run ':tui' (or ':vibe tui') then '/vibe'."
+        return 0
+        ;;
+      tan)
+        if [[ "$arg" == "tui" ]]; then
+          _omp_zsh_open_tui ""
+          return $?
+        fi
+        _omp_zsh_dim "/tan background tangential workers require a persistent supervisor (planned omp-zshd Phase 3). Use ':tui' for live /tan, or ':btw' / ':;' for quick side questions."
+        return 0
         ;;
       git|g)
         local g_sub="${arg%%[[:space:]]*}"
@@ -1831,7 +2079,7 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "Usage: :ask <prompt> (alias: :sage)"
           return 1
         fi
-        _omp_zsh_run_prompt -- "$arg" \
+        _omp_zsh_run_prompt --no-agent -- "$arg" \
           --tools "read,grep,glob,find,web_search,lsp" \
           --append-system-prompt "Read-only Q&A mode: inspect code and docs to answer thoroughly without modifying files or executing mutating commands."
         return $?
@@ -1934,7 +2182,7 @@ _omp_zsh_dispatch() {
                 OMP_ZSH_PLAN_RETURN_MODEL=""
                 impl_args+=(--model "$arch_into")
               fi
-              _omp_zsh_run_prompt -- "Implement the approved plan above." "${impl_args[@]}"
+              _omp_zsh_run_prompt --no-agent -- "Implement the approved plan above." "${impl_args[@]}"
               return $?
               ;;
             e|edit)
@@ -1980,6 +2228,12 @@ _omp_zsh_dispatch() {
         local green_prompt="/green"
         [[ -n "$arg" ]] && green_prompt="/green ${arg}"
         _omp_zsh_run_prompt -- "$green_prompt"
+        return $?
+        ;;
+      autoresearch)
+        local ar_prompt="/autoresearch"
+        [[ -n "$arg" ]] && ar_prompt="/autoresearch ${arg}"
+        _omp_zsh_run_prompt -- "$ar_prompt"
         return $?
         ;;
       skill:*)
@@ -2416,6 +2670,11 @@ _omp_zsh_dispatch() {
         return 0
         ;;
       *)
+        _omp_zsh_run_oneshot_agent "$cmd" "$arg"
+        rc=$?
+        if (( rc != 2 )); then
+          return $rc
+        fi
         _omp_zsh_err "Unknown omp-zsh command: :${raw_cmd} (try :help)"
         return 1
         ;;
@@ -2483,6 +2742,7 @@ _omp_zsh_osc133_enabled() {
 _omp_zsh_precmd() {
   local _omp_last_exit=$?
   (( $+functions[_omp_zsh_orig_main_paint] )) || _omp_zsh_install_highlighter
+  _omp_zsh_refresh_agent_names
   if [[ -n "$_OMP_ZSH_TERM_PENDING_CMD" ]]; then
     local _pcmd="$_OMP_ZSH_TERM_PENDING_CMD"
     local _pcwd="$_OMP_ZSH_TERM_PENDING_CWD"
@@ -2571,6 +2831,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'ok\tSend a quick go-ahead prompt'
   print -r -- $'init\tGenerate AGENTS.md for current codebase (/init)'
   print -r -- $'green\tIterate on CI failures until branch is green (/green)'
+  print -r -- $'autoresearch\tAutonomous optimization loop (/autoresearch [goal|off|clear])'
   print -r -- $'test\tRun tests locally; send failures to omp'
   print -r -- $'lint\tRun lint locally; send failures to omp'
   print -r -- $'run\tRun in the active session without a model turn (alias: :!)'
@@ -2622,6 +2883,15 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'reload-plugins\tReload all omp plugins, skills, hooks, tools, and MCP'
   print -r -- $'skills\tInteractive fzf skills browser (Enter runs /skill:<name>, Ctrl-F search)'
   print -r -- $'skill\tRun /skill:<name> [args] or open unified skills picker'
+  print -r -- $'agent\tSwitch active primary agent (fzf picker, Alt-A cycle, or :<agent> <prompt>)'
+  print -r -- $'agents\tInteractive fzf agents hub (overrides, edit, unpack) or omp agents CLI'
+  print -r -- $'hub\tBrowse persisted subagent transcripts via fzf (alias: :subagents)'
+  print -r -- $'subagents\tBrowse persisted subagent transcripts via fzf (alias: :hub)'
+  print -r -- $'cleanse\tDetect and fix diagnostics with parallel subagents (omp cleanse)'
+  print -r -- $'ps\tInteractive fzf monitor for omp ps daemon services (or subcommand)'
+  print -r -- $'jobs\tShow status for in-process async jobs & omp ps services'
+  print -r -- $'tan\tInfo on background tangential /tan workers'
+  print -r -- $'vibe\tInfo on /vibe director mode'
   print -r -- $'memory\tLong-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync)'
   print -r -- $'forget-approvals\tClear remembered tool approvals'
   print -r -- $'changelog\tShow omp changelog (alias: :news)'
@@ -2645,6 +2915,14 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'status\tInteractive fzf Extension Control Center overview (alias: :extensions)'
   print -r -- $'extensions\tInteractive fzf Extension Control Center overview (alias: :status)'
   print -r -- $'help\tShow omp-zsh inline commands help'
+  # Append dynamic primary/all agents (excluding built-in commands already listed above)
+  local ag_line ag_name
+  while IFS= read -r ag_line; do
+    [[ -z "$ag_line" ]] && continue
+    ag_name="${ag_line%%$'\t'*}"
+    [[ "$ag_name" == (build|plan|ask|sage) ]] && continue
+    print -r -- "$ag_line"
+  done < <(bun "${_OMP_ZSH_DIR}/src/agents.ts" list --primary --tsv --cwd "$PWD" 2>/dev/null)
 }
 _omp_zsh_complete_ui_commands_list() {
   print -r -- $'diff\tOpen omp fullscreen split-diff UI (::d)'
@@ -2763,6 +3041,24 @@ _omp_zsh_complete_widget() {
   zle "${_OMP_ZSH_ORIG_TAB_WIDGET:-expand-or-complete}"
 }
 
+_omp_zsh_cycle_agent_widget() {
+  setopt localoptions pipefail no_aliases no_multios 2>/dev/null
+  local state_file
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-cycle.XXXXXX") || return 0
+  if bun "${_OMP_ZSH_DIR}/src/agents.ts" cycle --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}" --state-file "$state_file" 2>/dev/null && [[ -s "$state_file" ]]; then
+    local OMP_ZSH_AGENT_ACTION="" OMP_ZSH_AGENT_NEXT="" OMP_ZSH_AGENT_PREV=""
+    local OMP_ZSH_AGENT_LABEL=""
+    source "$state_file"
+    OMP_ZSH_PREV_AGENT="$OMP_ZSH_AGENT_PREV"
+    export OMP_ZSH_AGENT="$OMP_ZSH_AGENT_NEXT"
+    export OMP_ZSH_AGENT_BADGE
+    local label="${OMP_ZSH_AGENT_BADGE:+${OMP_ZSH_AGENT_BADGE} }${OMP_ZSH_AGENT_LABEL:-build}"
+    zle -M "Agent: ${label}"
+    zle reset-prompt
+  fi
+  rm -f "$state_file"
+}
+
 _omp_zsh_bind_widgets() {
   [[ -o interactive && -o zle ]] || return 0
   if [[ -z "${_OMP_ZSH_ORIG_TAB_WIDGET:-}" ]]; then
@@ -2779,11 +3075,19 @@ _omp_zsh_bind_widgets() {
   fi
   zle -N accept-line _omp_zsh_accept_line
   zle -N _omp_zsh_complete_widget
+  zle -N _omp_zsh_cycle_agent_widget
   bindkey '^I' _omp_zsh_complete_widget
+  local _omp_cycle_key="${OMP_ZSH_AGENT_CYCLE_KEY-^[a}"
+  if [[ -n "$_omp_cycle_key" ]]; then
+    bindkey "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
+  fi
   local -a _omp_keymaps=("${(f)$(bindkey -l 2>/dev/null)}")
   if (( ${_omp_keymaps[(Ie)viins]} )); then
     bindkey -M viins '^I' _omp_zsh_complete_widget
     bindkey -M viins '^M' accept-line
+    if [[ -n "$_omp_cycle_key" ]]; then
+      bindkey -M viins "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
+    fi
   fi
 }
 
@@ -2802,6 +3106,7 @@ fi
 typeset -gA ZSH_HIGHLIGHT_STYLES
 : ${ZSH_HIGHLIGHT_STYLES[omp-prefix]:=fg=cyan,bold}
 : ${ZSH_HIGHLIGHT_STYLES[omp-command]:=fg=green,bold}
+: ${ZSH_HIGHLIGHT_STYLES[omp-agent]:=fg=yellow,bold}
 : ${ZSH_HIGHLIGHT_STYLES[omp-command-unknown]:=fg=red,bold}
 : ${ZSH_HIGHLIGHT_STYLES[omp-subcommand]:=fg=yellow}
 : ${ZSH_HIGHLIGHT_STYLES[omp-flag]:=fg=cyan}
@@ -2912,17 +3217,22 @@ _omp_zsh_highlight_paint() {
       cmd="${buf[2,i-1]}"
       norm_cmd="${cmd#/}"
       case "$norm_cmd" in
-        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|agent|agents|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|test|lint|run|'!'|paste)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
+          if (( ${_OMP_ZSH_AGENT_NAMES[(Ie)$norm_cmd]} > 0 )); then
+            _omp_zsh_hl_add 1 $(( i - 1 )) omp-agent
+            _omp_zsh_hl_prompt_body "$buf" $i
+            return
+          fi
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
           ;;
       esac
     fi
 
     case "$norm_cmd" in
-      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
+      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -3013,6 +3323,36 @@ _omp_zsh_highlight_paint() {
         if (( arg_idx == 1 )) && [[ "$token" != -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == agent ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|cycle|next|new|create|reset|default|build|-) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == agents ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (ui|panel|list|ls|unpack) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == ps ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|info|logs|stop|kill|restart|send|mode) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == cleanse ]]; then
+        if [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg

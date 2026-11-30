@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.8.0
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.9.1
 # or switch an existing installation:
-omp-zsh update --version 0.8.0
+omp-zsh update --version 0.9.1
 ```
-Environment variables `OMP_ZSH_VERSION=0.8.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.9.1` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.8.0
+bun add -g github:sternenfluss/omp-zsh#v0.9.1
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.8.0"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.8.0"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.9.1"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.9.1"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.8.0"
+  # tag = "v0.9.1"
   ```
 - **Local development checkout:**
   ```sh
@@ -148,6 +148,9 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_PROMPT_GOAL` | `0` | Set to `1` to embed the goal status badge (`◎ goal` / `⏸ goal` / `⚠ goal` / `✓ goal`) directly inside `[custom.omp]` right after todos |
 | `OMP_ZSH_PROMPT_GOAL_ICON` | unset | Override the goal badge icon in `omp-starship-model --goal` (defaults: `◎` active, `⏸` paused, `⚠` budget-limited, `✓` complete) |
 | `OMP_ZSH_OSC133` | `auto` | Emit OSC 133 `C`/`D` prompt/output boundary markers around `:` commands (`auto`, `on`, or `off`) |
+| `OMP_ZSH_AGENT` | unset (`build`) | Active shell-scoped primary agent managed by `:agent` / `Alt-A`; displayed as a Starship badge when non-default |
+| `OMP_ZSH_AGENT_BADGE` | auto | Optional glyph displayed next to `OMP_ZSH_AGENT` in Starship (auto-derived from agent frontmatter `badge:` or built-in defaults) |
+| `OMP_ZSH_AGENT_CYCLE_KEY` | `^[a` (`Alt-A`) | ZLE keybinding to cycle primary agents (`build → plan → ask → <custom>`); set to `""` to disable |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
 ### Execution & Approvals
 | Variable | Default | Description |
@@ -182,6 +185,7 @@ When `zsh-syntax-highlighting` is installed, `omp-zsh` wraps `_zsh_highlight_hig
 |---|---|---|
 | `omp-prefix` | `fg=cyan,bold` | Leading `:` (and `::` Git UI prefix) |
 | `omp-command` | `fg=green,bold` | Valid `:<cmd>` commands (and deprecated `:/<cmd>` until `v1.0.0`) |
+| `omp-agent` | `fg=yellow,bold` | Recognized one-shot `:<agent> <prompt>` agent names (e.g. `:scout`, `:reviewer`, custom `.omp/agents/*.md`) |
 | `omp-command-unknown` | `fg=red,bold` | Unknown commands or invalid effort/subcommand tokens |
 | `omp-subcommand` | `fg=yellow` | Subcommands (`list`, `find`, `reset`, `soft`, `elide`, `all`, `anon`, `show`, `use`, etc.) |
 | `omp-flag` | `fg=cyan` | Flags (`--all`, `--cwd`, `--any`, `--themes`, `--gist`, `-f`, etc.) |

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -590,5 +590,77 @@ check_hl ":+@src/a.ts fix"
     expect(out[6]).toBe(":?list files => 0 1 PREFIX, 1 2 CMD, 2 12 PROMPT");
     expect(out[7]).toBe(":+fix @src/a.ts => 0 1 PREFIX, 1 2 CMD, 2 15 PROMPT, 6 15 FILE");
     expect(out[8]).toBe(":+@src/a.ts fix => 0 1 PREFIX, 1 2 CMD, 2 15 PROMPT, 2 11 FILE");
+  });
+
+  test(":agents, :cleanse, :ps CLI passthroughs and :autoresearch prompt passthrough dispatch & highlight", () => {
+    const dir = makeTempDir("omp-zsh-agent-pass-");
+    const logFile = join(dir, "pass.log");
+    const fakeBin = join(dir, "bin");
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeOmp = join(fakeBin, "omp");
+    writeFileSync(
+      fakeOmp,
+      `#!/bin/sh\nprintf 'OMP:' >> ${JSON.stringify(logFile)}\nfor a in "$@"; do printf '[%s]' "$a" >> ${JSON.stringify(logFile)}; done\nprintf '\\n' >> ${JSON.stringify(logFile)}\n`,
+      { mode: 0o755 },
+    );
+    const pluginPath = resolve(import.meta.dir, "../omp-zsh.plugin.zsh");
+    const script = `
+export PATH=${JSON.stringify(fakeBin)}:"$PATH"
+source ${JSON.stringify(pluginPath)}
+_omp_zsh_run_prompt() {
+  print -r -- "PROMPT:$*" >> ${JSON.stringify(logFile)}
+  return 0
+}
+_omp_zsh_dispatch ":agents --help"
+_omp_zsh_dispatch ":agents unpack --project --force"
+_omp_zsh_dispatch ':cleanse "ts errors" -n 4 --tests'
+_omp_zsh_dispatch ":ps logs web --follow"
+_omp_zsh_dispatch ":autoresearch"
+_omp_zsh_dispatch ":autoresearch optimize parser"
+_omp_zsh_dispatch ":autoresearch off"
+
+typeset -gA ZSH_HIGHLIGHT_STYLES=(
+  omp-prefix PREFIX
+  omp-command CMD
+  omp-command-unknown UNK
+  omp-subcommand SUB
+  omp-flag FLAG
+  omp-arg ARG
+  omp-prompt PROMPT
+  omp-file-ref FILE
+  omp-inline-code CODE
+  omp-model MODEL
+)
+check_hl() {
+  BUFFER="$1"
+  region_highlight=()
+  _omp_zsh_highlight_paint
+  local -a cleaned=("\${region_highlight[@]//, memo=zsh-syntax-highlighting/}")
+  print -r -- "$1 => \${(j:, :)cleaned}"
+}
+check_hl ":agents unpack --project"
+check_hl ":cleanse --all fix"
+check_hl ":ps logs web -f"
+check_hl ":autoresearch optimize @src/a.ts"
+`;
+    const res = Bun.spawnSync(["zsh", "-fc", script], { stdout: "pipe", stderr: "pipe" });
+    expect(res.exitCode).toBe(0);
+    const logLines = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(logLines).toEqual([
+      "OMP:[agents][--help]",
+      "OMP:[agents][unpack][--project][--force]",
+      "OMP:[cleanse][ts errors][-n][4][--tests]",
+      "OMP:[ps][logs][web][--follow]",
+      "PROMPT:-- /autoresearch",
+      "PROMPT:-- /autoresearch optimize parser",
+      "PROMPT:-- /autoresearch off",
+    ]);
+    const hlLines = res.stdout.toString().trim().split("\n");
+    expect(hlLines).toEqual([
+      ":agents unpack --project => 0 1 PREFIX, 1 7 CMD, 8 14 SUB, 15 24 FLAG",
+      ":cleanse --all fix => 0 1 PREFIX, 1 8 CMD, 9 14 FLAG, 15 18 ARG",
+      ":ps logs web -f => 0 1 PREFIX, 1 3 CMD, 4 8 SUB, 9 12 ARG, 13 15 FLAG",
+      ":autoresearch optimize @src/a.ts => 0 1 PREFIX, 1 13 CMD, 13 32 PROMPT, 23 32 FILE",
+    ]);
   });
 });
