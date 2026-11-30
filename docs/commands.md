@@ -14,8 +14,9 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | Command | Action |
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
-| `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
-| `:plan [-m <model>] <prompt>` | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` when configured; automatically restores your prior coding model on `:ok` or the next non-plan prompt. |
+| `:ask [prompt]` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`). Bare `:ask` / `:sage` switches sticky `OMP_ZSH_AGENT` to `ask`. |
+| `:plan [-m <model>] [prompt]` | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` with automatic coding-model restoration. Bare `:plan` switches sticky `OMP_ZSH_AGENT` to `plan`. |
+| `:build [prompt]` | Bare `:build` switches sticky `OMP_ZSH_AGENT` back to default `build`; `:build <prompt>` runs a one-shot coding turn bypassing any sticky read-only agent. |
 | `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
 | `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
@@ -85,18 +86,18 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 
 | Command | Aliases | Action |
 |---|---|---|
-| `:sessions [query]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview |
+| `:sessions [query\|-]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview, or `-` to toggle back to the previous session |
 | `:sessions list [q]` | `:sessions ls` | Print recent sessions (add `--cwd` / `-c` for current directory; pinned sessions sort first with `★`) |
 | `:session info` | `:info` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, todo count, and goal status/objective/usage |
-| `:resume [id\|query]` | — | Attach by session ID prefix, search query, or open picker when omitted |
-| `:continue [--any]` | `:c` | Attach to most recent session in current directory (falls back to latest global; `--any` / `-a` picks latest global directly) |
+| `:resume [id\|query\|-]` | — | Attach by session ID prefix, search query, `-` (previous session), or open picker when omitted |
+| `:continue [--any\|-]` | `:c` | Attach to most recent session in current directory (`--any` / `-a` for global; `-` toggles back to previous session including recovery after `:new`) |
 | `:pin [id\|query]` | — | Pin active (or matching) session to top of `:sessions` and `omp` TUI resume lists (`<agentDir>/session-pins.json`) |
 | `:unpin [id\|query]` | — | Unpin active (or matching) session |
 | `:rename [title]` | — | Rename active session via RPC (`set_session_name`), or auto-generate a title when omitted |
 | `:fork` | — | Fork active session (including artifacts/spills) via RPC and switch this shell to the forked session |
 | `:tree [-a\|-e\|-c\|-y] [list\|id]` | — | Interactive git-graph `fzf` browser across the active session's full lineage family (`parentSession` forks/rewinds + deleted-ancestor stitching via shared entry IDs + in-session branches) with stable per-lane colors, capped nesting depth, and collapsed linear runs. `-a`/`--all` includes raw `toolResult`/metadata entries; `-e`/`--expanded` expands all runs; `-c`/`--current` scopes to the current session; `-y`/`--yes` skips confirmation prompts. Selecting a non-tip node in *another* session prompts (`[n]` move leaf in-place / `[a]` attach tip / `[f]` rewind into new session / cancel); `^F` confirms before creating a new session. |
 | `:branch [-i\|-y] [list\|#N\|id]` | `:rewind` | Rewind to a previous user message via `fzf` (`Enter`: rewind in a new session leaving current unchanged — prompts `[y/N]` unless `-y`/`--yes`, preloads prompt into ZLE; `Ctrl-I` / `-i` / `--in-place`: rewind in-place keeping the old branch in `:tree`; `Ctrl-O`: `:tree`) |
-| `:new` | `:reset` | Detach the current shell session so the next `: <prompt>` starts a fresh session (preserves shell command ring buffer) |
+| `:new [prompt]` | `:reset` | Detach the current shell session (saving it for `:c -`) so the next `: <prompt>` starts fresh, or immediately send `[prompt]` to the new session |
 | `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/multi-picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and skips/refuses live sessions unless `-f`/`--force` is passed. Prompts with delete count unless `-y`/`--yes` is passed. |
 
 ### `:sessions` `fzf` Keybindings
@@ -158,7 +159,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:local [name]` | Browse active session `local://` artifacts via `fzf` with live preview and open in `$VISUAL`/`$EDITOR` |
 | `:browse [url\|query]` | Open last or `fzf`-picked URL from the active session in your browser (`xdg-open`, `open`, `wslview`/`powershell.exe` on WSL; alias: `:url`; also accepts a direct `https://` URL) |
 | `:copy` | Copy the latest assistant reply to the system clipboard |
-| `:copy <kind>` | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, or `local` (`local://` artifact) |
+| `:copy <kind>` | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, `local` (`local://` artifact), `transcript`/`context` (Markdown since last `/clear`), or `all` (full transcript) |
 | `:dump` | Print active session Markdown transcript (entries since last `/clear`) |
 | `:dump all` | Print full transcript including pre-`/clear` entries |
 | `:dump anon [args]` | Run `omp anonymize` on the active session file (alias: `:dump anonymize`) |
@@ -218,10 +219,12 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 ## ZLE Tab Completion & Terminal Markers
 
-- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions (`:/<prefix>` still works until removal in `v1.0.0`).
+- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands, discovered primary/all agents, and custom `.omp/commands/*.md` slash commands (`:/<prefix>` still works until removal in `v1.0.0`).
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
-- **Non-`:` lines:** Delegates untouched to your pre-existing `^I` widget (e.g. `fzf-completion` or `expand-or-complete`).
-- **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line` and `Tab` bindings survive `zsh-vi-mode` initialization.
+- **Drag-and-drop / `bracketed-paste` on `:` lines:** Pasting local file paths (including Windows `C:\…` paths on WSL, quoted paths with spaces, `file://` URIs, or multi-line dropped file lists) automatically wraps existing paths as `@path` / `@"path with spaces"` while leaving normal shell pastes, URLs, prose, and code blocks untouched.
+- **Clipboard screenshots & files (`Alt-V` / `Ctrl-V` on `:` lines):** Terminals only transmit text over `Ctrl+Shift+V` / `Cmd+V`. Press **`Alt-V`** (works on `:` lines or an empty prompt) or **`Ctrl-V`** (on `:` lines; normal shell `Ctrl-V` stays `quoted-insert`) to pull a clipboard screenshot (`Win+Shift+S`, macOS screenshot, Wayland/X11) or copied Explorer file list (`GetFileDropList` on WSL) inline as `@/tmp/omp-zsh-paste-….png` (auto-deleted after the turn) or `@/mnt/c/…`. Empty `bracketed-paste` events on `:` lines also fall back to clipboard image import automatically.
+- **Non-`:` lines:** Delegates untouched to your pre-existing `^I` / `^V` widgets.
+- **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line`, `Tab`, `Alt-A` agent cycle, `Alt-V`/`Ctrl-V` image paste, and `bracketed-paste` bindings survive `zsh-vi-mode` initialization.
 - **OSC 133 markers:** Emits `\e]133;C\a` / `\e]133;D;<exit>\a` around ZLE-dispatched `:` commands in supported terminals (configurable via `OMP_ZSH_OSC133=auto|on|off`).
 
 ### Standalone CLI (`omp-zsh`)

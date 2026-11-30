@@ -2111,6 +2111,84 @@ function cmdHubHistory(sessionFile: string, stateFile?: string): number {
   return 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// Custom `.omp/commands/*.md` discovery for `:<Tab>` completion
+// ---------------------------------------------------------------------------
+
+export interface CustomCommandEntry {
+  name: string;
+  description: string;
+  source: "project" | "user";
+  filePath: string;
+}
+
+function parseCustomCommandDescription(raw: string): string {
+  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  let body = raw;
+  if (fmMatch) {
+    try {
+      const parsed = asRecord(Bun.YAML.parse(fmMatch[1]));
+      const desc = asString(parsed?.description);
+      if (desc) return desc;
+    } catch {
+      // ignore malformed frontmatter
+    }
+    body = fmMatch[2] ?? "";
+  }
+  for (const line of body.split(/\r?\n/)) {
+    const cleaned = line.replace(/^#+\s*/, "").trim();
+    if (cleaned) return truncateText(cleaned, 72);
+  }
+  return "Custom omp slash command";
+}
+
+export function discoverCustomCommands(
+  cwd: string = process.cwd(),
+  agentDir: string = getAgentDir(),
+): CustomCommandEntry[] {
+  const byName = new Map<string, CustomCommandEntry>();
+  const scanDir = (dir: string, source: "project" | "user") => {
+    if (!existsSync(dir)) return;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort()) {
+      if (!entry.endsWith(".md")) continue;
+      const name = entry.slice(0, -3).trim();
+      if (!name || byName.has(name)) continue;
+      const filePath = join(dir, entry);
+      try {
+        const st = statSync(filePath);
+        if (!st.isFile()) continue;
+        const content = readFileSync(filePath, "utf8");
+        byName.set(name, {
+          name,
+          description: parseCustomCommandDescription(content),
+          source,
+          filePath,
+        });
+      } catch {
+        // skip unreadable command file
+      }
+    }
+  };
+
+  // Project `.omp/commands` (nearest ancestor up to .git) takes precedence over user `~/.omp/agent/commands`
+  let cur = resolve(cwd);
+  for (let depth = 0; depth < 32; depth++) {
+    scanDir(join(cur, ".omp", "commands"), "project");
+    if (existsSync(join(cur, ".git"))) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  scanDir(join(agentDir, "commands"), "user");
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
 async function main(): Promise<number> {
   const { subcmd, flags, positional } = parseCliFlags(process.argv.slice(2));
   const cwd = typeof flags["--cwd"] === "string" ? flags["--cwd"] : process.cwd();
@@ -2178,6 +2256,18 @@ async function main(): Promise<number> {
     case "preview-hub": {
       const file = positional[0] ?? "";
       process.stdout.write(`${formatSubagentPreview(file)}\n`);
+      return 0;
+    }
+    case "commands": {
+      const cmds = discoverCustomCommands(cwd);
+      const tsv = Boolean(flags["--tsv"]);
+      for (const c of cmds) {
+        if (tsv) {
+          process.stdout.write(`/${c.name}\t[cmd:${c.source}] ${c.description}\n`);
+        } else {
+          process.stdout.write(`/${c.name}  ${c.description} (${c.source})\n`);
+        }
+      }
       return 0;
     }
     default:

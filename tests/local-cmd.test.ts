@@ -11,11 +11,13 @@ import {
   detectLintCommand,
   detectTestCommand,
   extractSessionUrls,
+  formatInlineClipboardInsert,
   getSessionArtifactsDir,
   listSessionArtifacts,
   readClipboard,
   resolveArtifactChoice,
   resolveBrowseUrl,
+  windowsPathToWslPath,
   stripAnsi,
   truncateCommandOutput,
   type ExecFn,
@@ -544,4 +546,41 @@ describe("Session browser commands", () => {
       }
     },
   );
+
+  test("windowsPathToWslPath, WSL FileDropList, imageOnly, and formatInlineClipboardInsert work cleanly", () => {
+    expect(windowsPathToWslPath("C:\\Users\\ukyo\\Desktop\\my shot.png")).toBe("/mnt/c/Users/ukyo/Desktop/my shot.png");
+    expect(windowsPathToWslPath("D:/work/a.ts")).toBe("/mnt/d/work/a.ts");
+    expect(windowsPathToWslPath("/tmp/posix.png")).toBe("/tmp/posix.png");
+
+    const execDrop: ExecFn = (cmd, args) => {
+      if (cmd === "powershell.exe" && args.includes("-Sta")) {
+        return {
+          status: 0,
+          stdout: Buffer.from("OMP_ZSH_FILE_DROP\r\nC:\\Users\\ukyo\\a.png\r\nC:\\Users\\ukyo\\my shot.png\r\n"),
+        };
+      }
+      return { status: 1, stdout: Buffer.alloc(0) };
+    };
+    const dropClip = readClipboard({ platform: "linux", isWsl: true, exec: execDrop });
+    expect(dropClip).toEqual({
+      kind: "files",
+      paths: ["/mnt/c/Users/ukyo/a.png", "/mnt/c/Users/ukyo/my shot.png"],
+    });
+    const inlineDrop = formatInlineClipboardInsert(dropClip);
+    expect(inlineDrop.kind).toBe("files");
+    expect(inlineDrop.insert).toBe('@/mnt/c/Users/ukyo/a.png @"/mnt/c/Users/ukyo/my shot.png" ');
+
+    // imageOnly skips text fallback when no image/files exist
+    let textCalled = false;
+    const execTextOnly: ExecFn = (cmd, args) => {
+      if (cmd === "powershell.exe" && args.includes("-Sta")) {
+        return { status: 0, stdout: Buffer.alloc(0) };
+      }
+      textCalled = true;
+      return { status: 0, stdout: Buffer.from("plain text") };
+    };
+    const emptyImg = readClipboard({ platform: "linux", isWsl: true, imageOnly: true, exec: execTextOnly });
+    expect(emptyImg.kind).toBe("empty");
+    expect(textCalled).toBe(false);
+  });
 });
