@@ -113,6 +113,9 @@ _omp_zsh_print_help() {
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :fast [on|ultra|off]  Toggle fast/priority service tier (shown in prompt & :info)"
   print -r -- "  :slow [on|off|status] Toggle slow/flex service tier (shown in prompt & :info)"
+  print -r -- "  :settings [tab|query] Browse native omp settings and shell-only omp-zsh preferences"
+  print -r -- "  :config [list|get|set|reset] Inspect or change configuration (native writes are global)"
+  print -r -- "  :config-edit          Open global omp config in \$VISUAL/\$EDITOR (alias: :ce)"
   print -r -- "  :sessions [query|-]   Interactive session picker or '-' previous session (aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query|-]  Attach to session by ID prefix, search, '-' previous, or picker"
@@ -1357,6 +1360,25 @@ _omp_zsh_dispatch() {
     local state_file rc current
 
     case "$cmd" in
+      settings|config|config-edit|ce)
+        local -a settings_args=()
+        [[ -n "$arg" ]] && settings_args=("${(Q)${(z)arg}[@]}")
+        if [[ "$cmd" == (config-edit|ce) ]]; then
+          settings_args=(edit "${settings_args[@]}")
+        elif [[ "$cmd" == config && ${#settings_args[@]} == 0 ]]; then
+          settings_args=(list)
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-settings.XXXXXX") || return 1
+        rc=0
+        {
+          bun "${_OMP_ZSH_DIR}/src/settings.ts" --state-file "$state_file" -- "${settings_args[@]}" || rc=$?
+          # Apply completed shell changes even if a later native config operation failed.
+          [[ -s "$state_file" ]] && source "$state_file"
+        } always {
+          rm -f -- "$state_file"
+        }
+        return $rc
+        ;;
       new|reset)
         if [[ -n "$arg" ]]; then
           _omp_zsh_reset_session --quiet
@@ -2953,6 +2975,9 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'effort\tShow or set thinking effort level'
   print -r -- $'fast\tToggle fast/priority service tier (on|ultra|off|status)'
   print -r -- $'slow\tToggle slow/flex service tier (on|off|status)'
+  print -r -- $'settings\tBrowse native omp categories and shell-only omp-zsh preferences'
+  print -r -- $'config\tInspect resolved settings or get/set/reset a setting'
+  print -r -- $'config-edit\tOpen global omp config in $VISUAL/$EDITOR (alias: :ce)'
   print -r -- $'sessions\tInteractive session picker or list sessions (aliases: :session, :s)'
   print -r -- $'resume\tAttach to session by ID prefix, search, or picker'
   print -r -- $'continue\tAttach to most recent session in cwd (alias: :c)'
@@ -3556,6 +3581,9 @@ _omp_zsh_highlight_paint() {
       cmd="${buf[2,i-1]}"
       norm_cmd="${cmd#/}"
       case "$norm_cmd" in
+        settings|config|config-edit|ce)
+          _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
+          ;;
         new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|agent|agents|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|test|lint|run|'!'|paste)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
@@ -3655,6 +3683,14 @@ _omp_zsh_highlight_paint() {
       elif [[ "$norm_cmd" == todo ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (list|ls|append|start|done|drop|rm|copy|export|import|edit) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (settings|config|config-edit|ce) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|get|set|reset|edit|path|help|all|appearance|model|interaction|context|memory|files|shell|tools|tasks|providers|internal|omp-zsh) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == --* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi

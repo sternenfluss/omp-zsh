@@ -8,6 +8,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - **Interactive inline approvals (RPC mode):** Runs inline prompts over `omp --mode rpc`, rendering tool approval prompts directly on `/dev/tty` instead of failing closed.
 - **Interactive pickers, autonomous goals, planning & git workflow:** Foreground autonomous `:goal` (`:>`) loop with clean `Ctrl-C` pause, read-only `:plan` & 2-step `:architect` (`:arch`, with `--yolo`/`--prewalk` & auto model restore), Phase-1 Git workflow (`:git`/`:g`, `:diff`/`:d`, `:commit`, `:commit-preview`/`:cp`, reversible `:undo`, `:gs`, `:stash`, `:gb`, `:wt`, `::` UI prefix), unified git-graph session family browser (`:tree`) and rewind picker (`:branch`/`:rewind`), fuzzy-search models (`:model`, `:cm`), multi-select batch-delete sessions (`:sessions`), off-transcript side questions (`:btw`/`:;`), task board (`:todo`), skills (`:skills`), extensions (`:status`), any-path `:move`/`:dirs`, and copyable artifacts (`:copy`) via responsive `fzf`, plus `:suggest` (`:?`), `:ask` (`:sage`), `:edit` (`:ed`), `:retry` (`:r`), `:tui [prompt]` (`:+`), `:tools`, `:login`/`:logout`, `:doctor`, `:compact`, `:handoff`, `:shake`, `:clear`, `:fork`, `:rename`, `:pin`, `:export`, `:share`, `:dump`, `:context`, `:usage`, `:stats`.
 - **ZLE polish:** `Tab` completion for `:<cmd>` and `@file` paths via `fzf`/`fd`, `zsh-vi-mode` (`zvm_after_init_commands`) compatibility, OSC 133 prompt/output markers, and custom `zsh-syntax-highlighting` on `:` lines.
+- **Settings:** `:settings` browses the installed `omp` configuration categories with typed editing and native persistence; an `omp-zsh` category controls shell-only preferences. `:config` inspects resolved values and `:config-edit` opens the native configuration file.
 - **Fast Starship indicator:** ~1–2 ms cached indicator showing `π`, live context tokens, cumulative session cost, deterministic provider-colored model name, a height-stepped thinking-effort meter (`▁▂▃▄▅▆▇█`), service tier (`⚡`/`⚡⚡`/`▽`), plus a top-line todo & goal badge (`π ☐ 1/3 ⏸ goal` / `π ✓ 6/6 ✓ goal` via `[custom.omp_todo]`).
 
 ## Documentation
@@ -27,11 +28,11 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 0.9.2`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 0.10.0`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 0.9.2)
+omp-zsh update            # update in place (--check, --version 0.10.0)
 omp-zsh uninstall         # clean removal
 ```
 
@@ -45,6 +46,7 @@ omp-zsh uninstall         # clean removal
 | `:run <cmd>` / `:!<cmd>` | Run a command and record the output in the active session without starting a model turn |
 | `:paste [prompt]` | Send a clipboard image or text with an optional prompt |
 | `:model` / `:cm` / `:modelpreset` | Switch shell model (`:model`), persist default (`:cm [--project]`), manage presets (`:modelpreset`/`:preset`), set effort (`:effort`), or toggle `:fast`/`:slow` service tier |
+| `:settings` / `:config` / `:config-edit` | Browse and edit settings, inspect effective values, or open global config in `$EDITOR` (`:ce`) |
 | `:sessions [q\|list]` | Interactive session picker (`:resume`, `:continue`, `:pin`, `:unpin`, `:rename`, `:fork`, `:tree`, `:branch`/`:rewind`, `:delete`, `:new`, `:move`, `:fresh`, `:trace`) |
 | `:compact` / `:clear` / `:shake` / `:handoff` | Manage active session context (`:context` for token breakdown, `:ctx` for shell trace, `:dirs`/`:add-dir`/`:remove-dir` for extra workspace roots) |
 | `:btw` (`:;`) / `:todo` | Off-transcript side questions (`:btw` / `:;[q]`) and interactive `fzf` session task board (`:todo`) |

@@ -82,6 +82,24 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 
 ---
 
+## Settings & Configuration
+
+| Command | Action |
+|---|---|
+| `:settings [category\|query]` | Interactive settings browser. Uses native `omp` categories, descriptions, values and enum choices; `all` searches across categories, `internal` exposes config-only entries, `omp-zsh` contains shell preferences. |
+| `:config` / `:settings list [--json]` | Inspect resolved configuration without opening a picker. Credentials are masked. |
+| `:settings get <key>` | Inspect one setting without revealing credentials. Also available through `:config get`. |
+| `:settings set <key> <value>` | Set a native key globally through `omp config set`, or an `OMP_ZSH_…` preference in this shell. Quote strings with spaces and JSON arrays/objects. Also available through `:config set`. |
+| `:settings reset <key>` | Remove the global native override, or unset a shell preference. Project/environment overrides may remain effective. Also available through `:config reset`. |
+| `:settings edit` / `:config-edit` / `:ce` | Open global `config.yml` (or existing `config.yaml`) in `$VISUAL` / `$EDITOR`, defaulting to `vi`. |
+| `:settings path` | Print the global configuration file path. |
+
+Picker: **Enter** toggles booleans or edits a value; **Tab / Shift-Tab** cycle categories; **Ctrl-G** chooses a category; **Ctrl-A** searches all categories; **Ctrl-R** resets the selected setting; **Ctrl-E** opens native config; **Esc / Ctrl-C** closes the picker. Text input can be canceled with **Ctrl-C**. Changes apply immediately, not on close. The preview distinguishes explicit global/project settings from effective values; environment overrides can still win. Native defaults, runtime visibility conditions, and graphical theme previews are not exposed by the CLI and are not fabricated.
+
+The **omp-zsh** category is deliberately separate from native **Shell** (which configures the agent's Bash/Eval tools). It covers inline thinking display, Starship badges, OSC 133, TUI handoff, shell-context capture and local check commands. Changes apply to the current shell only; put `export OMP_ZSH_…=…` in `.zshrc` for persistence. It does not alter active sessions, agents, model overrides or keybindings. Native appearance options configure the full `omp` TUI, not the inline renderer.
+
+---
+
 ## Sessions & History
 
 | Command | Aliases | Action |
