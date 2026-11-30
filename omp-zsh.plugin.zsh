@@ -16,6 +16,13 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_BTW_ID=""
   export OMP_ZSH_SERVICE_TIER=""
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
+  typeset -g OMP_ZSH_LAST_TURN_ROOT=""
+  typeset -g OMP_ZSH_LAST_TURN_TREE=""
+  typeset -g OMP_ZSH_LAST_TURN_HEAD=""
+  typeset -g OMP_ZSH_LAST_COMMIT_SHA=""
+  typeset -g OMP_ZSH_UNDO_REDO_ROOT=""
+  typeset -g OMP_ZSH_UNDO_REDO_TREE=""
+  typeset -g OMP_ZSH_PLAN_RETURN_MODEL=""
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -52,6 +59,7 @@ _omp_zsh_reset_session() {
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_BTW_ID=""
+  OMP_ZSH_PLAN_RETURN_MODEL=""
   _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
 }
 
@@ -59,6 +67,8 @@ _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
   print -r -- "  :ask <prompt>         Read-only Q&A mode without modifying files (alias: :sage)"
+  print -r -- "  :plan [-m M] <prompt> Read-only implementation plan using modelRoles.plan (restores model on :ok)"
+  print -r -- "  :architect [opts] <p> 2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into M; alias: :arch)"
   print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?[desc])"
   print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
   print -r -- "  :retry                Retry the last turn in the active session (alias: :r)"
@@ -79,7 +89,7 @@ _omp_zsh_print_help() {
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :fast [on|ultra|off]  Toggle fast/priority service tier (shown in prompt & :info)"
   print -r -- "  :slow [on|off|status] Toggle slow/flex service tier (shown in prompt & :info)"
-  print -r -- "  :sessions [query]     Interactive session picker (Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
+  print -r -- "  :sessions [query]     Interactive session picker (Tab mark, Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
   print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
   print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
@@ -118,7 +128,15 @@ _omp_zsh_print_help() {
   print -r -- "  :changelog [args]     Show omp changelog (alias: :news)"
   print -r -- "  :usage [args]         Show provider usage and rate limits (omp usage)"
   print -r -- "  :stats [args]         Launch or print usage statistics (omp stats)"
-  print -r -- "  :commit [instr|flags] Generate commit message and commit changes (omp commit)"
+  print -r -- "  :git [rev|ui]         Open omp fullscreen split-diff UI (:git ui for panel; alias: :g)"
+  print -r -- "  :diff [turn|staged|…] Fast inline git diff (:diff turn = last agent turn; ::diff opens omp git; alias: :d)"
+  print -r -- "  :commit [instr|flags] Generate commit message & commit (omp commit; supports --amend; ::commit opens UI)"
+  print -r -- "  :commit-preview [ctx] Generate commit message & preload git commit into prompt buffer (alias: :cp)"
+  print -r -- "  :undo [commit|turn|…] Safe rollback of last :commit, last agent turn, or file (:undo redo reverses)"
+  print -r -- "  :gs                   Compact git status with last-turn (*) markers"
+  print -r -- "  :stash [msg|pop|list] Quick git stash push -u / pop / list"
+  print -r -- "  :gb [name|-c name]    Git branch list / switch (distinct from :branch rewind)"
+  print -r -- "  :wt [list|add|clear]  Manage Git & ovnfs worktrees (omp worktree)"
   print -r -- "  :tui [prompt]         Open current shell session in full interactive omp TUI (alias: :+[prompt])"
   print -r -- "  :ctx [clear|on|off]   Inspect pending shell command context, clear buffer, or toggle capture"
   print -r -- "  :login [provider|q]   Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
@@ -127,7 +145,7 @@ _omp_zsh_print_help() {
   print -r -- "  :info                 Show shell session ID, file, model, tier, extra dirs, todos, and goal (:session info)"
   print -r -- "  :status [filter]      Interactive fzf Extension Control Center overview (alias: :extensions)"
   print -r -- "  :help                 Show this help"
-  print -r -- $'\e[2;38;5;245m  Note: :/cmd aliases work too. Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. :/cmd aliases are deprecated (use :cmd; removed in v1.0.0). Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -669,7 +687,7 @@ _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
-  local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE=""
+  local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE="" OMP_ZSH_DELETED_COUNT=""
   local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
   local OMP_ZSH_PREFILL="" OMP_ZSH_TREE_MSG=""
   source "$state_file"
@@ -779,14 +797,18 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_SESSION_FILE=""
       export OMP_ZSH_MODEL=""
       export OMP_ZSH_BTW_ID=""
-      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+      if [[ "$OMP_ZSH_DELETED_COUNT" == <-> ]] && (( OMP_ZSH_DELETED_COUNT > 1 )); then
+        _omp_zsh_dim "Deleted ${OMP_ZSH_DELETED_COUNT} sessions (including active session). Next ':' starts a new session."
+      elif [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}. Next ':' starts a new session."
       else
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}. Next ':' starts a new session."
       fi
       ;;
     deleted)
-      if [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
+      if [[ "$OMP_ZSH_DELETED_COUNT" == <-> ]] && (( OMP_ZSH_DELETED_COUNT > 1 )); then
+        _omp_zsh_dim "Deleted ${OMP_ZSH_DELETED_COUNT} sessions."
+      elif [[ -n "$OMP_ZSH_DELETED_TITLE" ]]; then
         _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}: ${OMP_ZSH_DELETED_TITLE}"
       else
         _omp_zsh_dim "Deleted session ${OMP_ZSH_DELETED_ID}."
@@ -841,20 +863,138 @@ _omp_zsh_run_delete() {
   return $rc
 }
 
-_omp_zsh_run_prompt() {
-  local skip_term_ctx=0
-  if [[ "$1" == "--no-term-context" ]]; then
-    skip_term_ctx=1
-    shift
-  elif [[ "$1" == "--" ]]; then
-    shift
+_omp_zsh_git_capture_turn_snapshot() {
+  [[ "${OMP_ZSH_GIT_SNAPSHOT:-1}" == "0" ]] && return 0
+  local root git_dir head tmp_idx tree
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  head=$(git rev-parse HEAD 2>/dev/null || true)
+  tmp_idx=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-idx.XXXXXX") || return 0
+  if [[ -f "${git_dir}/index" ]]; then
+    cp -f "${git_dir}/index" "$tmp_idx" 2>/dev/null || rm -f "$tmp_idx"
+  else
+    rm -f "$tmp_idx"
   fi
+  tree=$(GIT_INDEX_FILE="$tmp_idx" GIT_WORK_TREE="$root" git add -A 2>/dev/null && GIT_INDEX_FILE="$tmp_idx" git write-tree 2>/dev/null)
+  rm -f "$tmp_idx"
+  if [[ -n "$tree" ]]; then
+    OMP_ZSH_LAST_TURN_ROOT="$root"
+    OMP_ZSH_LAST_TURN_TREE="$tree"
+    OMP_ZSH_LAST_TURN_HEAD="$head"
+  fi
+}
+
+_omp_zsh_open_omp_git() {
+  local raw_arg="$1"
+  if [[ -n "$raw_arg" ]]; then
+    local -a git_parts=("${(Q)${(z)raw_arg}[@]}")
+    command omp git "${git_parts[@]}"
+  else
+    command omp git
+  fi
+}
+
+_omp_zsh_dispatch_git_ui() {
+  local ui_cmd="$1" raw_arg="$2"
+  case "$ui_cmd" in
+    diff|d|git|g)
+      _omp_zsh_open_omp_git "$raw_arg"
+      return $?
+      ;;
+    commit|undo|gs|status|stash|gb|branch)
+      _omp_zsh_open_omp_git "$raw_arg"
+      return $?
+      ;;
+    wt|worktree)
+      if [[ -n "$raw_arg" ]]; then
+        local -a wt_parts=("${(Q)${(z)raw_arg}[@]}")
+        command omp worktree "${wt_parts[@]}"
+      else
+        command omp worktree list
+      fi
+      return $?
+      ;;
+    *)
+      _omp_zsh_err "Unknown '::' UI command: ::${ui_cmd}. Supported: ::diff, ::git, ::commit, ::undo, ::gs, ::stash, ::gb, ::wt"
+      return 1
+      ;;
+  esac
+}
+
+_omp_zsh_resolve_effective_model() {
+  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+    print -r -- "$OMP_ZSH_MODEL_OVERRIDE"
+  elif [[ -n "$OMP_ZSH_MODEL" ]]; then
+    print -r -- "$OMP_ZSH_MODEL"
+  else
+    bun "${_OMP_ZSH_DIR}/src/cli.ts" config-role default --cwd "$PWD" 2>/dev/null || true
+  fi
+}
+
+_omp_zsh_run_plan() {
+  local explicit_model="$1"
+  local plan_prompt="$2"
+  local prev_model plan_model
+  prev_model=$(_omp_zsh_resolve_effective_model)
+  if [[ -n "$explicit_model" ]]; then
+    plan_model="$explicit_model"
+  else
+    plan_model=$(bun "${_OMP_ZSH_DIR}/src/cli.ts" config-role plan --cwd "$PWD" 2>/dev/null || true)
+  fi
+
+  local -a plan_args=(
+    --tools "read,grep,glob,find,web_search,lsp,todo"
+    --append-system-prompt "Planning mode (read-only): inspect the codebase thoroughly and produce a concrete, concise implementation plan (affected files, exact interfaces/invariants, edge cases, and verification steps). Do NOT edit files or run mutating commands; stop after presenting the plan for approval."
+  )
+  if [[ -n "$plan_model" && "$plan_model" != "$prev_model" ]]; then
+    [[ -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" && -n "$prev_model" ]] && OMP_ZSH_PLAN_RETURN_MODEL="$prev_model"
+    plan_args+=(--model "$plan_model")
+    _omp_zsh_dim "Planning with ${plan_model} (will restore ${OMP_ZSH_PLAN_RETURN_MODEL:-default} on next turn)…"
+  fi
+
+  _omp_zsh_run_prompt --keep-plan-return -- "$plan_prompt" "${plan_args[@]}"
+}
+
+_omp_zsh_run_prompt() {
+  local skip_term_ctx=0 keep_plan_return=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --no-term-context)
+        skip_term_ctx=1
+        shift
+        ;;
+      --keep-plan-return)
+        keep_plan_return=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
   local prompt="$1"
   shift
   local -a extra_args=("$@")
 
   [[ -z "$prompt" ]] && return 0
   _omp_zsh_prune_stale_session || true
+  _omp_zsh_git_capture_turn_snapshot || true
+
+  local restored_plan_model=""
+  if (( ! keep_plan_return )) && [[ -n "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
+    local has_explicit_model=0 _ea
+    for _ea in "${extra_args[@]}"; do
+      [[ "$_ea" == "--model" ]] && has_explicit_model=1
+    done
+    if (( ! has_explicit_model )) && [[ -z "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+      restored_plan_model="$OMP_ZSH_PLAN_RETURN_MODEL"
+    fi
+    OMP_ZSH_PLAN_RETURN_MODEL=""
+  fi
 
   local state_file
   state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
@@ -865,6 +1005,8 @@ _omp_zsh_run_prompt() {
   fi
   if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
     runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+  elif [[ -n "$restored_plan_model" ]]; then
+    runner_args+=(--model "$restored_plan_model")
   fi
   if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]]; then
     runner_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
@@ -984,9 +1126,16 @@ _omp_zsh_dispatch() {
         ;;
     esac
     local cmd="${raw_cmd#/}"
+    if [[ "$body" == /* ]]; then
+      print -u2 -r -- $'\e[2;33m'"Deprecated: ':/${cmd}' will be removed in v1.0.0; use ':${cmd}' instead."$'\e[0m'
+    fi
     arg="${arg#"${arg%%[![:space:]]*}"}"
     if [[ "$cmd" != (run|'!'|test|lint) ]]; then
       arg="${arg%"${arg##*[![:space:]]}"}"
+    fi
+    if [[ "$cmd" == :* ]]; then
+      _omp_zsh_dispatch_git_ui "${cmd#:}" "$arg"
+      return $?
     fi
 
     local cli="${_OMP_ZSH_DIR}/src/cli.ts"
@@ -1004,9 +1153,9 @@ _omp_zsh_dispatch() {
       resume)
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         if [[ -z "$arg" ]]; then
-          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
         else
-          bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$arg"
+          bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file" -- "$arg"
         fi
         rc=$?
         if (( rc == 0 )); then
@@ -1287,6 +1436,7 @@ _omp_zsh_dispatch() {
             goal_is_control=1
             ;;
         esac
+        (( ! goal_is_control )) && _omp_zsh_git_capture_turn_snapshot || true
         local goal_ack_file=""
         if (( ! goal_is_control )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
           goal_ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || goal_ack_file=""
@@ -1398,16 +1548,187 @@ _omp_zsh_dispatch() {
         fi
         return $?
         ;;
+      git|g)
+        local g_sub="${arg%%[[:space:]]*}"
+        local g_rest="${arg#"$g_sub"}"
+        g_rest="${g_rest#"${g_rest%%[![:space:]]*}"}"
+        case "$g_sub" in
+          ui|panel)
+            _omp_zsh_open_omp_git "$g_rest"
+            return $?
+            ;;
+          status|st)
+            bun "${_OMP_ZSH_DIR}/src/git.ts" status \
+              --cwd "$PWD" \
+              --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" \
+              --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}" \
+              --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+            return $?
+            ;;
+          branch)
+            local -a gb_args=(branch --cwd "$PWD")
+            if [[ -n "$g_rest" ]]; then
+              local -a gb_parts=("${(Q)${(z)g_rest}[@]}")
+              gb_args+=(-- "${gb_parts[@]}")
+            fi
+            bun "${_OMP_ZSH_DIR}/src/git.ts" "${gb_args[@]}"
+            return $?
+            ;;
+          stash)
+            local -a gs_args=(stash --cwd "$PWD")
+            if [[ -n "$g_rest" ]]; then
+              local -a gs_parts=("${(Q)${(z)g_rest}[@]}")
+              gs_args+=(-- "${gs_parts[@]}")
+            fi
+            bun "${_OMP_ZSH_DIR}/src/git.ts" "${gs_args[@]}"
+            return $?
+            ;;
+          *)
+            _omp_zsh_open_omp_git "$arg"
+            return $?
+            ;;
+        esac
+        ;;
+      diff|d)
+        local -a diff_args=(diff --cwd "$PWD" --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}")
+        if [[ -n "$arg" ]]; then
+          local -a d_parts=("${(Q)${(z)arg}[@]}")
+          diff_args+=(-- "${d_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${diff_args[@]}"
+        return $?
+        ;;
+      gs)
+        bun "${_OMP_ZSH_DIR}/src/git.ts" status \
+          --cwd "$PWD" \
+          --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" \
+          --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}" \
+          --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+        return $?
+        ;;
+      stash)
+        local -a stash_args=(stash --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a st_parts=("${(Q)${(z)arg}[@]}")
+          stash_args+=(-- "${st_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${stash_args[@]}"
+        return $?
+        ;;
+      gb)
+        local -a br_args=(branch --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a br_parts=("${(Q)${(z)arg}[@]}")
+          br_args+=(-- "${br_parts[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${br_args[@]}"
+        return $?
+        ;;
+      wt|worktree)
+        if [[ -n "$arg" ]]; then
+          local -a wt_parts=("${(Q)${(z)arg}[@]}")
+          command omp worktree "${wt_parts[@]}"
+        else
+          command omp worktree list
+        fi
+        return $?
+        ;;
       commit)
+        local before_head after_head
+        before_head=$(git rev-parse HEAD 2>/dev/null || true)
         if [[ -z "$arg" ]]; then
           command omp commit
+          rc=$?
+        elif [[ "$arg" == --amend* ]]; then
+          local -a am_parts=("${(Q)${(z)arg}[@]}")
+          command git commit "${am_parts[@]}"
+          rc=$?
         elif [[ "$arg" == -* ]]; then
           local -a cm_parts=("${(Q)${(z)arg}[@]}")
           command omp commit "${cm_parts[@]}"
+          rc=$?
         else
           command omp commit -c "$arg"
+          rc=$?
         fi
-        return $?
+        if (( rc == 0 )); then
+          after_head=$(git rev-parse HEAD 2>/dev/null || true)
+          if [[ -n "$after_head" && "$after_head" != "$before_head" ]]; then
+            OMP_ZSH_LAST_COMMIT_SHA="$after_head"
+          fi
+        fi
+        return $rc
+        ;;
+      commit-preview|cp)
+        local -a cp_args=(commit-preview --cwd "$PWD")
+        if [[ -n "$arg" ]]; then
+          local -a cp_parts=("${(Q)${(z)arg}[@]}")
+          local -a cp_pos=()
+          local tok
+          local i=1
+          while (( i <= ${#cp_parts[@]} )); do
+            tok="${cp_parts[i]}"
+            case "$tok" in
+              -s|--staged|-a|--all)
+                cp_args+=("$tok")
+                ;;
+              -m|--model)
+                if (( i + 1 <= ${#cp_parts[@]} )); then
+                  (( i++ ))
+                  cp_args+=(--model "${cp_parts[i]}")
+                fi
+                ;;
+              *)
+                cp_pos+=("$tok")
+                ;;
+            esac
+            (( i++ ))
+          done
+          (( ${#cp_pos[@]} > 0 )) && cp_args+=(-- "${cp_pos[*]}")
+        fi
+        local cp_cmd
+        cp_cmd=$(bun "${_OMP_ZSH_DIR}/src/git.ts" "${cp_args[@]}")
+        rc=$?
+        if (( rc == 0 )) && [[ -n "$cp_cmd" ]]; then
+          if [[ -o interactive ]]; then
+            print -z -- "$cp_cmd"
+          else
+            print -r -- "$cp_cmd"
+          fi
+        fi
+        return $rc
+        ;;
+      undo)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-undo.XXXXXX") || return 1
+        local -a undo_args=(
+          undo
+          --cwd "$PWD"
+          --last-commit "${OMP_ZSH_LAST_COMMIT_SHA:-}"
+          --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}"
+          --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}"
+          --redo-tree "${OMP_ZSH_UNDO_REDO_TREE:-}"
+          --redo-root "${OMP_ZSH_UNDO_REDO_ROOT:-}"
+          --state-file "$state_file"
+        )
+        if [[ -n "$arg" ]]; then
+          local -a u_parts=("${(Q)${(z)arg}[@]}")
+          local -a u_pos=()
+          local utok
+          for utok in "${u_parts[@]}"; do
+            case "$utok" in
+              -y|--yes) undo_args+=("$utok") ;;
+              *) u_pos+=("$utok") ;;
+            esac
+          done
+          (( ${#u_pos[@]} > 0 )) && undo_args+=(-- "${u_pos[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" "${undo_args[@]}"
+        rc=$?
+        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
+          source "$state_file"
+        fi
+        rm -f "$state_file"
+        return $rc
         ;;
       pin)
         _omp_zsh_prune_stale_session || true
@@ -1514,6 +1835,125 @@ _omp_zsh_dispatch() {
           --tools "read,grep,glob,find,web_search,lsp" \
           --append-system-prompt "Read-only Q&A mode: inspect code and docs to answer thoroughly without modifying files or executing mutating commands."
         return $?
+        ;;
+      plan)
+        local plan_model_flag="" plan_prompt=""
+        if [[ -n "$arg" ]]; then
+          local -a pl_parts=("${(Q)${(z)arg}[@]}")
+          local -a pl_pos=()
+          local pi=1 ptok
+          while (( pi <= ${#pl_parts[@]} )); do
+            ptok="${pl_parts[pi]}"
+            if [[ "$ptok" == "--" ]]; then
+              (( pi++ ))
+              pl_pos+=("${pl_parts[pi,-1]}")
+              break
+            elif [[ "$ptok" == (-m|--model) ]] && (( pi + 1 <= ${#pl_parts[@]} )); then
+              (( pi++ ))
+              plan_model_flag="${pl_parts[pi]}"
+            else
+              pl_pos+=("$ptok")
+            fi
+            (( pi++ ))
+          done
+          plan_prompt="${pl_pos[*]}"
+        fi
+        if [[ -z "$plan_prompt" ]]; then
+          _omp_zsh_err "Usage: :plan [-m <model>] <prompt>"
+          return 1
+        fi
+        _omp_zsh_run_plan "$plan_model_flag" "$plan_prompt"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_dim "Plan ready. Run ':ok' to implement, ':plan <feedback>' to revise, or ':> implement the plan' for goal mode."
+        fi
+        return $rc
+        ;;
+      architect|arch)
+        local arch_mode="two-step" arch_into="" arch_plan_model="" arch_prompt=""
+        if [[ -n "$arg" ]]; then
+          local -a ar_parts=("${(Q)${(z)arg}[@]}")
+          local -a ar_pos=()
+          local ai=1 atok
+          while (( ai <= ${#ar_parts[@]} )); do
+            atok="${ar_parts[ai]}"
+            if [[ "$atok" == "--" ]]; then
+              (( ai++ ))
+              ar_pos+=("${ar_parts[ai,-1]}")
+              break
+            elif [[ "$atok" == (--yolo|--plan-yolo) ]]; then
+              arch_mode="yolo"
+            elif [[ "$atok" == --prewalk ]]; then
+              arch_mode="prewalk"
+            elif [[ "$atok" == (--into|--prewalk-into|--plan-yolo-into) ]] && (( ai + 1 <= ${#ar_parts[@]} )); then
+              (( ai++ ))
+              arch_into="${ar_parts[ai]}"
+            elif [[ "$atok" == (-m|--model) ]] && (( ai + 1 <= ${#ar_parts[@]} )); then
+              (( ai++ ))
+              arch_plan_model="${ar_parts[ai]}"
+            else
+              ar_pos+=("$atok")
+            fi
+            (( ai++ ))
+          done
+          arch_prompt="${ar_pos[*]}"
+        fi
+        if [[ -z "$arch_prompt" ]]; then
+          _omp_zsh_err "Usage: :architect [--yolo|--prewalk] [--into <model>] [-m <plan-model>] <prompt> (alias: :arch)"
+          return 1
+        fi
+        if [[ "$arch_mode" == "yolo" ]]; then
+          local -a yolo_args=(--plan-yolo)
+          [[ -n "$arch_into" ]] && yolo_args+=(--plan-yolo-into "$arch_into")
+          local y_plan="$arch_plan_model"
+          [[ -z "$y_plan" ]] && y_plan=$(bun "$cli" config-role plan --cwd "$PWD" 2>/dev/null || true)
+          [[ -n "$y_plan" ]] && yolo_args+=(--model "$y_plan")
+          _omp_zsh_run_prompt -- "$arch_prompt" "${yolo_args[@]}"
+          return $?
+        elif [[ "$arch_mode" == "prewalk" ]]; then
+          local -a pw_args=(--prewalk)
+          [[ -n "$arch_into" ]] && pw_args+=(--prewalk-into "$arch_into")
+          [[ -n "$arch_plan_model" ]] && pw_args+=(--model "$arch_plan_model")
+          _omp_zsh_run_prompt -- "$arch_prompt" "${pw_args[@]}"
+          return $?
+        fi
+
+        _omp_zsh_run_plan "$arch_plan_model" "$arch_prompt"
+        rc=$?
+        (( rc == 0 )) || return $rc
+
+        local editor_label="${arch_into:-${OMP_ZSH_PLAN_RETURN_MODEL:-${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-default}}}}"
+        if [[ -t 0 && -t 2 ]] || [[ -r /dev/tty ]]; then
+          local arch_ans=""
+          print -rn -- $'\n'"Implement this plan on ${editor_label}? [y]es / [e]dit feedback / [N]o: " >&2
+          read -r arch_ans </dev/tty || arch_ans=""
+          case "${arch_ans:l}" in
+            y|yes)
+              local -a impl_args=()
+              if [[ -n "$arch_into" ]]; then
+                OMP_ZSH_PLAN_RETURN_MODEL=""
+                impl_args+=(--model "$arch_into")
+              fi
+              _omp_zsh_run_prompt -- "Implement the approved plan above." "${impl_args[@]}"
+              return $?
+              ;;
+            e|edit)
+              if [[ -o interactive ]]; then
+                print -z -- ":plan "
+              else
+                _omp_zsh_dim "Run ':plan <feedback>' to refine the plan."
+              fi
+              return 0
+              ;;
+            *)
+              _omp_zsh_dim "Plan kept in session. Run ':ok' when ready to implement."
+              return 0
+              ;;
+          esac
+        else
+          _omp_zsh_dim "Plan kept in session. Run ':ok' when ready to implement."
+          return 0
+        fi
         ;;
       retry|r)
         _omp_zsh_prune_stale_session || true
@@ -1826,11 +2266,19 @@ _omp_zsh_dispatch() {
         local move_target="$arg"
         if [[ -z "$move_target" ]]; then
           if [[ -t 0 && -t 1 ]] && (( $+commands[fzf] )); then
-            if (( $+commands[fd] )); then
-              move_target=$(fd --type d --max-depth 4 --hidden --exclude .git --strip-cwd-prefix 2>/dev/null | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
-            else
-              move_target=$(find . -maxdepth 4 -type d -not -path '*/.git/*' 2>/dev/null | sed 's|^\./||' | fzf --layout=reverse --height=55% --border=rounded --prompt="move to> " --preview="ls -la {}" --preview-window="right:45%")
+            local move_pick_state
+            move_pick_state=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move-pick.XXXXXX") || return 1
+            local -a mp_args=(move-dir --cwd "$PWD" --state-file "$move_pick_state")
+            [[ -n "$OMP_ZSH_SESSION_FILE" && -f "$OMP_ZSH_SESSION_FILE" ]] && mp_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
+            bun "${_OMP_ZSH_DIR}/src/omp-pickers.ts" "${mp_args[@]}"
+            rc=$?
+            if (( rc == 0 )) && [[ -s "$move_pick_state" ]]; then
+              local OMP_ZSH_MOVE_TARGET=""
+              source "$move_pick_state"
+              move_target="$OMP_ZSH_MOVE_TARGET"
             fi
+            rm -f -- "$move_pick_state"
+            (( rc == 0 )) || return $rc
             [[ -z "$move_target" ]] && return 0
           else
             _omp_zsh_err "Usage: :move <directory>"
@@ -2115,6 +2563,8 @@ _omp_zsh_accept_line() {
 
 _omp_zsh_complete_commands_list() {
   print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
+  print -r -- $'plan\tRead-only implementation plan using modelRoles.plan (restores model on :ok)'
+  print -r -- $'architect\t2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into; alias: :arch)'
   print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?[desc])'
   print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
   print -r -- $'retry\tRetry the last turn in the active session (alias: :r)'
@@ -2177,7 +2627,15 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'changelog\tShow omp changelog (alias: :news)'
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
-  print -r -- $'commit\tGenerate commit message and commit changes (omp commit)'
+  print -r -- $'git\tOpen omp fullscreen split-diff UI (:git ui for panel; alias: :g)'
+  print -r -- $'diff\tFast inline git diff (:diff turn|staged|stat; ::diff opens omp git; alias: :d)'
+  print -r -- $'commit\tGenerate commit message and commit changes (omp commit; --amend; ::commit UI)'
+  print -r -- $'commit-preview\tGenerate commit message and preload git commit into prompt buffer (alias: :cp)'
+  print -r -- $'undo\tSafe rollback of last :commit, last agent turn, or file (:undo redo reverses)'
+  print -r -- $'gs\tCompact git status with last-turn (*) markers'
+  print -r -- $'stash\tQuick git stash push -u / pop / list'
+  print -r -- $'gb\tGit branch list / switch (distinct from :branch rewind)'
+  print -r -- $'wt\tManage Git & ovnfs worktrees (omp worktree)'
   print -r -- $'tui\tOpen current shell session in full omp TUI with optional prompt (alias: :+[prompt])'
   print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
@@ -2187,6 +2645,16 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'status\tInteractive fzf Extension Control Center overview (alias: :extensions)'
   print -r -- $'extensions\tInteractive fzf Extension Control Center overview (alias: :status)'
   print -r -- $'help\tShow omp-zsh inline commands help'
+}
+_omp_zsh_complete_ui_commands_list() {
+  print -r -- $'diff\tOpen omp fullscreen split-diff UI (::d)'
+  print -r -- $'git\tOpen omp fullscreen split-diff UI (::g)'
+  print -r -- $'commit\tOpen visual git UI for staging & commit'
+  print -r -- $'undo\tOpen visual git UI to inspect commits/changes'
+  print -r -- $'gs\tOpen visual git UI for working tree changes'
+  print -r -- $'stash\tOpen visual git UI for stashes/changes'
+  print -r -- $'gb\tOpen visual git UI for branches/changes'
+  print -r -- $'wt\tList/manage Git & ovnfs worktrees'
 }
 
 _omp_zsh_complete_widget() {
@@ -2209,25 +2677,32 @@ _omp_zsh_complete_widget() {
     if (( $+commands[fzf] )); then
       local prefix="${LBUFFER#:}"
       local slash=""
-      if [[ "$prefix" == /* ]]; then
+      local list_fn="_omp_zsh_complete_commands_list"
+      local fzf_prompt="omp-zsh> "
+      if [[ "$prefix" == :* ]]; then
+        slash=":"
+        prefix="${prefix#:}"
+        list_fn="_omp_zsh_complete_ui_commands_list"
+        fzf_prompt="omp-zsh ui> "
+      elif [[ "$prefix" == /* ]]; then
         slash="/"
         prefix="${prefix#/}"
       fi
       local selection chosen
-      selection=$(_omp_zsh_complete_commands_list | fzf \
+      selection=$("$list_fn" | fzf \
         --delimiter=$'\t' \
         --with-nth=1,2 \
         --layout=reverse \
         --height=45% \
         --border=rounded \
-        --prompt="omp-zsh> " \
+        --prompt="$fzf_prompt" \
         --query="$prefix" \
         --select-1 \
         --exit-0)
       chosen="${selection%%$'\t'*}"
       if [[ -n "$chosen" ]]; then
         case "$chosen" in
-          new|tui|fork|status|help|doctor|context|tools|retry)
+          new|tui|fork|status|help|doctor|context|tools|retry|gs)
             LBUFFER=":${slash}${chosen}"
             ;;
           *)
@@ -2404,31 +2879,50 @@ _omp_zsh_highlight_paint() {
   local -i i j tok_start tok_end arg_idx colon_pos run_options=1
   local cmd norm_cmd token base effort ch
 
-  # 1. Meta-commands (`:<cmd>` or `:/<cmd>`, no space after `:`)
+  # 1. Meta-commands (`:<cmd>`, `:/<cmd>`, or `::<git-ui-cmd>`, no space after `:`)
   if [[ "${buf[2]}" != [[:space:]] ]]; then
-    i=2
-    [[ "${buf[i]}" == '/' ]] && (( i++ ))
-    if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
-      (( i++ ))
-    else
+    if [[ "${buf[2]}" == ':' ]]; then
+      _omp_zsh_hl_add 1 2 omp-prefix
+      i=3
       while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
         (( i++ ))
       done
+      if (( i > 3 )); then
+        norm_cmd="${buf[3,i-1]}"
+        case "$norm_cmd" in
+          diff|d|git|g|commit|undo|gs|status|stash|gb|branch|wt|worktree)
+            _omp_zsh_hl_add 2 $(( i - 1 )) omp-command
+            ;;
+          *)
+            _omp_zsh_hl_add 2 $(( i - 1 )) omp-command-unknown
+            ;;
+        esac
+      fi
+    else
+      i=2
+      [[ "${buf[i]}" == '/' ]] && (( i++ ))
+      if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
+        (( i++ ))
+      else
+        while (( i <= len )) && [[ "${buf[i]}" != [[:space:]] ]]; do
+          (( i++ ))
+        done
+      fi
+      # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
+      cmd="${buf[2,i-1]}"
+      norm_cmd="${cmd#/}"
+      case "$norm_cmd" in
+        new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|git|g|diff|d|commit|commit-preview|cp|undo|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|plan|architect|arch|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
+          _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
+          ;;
+        *)
+          _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
+          ;;
+      esac
     fi
-    # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
-    cmd="${buf[2,i-1]}"
-    norm_cmd="${cmd#/}"
-    case "$norm_cmd" in
-      new|reset|tui|'+'|resume|sessions|session|s|continue|c|delete|del|rm|model|models|changemodel|cm|modelpreset|preset|effort|fast|slow|compact|handoff|shake|clear|rename|fork|tree|branch|rewind|goal|'>'|btw|';'|todo|local|browse|url|copy|export|share|dump|context|dirs|add-dir|remove-dir|move|fresh|trace|tools|mcp|ssh|plugins|plugin|marketplace|reload-plugins|skills|skill|skill:?*|memory|forget-approvals|changelog|news|usage|stats|commit|pin|unpin|ctx|info|status|extensions|help|suggest|'?'|edit|ed|ask|sage|doctor|retry|r|login|logout|ok|init|green|test|lint|run|'!'|paste)
-        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
-        ;;
-      *)
-        _omp_zsh_hl_add 1 $(( i - 1 )) omp-command-unknown
-        ;;
-    esac
 
     case "$norm_cmd" in
-      ask|sage|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
+      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;

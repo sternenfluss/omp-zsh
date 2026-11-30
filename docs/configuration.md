@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.6.0
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.8.0
 # or switch an existing installation:
-omp-zsh update --version 0.6.0
+omp-zsh update --version 0.8.0
 ```
-Environment variables `OMP_ZSH_VERSION=0.6.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.8.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.6.0
+bun add -g github:sternenfluss/omp-zsh#v0.8.0
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.6.0"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.6.0"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.8.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.8.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.6.0"
+  # tag = "v0.8.0"
   ```
 - **Local development checkout:**
   ```sh
@@ -180,8 +180,8 @@ When `zsh-syntax-highlighting` is installed, `omp-zsh` wraps `_zsh_highlight_hig
 
 | Style Key | Default | Matches |
 |---|---|---|
-| `omp-prefix` | `fg=cyan,bold` | Leading `:` |
-| `omp-command` | `fg=green,bold` | Valid `:<cmd>` / `:/<cmd>` commands |
+| `omp-prefix` | `fg=cyan,bold` | Leading `:` (and `::` Git UI prefix) |
+| `omp-command` | `fg=green,bold` | Valid `:<cmd>` commands (and deprecated `:/<cmd>` until `v1.0.0`) |
 | `omp-command-unknown` | `fg=red,bold` | Unknown commands or invalid effort/subcommand tokens |
 | `omp-subcommand` | `fg=yellow` | Subcommands (`list`, `find`, `reset`, `soft`, `elide`, `all`, `anon`, `show`, `use`, etc.) |
 | `omp-flag` | `fg=cyan` | Flags (`--all`, `--cwd`, `--any`, `--themes`, `--gist`, `-f`, etc.) |

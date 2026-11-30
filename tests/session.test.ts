@@ -12,6 +12,8 @@ import {
   listSessions,
   readConfigDefaultModel,
   readConfigDefaultModelFromFile,
+  readConfigModelRole,
+  readConfigModelRoleFromFile,
   readSessionModel,
   readTerminalBreadcrumb,
   reconcileTuiExitState,
@@ -19,7 +21,16 @@ import {
   resolveConfigPath,
   updateConfigDefaultModel,
 } from "../src/session.ts";
-
+import {
+  cmdSessionsPick,
+  executeSessionDeleteBatch,
+  formatDeleteConfirmQuestion,
+  formatDeleteStatusBanner,
+  parseFzfSelectedFiles,
+  parseSessionsPickOutput,
+  type DeleteCandidate,
+} from "../src/cli.ts";
+import { buildRunnerOmpCmd, parseArgs as parseRunnerArgs } from "../src/runner.ts";
 describe("session helpers", () => {
   test("reads latest model_change and thinking_level_change from session jsonl", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-test-"));
@@ -534,5 +545,302 @@ describe("session helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("parses multi-select fzf output and formats delete count confirmations and banners", () => {
+    expect(parseFzfSelectedFiles(["/tmp/a.jsonl\tfoo", "/tmp/b.jsonl\tbar", "/tmp/a.jsonl\tdup", ""])).toEqual([
+      "/tmp/a.jsonl",
+      "/tmp/b.jsonl",
+    ]);
+
+    expect(parseSessionsPickOutput("auth\nctrl-d\n/tmp/a.jsonl\tA\n/tmp/b.jsonl\tB\n")).toEqual({
+      query: "auth",
+      key: "ctrl-d",
+      files: ["/tmp/a.jsonl", "/tmp/b.jsonl"],
+    });
+
+    expect(parseSessionsPickOutput("\nctrl-n\n")).toEqual({
+      query: "",
+      key: "ctrl-n",
+      files: [],
+    });
+
+    const mk = (id: string, isActive: boolean): DeleteCandidate => ({
+      file: `/tmp/${id}.jsonl`,
+      summary: null,
+      id,
+      shortId: id.slice(0, 8),
+      title: "task",
+      isActive,
+    });
+
+    expect(formatDeleteConfirmQuestion([mk("aaa11111-0001", false)])).toBe("Delete 1 session (aaa11111)? [y/N] ");
+    expect(formatDeleteConfirmQuestion([mk("aaa11111-0001", true)])).toBe("Delete 1 ACTIVE session (aaa11111)? [y/N] ");
+    expect(formatDeleteConfirmQuestion([mk("aaa11111-0001", false), mk("bbb22222-0002", false)])).toBe(
+      "Delete 2 sessions? [y/N] ",
+    );
+    expect(
+      formatDeleteConfirmQuestion([mk("aaa11111-0001", true), mk("bbb22222-0002", false), mk("ccc33333-0003", false)]),
+    ).toBe("Delete 3 sessions (including ACTIVE session)? [y/N] ");
+
+    expect(
+      formatDeleteStatusBanner({
+        exitCode: 0,
+        cancelled: false,
+        deletedCount: 3,
+        deletedActive: true,
+        lastDeletedId: "ccc33333",
+        lastDeletedTitle: "t",
+        heldCount: 1,
+        failedCount: 0,
+      }),
+    ).toBe("Deleted 3 sessions (active session cleared, 1 held skipped)");
+    expect(
+      formatDeleteStatusBanner({
+        exitCode: 0,
+        cancelled: true,
+        deletedCount: 0,
+        deletedActive: false,
+        lastDeletedId: "",
+        lastDeletedTitle: "",
+        heldCount: 0,
+        failedCount: 0,
+      }),
+    ).toBe("Deletion cancelled");
+  });
+
+  test("executeSessionDeleteBatch skips held sessions, confirms exact deletable count, and handles cancel", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-batch-del-"));
+    try {
+      const sessDir = join(dir, "sessions", "-workspace");
+      mkdirSync(sessDir, { recursive: true });
+      const f1 = join(sessDir, "2026-11-28T01-00-00-000Z_aaa11111-0001.jsonl");
+      const f2 = join(sessDir, "2026-11-28T01-05-00-000Z_bbb22222-0002.jsonl");
+      const f3 = join(sessDir, "2026-11-28T01-10-00-000Z_ccc33333-0003.jsonl");
+      for (const [file, id, title] of [
+        [f1, "aaa11111-0001", "One"],
+        [f2, "bbb22222-0002", "Two (held)"],
+        [f3, "ccc33333-0003", "Three"],
+      ] as const) {
+        writeFileSync(
+          file,
+          [JSON.stringify({ type: "title", title }), JSON.stringify({ type: "session", version: 3, id, cwd: "/proj" })].join(
+            "\n",
+          ) + "\n",
+        );
+      }
+
+      const stateFile = join(dir, "state.sh");
+      const cacheDir = join(dir, "cache");
+      const checkLeases = (ids: string[]) =>
+        new Map(ids.map((id) => [id, id === "bbb22222-0002" ? ("held" as const) : ("free" as const)]));
+
+      // Cancel preserves all files
+      let seenPrompt = "";
+      const cancelled = executeSessionDeleteBatch([f1, f2, f3], {
+        active: "",
+        activeFile: "",
+        stateFile,
+        force: false,
+        yes: false,
+        isTTY: true,
+        checkLeases,
+        cacheDir,
+        confirmDelete: (targets, held) => {
+          seenPrompt = formatDeleteConfirmQuestion(targets);
+          expect(targets.map((t) => t.id)).toEqual(["aaa11111-0001", "ccc33333-0003"]);
+          expect(held.map((t) => t.id)).toEqual(["bbb22222-0002"]);
+          return false;
+        },
+      });
+      expect(seenPrompt).toBe("Delete 2 sessions? [y/N] ");
+      expect(cancelled.cancelled).toBe(true);
+      expect(cancelled.deletedCount).toBe(0);
+      expect(existsSync(f1)).toBe(true);
+      expect(existsSync(f2)).toBe(true);
+      expect(existsSync(f3)).toBe(true);
+
+      // Confirm deletes the 2 free sessions and skips the held one
+      const confirmed = executeSessionDeleteBatch([f1, f2, f3], {
+        active: "aaa11111-0001",
+        activeFile: f1,
+        stateFile,
+        force: false,
+        yes: false,
+        isTTY: true,
+        checkLeases,
+        cacheDir,
+        confirmDelete: (targets) => {
+          seenPrompt = formatDeleteConfirmQuestion(targets);
+          return true;
+        },
+      });
+      expect(seenPrompt).toBe("Delete 2 sessions (including ACTIVE session)? [y/N] ");
+      expect(confirmed.exitCode).toBe(0);
+      expect(confirmed.deletedCount).toBe(2);
+      expect(confirmed.deletedActive).toBe(true);
+      expect(confirmed.heldCount).toBe(1);
+      expect(existsSync(f1)).toBe(false);
+      expect(existsSync(f2)).toBe(true);
+      expect(existsSync(f3)).toBe(false);
+      const stateText = readFileSync(stateFile, "utf8");
+      expect(stateText).toContain("OMP_ZSH_ACTION='deleted_active'");
+      expect(stateText).toContain("OMP_ZSH_DELETED_COUNT='2'");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("cmdSessionsPick reopens after batch delete with updated list, query, header, and flushes active delete on Esc", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-pick-loop-"));
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const sessDir = join(dir, "sessions", "-workspace");
+      mkdirSync(sessDir, { recursive: true });
+      const f1 = join(sessDir, "2026-11-28T01-00-00-000Z_aaa11111-0001.jsonl");
+      const f2 = join(sessDir, "2026-11-28T01-05-00-000Z_bbb22222-0002.jsonl");
+      const f3 = join(sessDir, "2026-11-28T01-10-00-000Z_ccc33333-0003.jsonl");
+      for (const [file, id, title] of [
+        [f1, "aaa11111-0001", "Alpha"],
+        [f2, "bbb22222-0002", "Beta"],
+        [f3, "ccc33333-0003", "Gamma"],
+      ] as const) {
+        writeFileSync(
+          file,
+          [JSON.stringify({ type: "title", title }), JSON.stringify({ type: "session", version: 3, id, cwd: "/proj" })].join(
+            "\n",
+          ) + "\n",
+        );
+      }
+
+      const stateFile = join(dir, "state.sh");
+      const cacheDir = join(dir, "cache");
+      const calls: Array<{ lines: string[]; args: string[] }> = [];
+      const confirmedQuestions: string[] = [];
+
+      const rc = cmdSessionsPick(
+        ["--active", "aaa11111-0001", "--active-file", f1, "--state-file", stateFile],
+        {
+          hasFzf: () => true,
+          isTTY: true,
+          cacheDir,
+          checkLeases: (ids) => new Map(ids.map((id) => [id, "free" as const])),
+          confirmDelete: (targets) => {
+            confirmedQuestions.push(formatDeleteConfirmQuestion(targets));
+            return true;
+          },
+          runFzf: (lines, args) => {
+            calls.push({ lines, args });
+            if (calls.length === 1) {
+              // Mark active f1 + f2 and press Ctrl-D with query "myq"
+              return { code: 0, stdout: `myq\nctrl-d\n${f1}\tAlpha\n${f2}\tBeta\n`, stderr: "" };
+            }
+            // Reopened picker: user presses Esc
+            return { code: 130, stdout: "", stderr: "" };
+          },
+        },
+      );
+
+      expect(rc).toBe(0);
+      expect(calls.length).toBe(2);
+      expect(calls[0].args).toContain("--multi");
+      expect(calls[0].args).toContain("--print-query");
+      expect(calls[0].lines.length).toBe(3);
+      expect(confirmedQuestions).toEqual(["Delete 2 sessions (including ACTIVE session)? [y/N] "]);
+
+      // Second call reopened with only f3 remaining, preserved query, and status banner
+      expect(calls[1].lines.length).toBe(1);
+      expect(calls[1].lines[0]).toContain(f3);
+      const qIdx = calls[1].args.indexOf("--query");
+      expect(qIdx).toBeGreaterThan(-1);
+      expect(calls[1].args[qIdx + 1]).toBe("myq");
+      const headerArg = calls[1].args.find((a) => a.startsWith("--header=")) ?? "";
+      expect(headerArg).toContain("Deleted 2 sessions (active session cleared)");
+
+      // Files deleted on disk and Esc flushed deleted_active + count to stateFile
+      expect(existsSync(f1)).toBe(false);
+      expect(existsSync(f2)).toBe(false);
+      expect(existsSync(f3)).toBe(true);
+      const stateText = readFileSync(stateFile, "utf8");
+      expect(stateText).toContain("OMP_ZSH_ACTION='deleted_active'");
+      expect(stateText).toContain("OMP_ZSH_DELETED_COUNT='2'");
+
+      // Deleting the final remaining session exits cleanly without reopening an empty picker
+      const stateFile2 = join(dir, "state2.sh");
+      let calls2 = 0;
+      const rc2 = cmdSessionsPick(["--state-file", stateFile2], {
+        hasFzf: () => true,
+        isTTY: true,
+        cacheDir,
+        checkLeases: (ids) => new Map(ids.map((id) => [id, "free" as const])),
+        confirmDelete: () => true,
+        runFzf: () => {
+          calls2++;
+          return { code: 0, stdout: `\nctrl-d\n${f3}\tGamma\n`, stderr: "" };
+        },
+      });
+      expect(rc2).toBe(0);
+      expect(calls2).toBe(1);
+      expect(existsSync(f3)).toBe(false);
+      const stateText2 = readFileSync(stateFile2, "utf8");
+      expect(stateText2).toContain("OMP_ZSH_ACTION='deleted'");
+      expect(stateText2).toContain("OMP_ZSH_DELETED_COUNT='1'");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readConfigModelRole reads plan/smol/default roles with project-over-global precedence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-roles-"));
+    try {
+      const agentDir = join(dir, "agent");
+      const projectDir = join(dir, "project");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(projectDir, ".omp"), { recursive: true });
+
+      writeFileSync(
+        join(agentDir, "config.yml"),
+        "modelRoles:\n  default: openai/gpt-5.2:medium\n  plan: anthropic/claude-opus-4-6:high\n  smol: openai/gpt-5-mini\n",
+      );
+      writeFileSync(
+        join(projectDir, ".omp", "config.yml"),
+        "modelRoles:\n  plan: google/gemini-4-neon:xhigh\n",
+      );
+
+      expect(readConfigModelRoleFromFile(join(agentDir, "config.yml"), "plan")).toBe("anthropic/claude-opus-4-6:high");
+      expect(readConfigModelRole("plan", projectDir, agentDir)).toBe("google/gemini-4-neon:xhigh");
+      expect(readConfigModelRole("smol", projectDir, agentDir)).toBe("openai/gpt-5-mini");
+      expect(readConfigModelRole("default", projectDir, agentDir)).toBe("openai/gpt-5.2:medium");
+      expect(readConfigModelRole("nonexistent", projectDir, agentDir)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("runner parseArgs and buildRunnerOmpCmd forward --prewalk and --plan-yolo flags", () => {
+    const a1 = parseRunnerArgs(["--prewalk", "--prewalk-into", "@smol", "--", "refactor auth"]);
+    expect(a1.prewalk).toBe(true);
+    expect(a1.prewalkInto).toBe("@smol");
+    expect(a1.prompt).toBe("refactor auth");
+    expect(buildRunnerOmpCmd(a1, {})).toEqual(["omp", "--mode", "rpc", "--prewalk-into", "@smol"]);
+
+    const a2 = parseRunnerArgs(["--plan-yolo", "--plan-yolo-into", "openai/gpt-5-mini", "--model", "anthropic/claude-opus:high", "--", "build feature"]);
+    expect(a2.planYolo).toBe(true);
+    expect(a2.planYoloInto).toBe("openai/gpt-5-mini");
+    expect(buildRunnerOmpCmd(a2, {})).toEqual([
+      "omp",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus",
+      "--thinking",
+      "high",
+      "--plan-yolo",
+      "--plan-yolo-into",
+      "openai/gpt-5-mini",
+    ]);
   });
 });

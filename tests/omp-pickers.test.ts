@@ -29,6 +29,7 @@ import {
   parsePluginListJson,
   parseSkillListJson,
   parseSshListJson,
+  resolveDirectoryPickerOutput,
   resolveUserPath,
   saveModelPresetToConfig,
 } from "../src/omp-pickers.ts";
@@ -548,6 +549,50 @@ describe("local skills & extensions discovery", () => {
       expect(res.status).toBe(0);
       expect(res.stdout).toContain("search");
       expect(res.stdout).not.toContain("deploy");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("findCandidateDirs includes parent dir and resolveDirectoryPickerOutput accepts any typed path or ctrl-p", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-move-pick-"));
+    try {
+      const home = join(root, "home");
+      const ws = join(home, "workspace");
+      const projA = join(ws, "proj-a");
+      const projB = join(ws, "proj-b");
+      const other = join(home, "other-dir");
+      mkdirSync(join(projA, "src"), { recursive: true });
+      mkdirSync(projB, { recursive: true });
+      mkdirSync(other, { recursive: true });
+
+      const candidates = findCandidateDirs(projA, home);
+      expect(candidates).toContain(ws); // parent dir
+      expect(candidates).toContain(projB); // sibling dir
+      expect(candidates).toContain(join(projA, "src")); // child dir
+
+      const entries = candidates.map((path) => ({ path }));
+
+      // Explicit ~/other-dir wins even if fzf also had a fuzzy-highlighted line
+      expect(
+        resolveDirectoryPickerOutput(`~/other-dir\n\n0\t${projB}\n`, entries, projA, home),
+      ).toEqual({ kind: "picked", path: other });
+
+      // Explicit relative ../proj-b resolves to existing directory
+      expect(
+        resolveDirectoryPickerOutput("../proj-b\n\n", entries, projA, home),
+      ).toEqual({ kind: "picked", path: projB });
+
+      // Fuzzy-picked candidate index works normally
+      const idx = entries.findIndex((e) => e.path === projB);
+      expect(
+        resolveDirectoryPickerOutput(`proj-b\n\n${idx}\t${projB}\n`, entries, projA, home),
+      ).toEqual({ kind: "picked", path: projB });
+
+      // Ctrl-P signals custom path prompt
+      expect(
+        resolveDirectoryPickerOutput("\nctrl-p\n", entries, projA, home),
+      ).toEqual({ kind: "custom" });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

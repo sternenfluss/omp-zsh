@@ -2,7 +2,7 @@
 
 All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 
-- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). The `:/` form (`:/model`, `:/sessions`) is accepted as an alias for every meta-command.
+- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). *(Deprecation notice: the `:/` alias form such as `:/model` or `:/sessions` is deprecated as of `v0.8.0` and will be removed in `v1.0.0`—use `:<cmd>` instead. Every `:/` form is covered by `:<cmd>` or single-symbol shortcuts; `: /<cmd>` with a space remains unchanged for `omp` prompt-expanding slash commands.)*
 - **Single-symbol shortcuts** (`:>` goal, `:;` btw, `:?` suggest, `:+` tui, `:!` run) accept their argument/prompt with or without a space after the symbol (e.g. `:>Example goal.` or `:> Example goal.`, `:?list large files` or `:? list large files`, `:;what is this?`, `:+fix tests`).
 - **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
 - **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
@@ -15,6 +15,8 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
 | `:ask <prompt>` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`) without modifying files or executing mutating commands. |
+| `:plan [-m <model>] <prompt>` | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` when configured; automatically restores your prior coding model on `:ok` or the next non-plan prompt. |
+| `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
 | `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
 | `:edit [initial]` *(alias `:ed`)* | Open `${VISUAL:-${EDITOR:-vi}}` on a temporary Markdown buffer (pre-filled with `[initial]` if given) and place `: <content>` onto the Zsh prompt buffer. |
 | `:retry` *(alias `:r`)* | Retry the last failed turn on the active session (streams Markdown and interactive approvals through `src/runner.ts`). |
@@ -40,7 +42,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `:test [cmd]` | Run a test command locally and stream its combined stdout and stderr. |
 | `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
-| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>`, `:! <cmd>`, and `:/!<cmd>`. |
+| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>` (`:/!<cmd>` is deprecated and will be removed in `v1.0.0`). |
 
 For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/local-cmd.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
 
@@ -94,12 +96,13 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:tree [-a\|-e\|-c\|-y] [list\|id]` | — | Interactive git-graph `fzf` browser across the active session's full lineage family (`parentSession` forks/rewinds + deleted-ancestor stitching via shared entry IDs + in-session branches) with stable per-lane colors, capped nesting depth, and collapsed linear runs. `-a`/`--all` includes raw `toolResult`/metadata entries; `-e`/`--expanded` expands all runs; `-c`/`--current` scopes to the current session; `-y`/`--yes` skips confirmation prompts. Selecting a non-tip node in *another* session prompts (`[n]` move leaf in-place / `[a]` attach tip / `[f]` rewind into new session / cancel); `^F` confirms before creating a new session. |
 | `:branch [-i\|-y] [list\|#N\|id]` | `:rewind` | Rewind to a previous user message via `fzf` (`Enter`: rewind in a new session leaving current unchanged — prompts `[y/N]` unless `-y`/`--yes`, preloads prompt into ZLE; `Ctrl-I` / `-i` / `--in-place`: rewind in-place keeping the old branch in `:tree`; `Ctrl-O`: `:tree`) |
 | `:new` | `:reset` | Detach the current shell session so the next `: <prompt>` starts a fresh session (preserves shell command ring buffer) |
-| `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and refuses live sessions unless `-f`/`--force` is passed. `-y`/`--yes` skips confirmation. |
+| `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/multi-picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and skips/refuses live sessions unless `-f`/`--force` is passed. Prompts with delete count unless `-y`/`--yes` is passed. |
 
 ### `:sessions` `fzf` Keybindings
 - `Enter` — attach session to current shell
+- `Tab` / `Shift-Tab` — mark/unmark multiple sessions for batch delete
 - `Ctrl-O` — attach session and open immediately in `:tui`
-- `Ctrl-D` — delete highlighted session (with lease guard and confirmation)
+- `Ctrl-D` — delete highlighted or marked sessions (batch lease guard + count confirmation, then reopens `:sessions`)
 - `Ctrl-L` — filter to sessions in current working directory
 - `Ctrl-A` — show sessions across all directories
 - `Ctrl-N` — clear current shell session (next `:` starts fresh)
@@ -169,7 +172,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 |---|---|
 | `:todo [subcmd]` | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
 | `:dirs` / `:add-dir [path]` / `:remove-dir [path]` | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
-| `:move [path]` | Move active session to another directory via RPC `/move` (opens `fzf` dir picker if omitted) and `cd` the current shell there |
+| `:move [path]` | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
 | `:fresh` | Reset provider stream state for the active session without changing the local transcript |
 | `:trace` | Print the active session's trace URL in `omp`'s stats dashboard |
 | `:mcp [subcmd]` | Manage MCP servers via one-shot RPC (`/mcp list\|add\|remove\|test\|enable\|disable\|reload\|resources\|prompts`) |
@@ -191,7 +194,16 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:logout [provider]` | Log out a stored provider credential via sessionless RPC (`get_logout_accounts` + `fzf` picker + `logout`) |
 | `:usage [args]` | Show provider usage and rate limits (`omp usage`) |
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
-| `:commit [instructions\|flags]` | Generate commit message and commit (`omp commit`; non-flag text is passed as `-c <instructions>`) |
+| `:git [rev\|ui]` *(alias `:g`)* | Open `omp`'s native fullscreen split-diff, staging sidebar & commit composer (`omp git [rev]`). Subcommands: `:git ui` (panel UI), `:git status`, `:git branch`, `:git stash`. |
+| `:diff [turn\|staged\|stat\|ref]` *(alias `:d`)* | Fast inline colored git diff (`delta`/`less -FRX` auto-paged). `:diff turn` shows only files changed since the last `:`/`:goal` turn (including new untracked files); `::diff [rev]` opens `omp git [rev]`. |
+| `:commit [instructions\|flags\|--amend]` | Generate commit message and commit (`omp commit`; non-flag text passed as `-c <instructions>`; `--amend` runs `git commit --amend`). Records commit SHA for `:undo`. `::commit` opens visual git UI. |
+| `:commit-preview [ctx]` *(alias `:cp`)* | Generate a Conventional Commit message (`-s`/`--staged`, `-a`/`--all`, `-m <model>`) and preload `git commit -m '...'` into your Zsh prompt buffer (`print -z`) for editing before Enter. |
+| `:undo [commit\|turn\|file\|redo]` | Safe rollback with diff stat & `[y/N]` confirm (`-y` skips confirm): soft-resets last `:commit` (warns if pushed), reverts last agent turn (`:undo turn`), or restores one file. Saves pre-undo snapshot so `:undo redo` reverses it. |
+| `:gs` | Compact git status showing branch, ahead/behind, staged/modified/untracked counts, and `*` markers on files modified in the last agent turn. |
+| `:stash [msg\|pop\|apply\|list]` | Quick `git stash push -u` (with optional message) when dirty, `git stash list` when clean, or forwards standard `git stash` subcommands. |
+| `:gb [name\|-c name\|-]` | Git branch list/switcher (`git switch`, distinct from `:branch` conversation rewind). |
+| `:wt [list\|add\|clear]` *(alias `:worktree`)* | Manage linked Git and `omp` `ovnfs` worktrees (`omp worktree`). |
+| `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`, `::undo`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
 | `:info` *(alias `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
 | `:status [list\|filter]` *(alias `:extensions`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
@@ -199,7 +211,7 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 ## ZLE Tab Completion & Terminal Markers
 
-- **`Tab` on `:<prefix>` / `:/<prefix>`:** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions, inserting the chosen command while preserving `:` vs `:/`.
+- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands with descriptions (`:/<prefix>` still works until removal in `v1.0.0`).
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
 - **Non-`:` lines:** Delegates untouched to your pre-existing `^I` widget (e.g. `fzf-completion` or `expand-or-complete`).
 - **`zsh-vi-mode`:** Automatically registers in `zvm_after_init_commands` so `accept-line` and `Tab` bindings survive `zsh-vi-mode` initialization.

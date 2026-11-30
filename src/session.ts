@@ -166,14 +166,16 @@ export function resolveConfigPath(
   return yml;
 }
 
-export function readConfigDefaultModelFromFile(configPath: string): string | null {
-  if (!existsSync(configPath)) return null;
+export function readConfigModelRoleFromFile(configPath: string, role: string): string | null {
+  const cleanRole = role.trim();
+  if (!cleanRole || !existsSync(configPath)) return null;
   let content: string;
   try {
     content = readFileSync(configPath, "utf8");
   } catch {
     return null;
   }
+  const roleRe = new RegExp(`^\\s+${cleanRole.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\s*(.+?)\\s*$`);
   let inModelRoles = false;
   for (const rawLine of content.split(/\r?\n/)) {
     if (/^modelRoles:\s*(?:#.*)?$/.test(rawLine)) {
@@ -184,7 +186,7 @@ export function readConfigDefaultModelFromFile(configPath: string): string | nul
       inModelRoles = false;
     }
     if (inModelRoles) {
-      const m = rawLine.match(/^\s+default:\s*(.+?)\s*$/);
+      const m = rawLine.match(roleRe);
       if (m) {
         const cleaned = m[1]
           .replace(/\s+#.*$/, "")
@@ -197,7 +199,8 @@ export function readConfigDefaultModelFromFile(configPath: string): string | nul
   return null;
 }
 
-export function readConfigDefaultModel(
+export function readConfigModelRole(
+  role: string,
   cwd: string = process.cwd(),
   agentDir: string = getAgentDir(),
 ): string | null {
@@ -208,10 +211,21 @@ export function readConfigDefaultModel(
     join(agentDir, "config.yaml"),
   ];
   for (const path of candidates) {
-    const found = readConfigDefaultModelFromFile(path);
+    const found = readConfigModelRoleFromFile(path, role);
     if (found) return found;
   }
   return null;
+}
+
+export function readConfigDefaultModelFromFile(configPath: string): string | null {
+  return readConfigModelRoleFromFile(configPath, "default");
+}
+
+export function readConfigDefaultModel(
+  cwd: string = process.cwd(),
+  agentDir: string = getAgentDir(),
+): string | null {
+  return readConfigModelRole("default", cwd, agentDir);
 }
 
 function formatYamlScalar(value: string): string {
@@ -1009,26 +1023,38 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
 export type LeaseStatus = "free" | "held" | "unknown";
 export type LeaseChecker = (sessionId: string) => LeaseStatus;
 
-export function checkSessionLease(sessionId: string): LeaseStatus {
-  const id = sessionId.trim();
-  if (!id) return "free";
+export function checkSessionLeases(sessionIds: string[]): Map<string, LeaseStatus> {
+  const result = new Map<string, LeaseStatus>();
+  const uniqueIds = Array.from(new Set(sessionIds.map((s) => s.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
   try {
-    const res = spawnSync("omp", ["session", "lease", "--json", "--", id], {
+    const res = spawnSync("omp", ["session", "lease", "--json", "--", ...uniqueIds], {
       encoding: "utf8",
       timeout: 5000,
     });
     if (res.status !== 0 || typeof res.stdout !== "string" || !res.stdout.trim()) {
-      return "unknown";
+      for (const id of uniqueIds) result.set(id, "unknown");
+      return result;
     }
     const parsed = JSON.parse(res.stdout) as { held?: unknown; unknown?: unknown };
-    const held = Array.isArray(parsed.held) ? parsed.held : [];
-    const unknown = Array.isArray(parsed.unknown) ? parsed.unknown : [];
-    if (held.includes(id)) return "held";
-    if (unknown.includes(id)) return "unknown";
-    return "free";
+    const held = new Set(Array.isArray(parsed.held) ? parsed.held.map(String) : []);
+    const unknown = new Set(Array.isArray(parsed.unknown) ? parsed.unknown.map(String) : []);
+    for (const id of uniqueIds) {
+      if (held.has(id)) result.set(id, "held");
+      else if (unknown.has(id)) result.set(id, "unknown");
+      else result.set(id, "free");
+    }
+    return result;
   } catch {
-    return "unknown";
+    for (const id of uniqueIds) result.set(id, "unknown");
+    return result;
   }
+}
+
+export function checkSessionLease(sessionId: string): LeaseStatus {
+  const id = sessionId.trim();
+  if (!id) return "free";
+  return checkSessionLeases([id]).get(id) ?? "unknown";
 }
 
 export interface SessionRelatedPaths {
