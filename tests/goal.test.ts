@@ -473,7 +473,7 @@ _omp_zsh_dispatch ":session info"
     expect(run2.stdout.toString()).not.toContain("goal:");
   });
 
-  test("symbol aliases (:>, :;, :?, :+) work with or without whitespace and with :/ prefix", () => {
+  test("symbol aliases (:>, :;, :?, :+) work with or without whitespace, while :/ commands are rejected and : /<cmd> prompts still pass through", () => {
     const dir = makeTempDir("omp-zsh-sym-alias-");
     const logFile = join(dir, "dispatch.log");
     const pluginPath = resolve(import.meta.dir, "../omp-zsh.plugin.zsh");
@@ -494,55 +494,57 @@ _omp_zsh_run_omp_interactive() {
 }
 _omp_zsh_dispatch ":>Example goal."
 _omp_zsh_dispatch ":> Example goal."
-_omp_zsh_dispatch ":/>--budget 50k Example goal."
 _omp_zsh_dispatch ":;what's the diff?"
 _omp_zsh_dispatch ":; + follow up"
-_omp_zsh_dispatch ":/;list"
 _omp_zsh_dispatch ":?list large files"
 _omp_zsh_dispatch ":? list large files"
-_omp_zsh_dispatch ":/?disk usage"
 _omp_zsh_dispatch ":+"
 _omp_zsh_dispatch ":+fix the build"
 _omp_zsh_dispatch ":+ fix the build"
-_omp_zsh_dispatch ":/+check @src/goal.ts"
 _omp_zsh_dispatch ":tui review this"
+_omp_zsh_dispatch ": /review HEAD~1"
+_omp_zsh_dispatch ":/model"
+print -r -- "RC_SLASH_MODEL=$?"
+_omp_zsh_dispatch ":/>Example goal."
+print -r -- "RC_SLASH_GOAL=$?"
 `;
     const res = Bun.spawnSync(["zsh", "-fc", script], { stdout: "pipe", stderr: "pipe" });
     expect(res.exitCode).toBe(0);
-    expect(res.stderr.toString()).toContain("Deprecated: ':/>' will be removed in v1.0.0; use ':>' instead.");
+    expect(res.stdout.toString()).toContain("RC_SLASH_MODEL=1");
+    expect(res.stdout.toString()).toContain("RC_SLASH_GOAL=1");
+    expect(res.stderr.toString()).toContain("Unknown omp-zsh command: :/model");
+    expect(res.stderr.toString()).toContain("use ':model'");
+    expect(res.stderr.toString()).toContain("': /model'");
     const lines = readFileSync(logFile, "utf8").trim().split("\n");
-    expect(lines).toHaveLength(14);
+    expect(lines).toHaveLength(11);
 
-    // :> / :/> -> src/goal.ts
+    // :> -> src/goal.ts
     expect(lines[0]).toContain("src/goal.ts");
     expect(lines[0]).toEndWith("-- Example goal.");
     expect(lines[1]).toContain("src/goal.ts");
     expect(lines[1]).toEndWith("-- Example goal.");
-    expect(lines[2]).toContain("src/goal.ts");
-    expect(lines[2]).toEndWith("-- --budget 50k Example goal.");
 
-    // :; / :/; -> src/rpc-cmd.ts btw (apostrophe preserved!)
+    // :; -> src/rpc-cmd.ts btw (apostrophe preserved!)
+    expect(lines[2]).toContain("src/rpc-cmd.ts btw");
+    expect(lines[2]).toEndWith("-- what's the diff?");
     expect(lines[3]).toContain("src/rpc-cmd.ts btw");
-    expect(lines[3]).toEndWith("-- what's the diff?");
-    expect(lines[4]).toContain("src/rpc-cmd.ts btw");
-    expect(lines[4]).toEndWith("-- + follow up");
-    expect(lines[5]).toContain("src/rpc-cmd.ts btw");
-    expect(lines[5]).toEndWith("-- list");
+    expect(lines[3]).toEndWith("-- + follow up");
 
-    // :? / :/? -> src/suggest.ts
-    expect(lines[6]).toContain("src/suggest.ts");
-    expect(lines[6]).toEndWith("-- list large files");
-    expect(lines[7]).toContain("src/suggest.ts");
-    expect(lines[7]).toEndWith("-- list large files");
-    expect(lines[8]).toContain("src/suggest.ts");
-    expect(lines[8]).toEndWith("-- disk usage");
+    // :? -> src/suggest.ts
+    expect(lines[4]).toContain("src/suggest.ts");
+    expect(lines[4]).toEndWith("-- list large files");
+    expect(lines[5]).toContain("src/suggest.ts");
+    expect(lines[5]).toEndWith("-- list large files");
 
-    // :+ / :/+ / :tui -> _omp_zsh_run_omp_interactive (with `-- <prompt>` only when prompt given)
-    expect(lines[9]).toBe("TUI:1 --resume sess-sym-1");
-    expect(lines[10]).toBe("TUI:1 --resume sess-sym-1 -- fix the build");
-    expect(lines[11]).toBe("TUI:1 --resume sess-sym-1 -- fix the build");
-    expect(lines[12]).toBe("TUI:1 --resume sess-sym-1 -- check @src/goal.ts");
-    expect(lines[13]).toBe("TUI:1 --resume sess-sym-1 -- review this");
+    // :+ / :tui -> _omp_zsh_run_omp_interactive
+    expect(lines[6]).toBe("TUI:1 --resume sess-sym-1");
+    expect(lines[7]).toBe("TUI:1 --resume sess-sym-1 -- fix the build");
+    expect(lines[8]).toBe("TUI:1 --resume sess-sym-1 -- fix the build");
+    expect(lines[9]).toBe("TUI:1 --resume sess-sym-1 -- review this");
+
+    // : /<cmd> (with space) -> prompt expansion preserved
+    expect(lines[10]).toContain("src/runner.ts");
+    expect(lines[10]).toEndWith("-- /review HEAD~1");
   });
 
   test("syntax highlighter highlights symbol shortcuts with and without whitespace", () => {
@@ -584,7 +586,7 @@ check_hl ":+@src/a.ts fix"
     expect(out[0]).toBe(":>Example goal. => 0 1 PREFIX, 1 2 CMD, 2 9 ARG, 10 15 ARG");
     expect(out[1]).toBe(":>status => 0 1 PREFIX, 1 2 CMD, 2 8 SUB");
     expect(out[2]).toBe(":>--budget 50k fix => 0 1 PREFIX, 1 2 CMD, 2 10 FLAG, 11 14 ARG, 15 18 ARG");
-    expect(out[3]).toBe(":/>Example => 0 1 PREFIX, 1 3 CMD, 3 10 ARG");
+    expect(out[3]).toBe(":/>Example => 0 1 PREFIX, 1 10 UNK");
     expect(out[4]).toBe(":;what is X? => 0 1 PREFIX, 1 2 CMD, 2 6 ARG, 7 9 ARG, 10 12 ARG");
     expect(out[5]).toBe(":;list => 0 1 PREFIX, 1 2 CMD, 2 6 SUB");
     expect(out[6]).toBe(":?list files => 0 1 PREFIX, 1 2 CMD, 2 12 PROMPT");

@@ -28,11 +28,11 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 0.10.1`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 1.0.0`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 0.10.1)
+omp-zsh update            # update in place (--check, --version 1.0.0)
 omp-zsh uninstall         # clean removal
 ```
 
@@ -56,7 +56,7 @@ omp-zsh uninstall         # clean removal
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
-Use `:<cmd>` for meta-commands (the legacy `:/<cmd>` alias is **deprecated** and will be removed in `v1.0.0`; `: /<cmd>` with a space remains supported for `omp` prompt-expanding slash commands). Single-symbol shortcuts (`:>`, `:;`, `:?`, `:+`, `:!`) accept text with or without a space, and `::<git-cmd>` opens visual Git UIs. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
+Use `:<cmd>` for meta-commands and `: /<cmd>` (with a space) for `omp` prompt-expanding slash commands. Single-symbol shortcuts (`:>`, `:;`, `:?`, `:+`, `:!`) accept text with or without a space, and `::<git-cmd>` opens visual Git UIs. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
 
 ## Development
 ```sh

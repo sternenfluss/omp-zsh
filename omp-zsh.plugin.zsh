@@ -187,7 +187,7 @@ _omp_zsh_print_help() {
   for cmd desc in "${entries[@]}"; do
     printf '  %-*s  %s\n' "$max_w" "$cmd" "$desc"
   done
-  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. :/cmd aliases are deprecated (use :cmd; removed in v1.0.0). Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Use ": /<cmd>" (with a space) for omp slash prompts. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -1338,24 +1338,21 @@ _omp_zsh_dispatch() {
   local raw="$1"
   local body="${raw#:}"
 
-  # Meta-commands come directly after `:` (`:new`, `:model`; `:/new` alias also supported).
+  # Meta-commands come directly after `:` (`:new`, `:model`).
   # Chat prompts start with at least one space after `:` (`: explain this`, `: /review`).
   if [[ -n "$body" && "$body" != [[:space:]]* ]]; then
-    local cmd_body="${body#/}" raw_cmd arg
-    case "${cmd_body[1]}" in
+    local raw_cmd arg
+    case "${body[1]}" in
       '!'|'>'|';'|'?'|'+')
-        raw_cmd="${cmd_body[1]}"
-        arg="${cmd_body[2,-1]}"
+        raw_cmd="${body[1]}"
+        arg="${body[2,-1]}"
         ;;
       *)
         raw_cmd="${body%%[[:space:]]*}"
         arg="${body#"$raw_cmd"}"
         ;;
     esac
-    local cmd="${raw_cmd#/}"
-    if [[ "$body" == /* ]]; then
-      print -u2 -r -- $'\e[2;33m'"Deprecated: ':/${cmd}' will be removed in v1.0.0; use ':${cmd}' instead."$'\e[0m'
-    fi
+    local cmd="$raw_cmd"
     arg="${arg#"${arg%%[![:space:]]*}"}"
     if [[ "$cmd" != (run|'!'|test|lint) ]]; then
       arg="${arg%"${arg##*[![:space:]]}"}"
@@ -2820,6 +2817,10 @@ _omp_zsh_dispatch() {
         return 0
         ;;
       *)
+        if [[ "$raw_cmd" == /* ]]; then
+          _omp_zsh_err "Unknown omp-zsh command: :${raw_cmd} (use ':${raw_cmd#/}' for omp-zsh commands, or ': ${raw_cmd}' for omp slash prompts)"
+          return 1
+        fi
         _omp_zsh_run_oneshot_agent "$cmd" "$arg"
         rc=$?
         if (( rc != 2 )); then
@@ -3102,27 +3103,23 @@ _omp_zsh_complete_widget() {
   fi
 
   local _omp_lb_body="${LBUFFER#:}"
-  local _omp_lb_nob="${_omp_lb_body#/}"
   local _omp_sym_rest=""
-  if [[ "${_omp_lb_nob[1]}" == ('!'|'>'|';'|'?'|'+') && ${#_omp_lb_nob} -gt 1 ]]; then
-    _omp_sym_rest="${_omp_lb_nob[2,-1]}"
+  if [[ "${_omp_lb_body[1]}" == ('!'|'>'|';'|'?'|'+') && ${#_omp_lb_body} -gt 1 ]]; then
+    _omp_sym_rest="${_omp_lb_body[2,-1]}"
   fi
 
-  # Case 1: command completion (`:<prefix>` or `:/<prefix>`, no whitespace and no symbol body yet)
+  # Case 1: command completion (`:<prefix>` or `::<prefix>`, no whitespace and no symbol body yet)
   if [[ "$LBUFFER" != *[[:space:]]* && -z "$_omp_sym_rest" ]]; then
     if (( $+commands[fzf] )); then
       local prefix="${LBUFFER#:}"
-      local slash=""
+      local ui_prefix=""
       local list_fn="_omp_zsh_complete_commands_list"
       local fzf_prompt="omp-zsh> "
       if [[ "$prefix" == :* ]]; then
-        slash=":"
+        ui_prefix=":"
         prefix="${prefix#:}"
         list_fn="_omp_zsh_complete_ui_commands_list"
         fzf_prompt="omp-zsh ui> "
-      elif [[ "$prefix" == /* ]]; then
-        slash="/"
-        prefix="${prefix#/}"
       fi
       local selection chosen
       selection=$("$list_fn" | fzf \
@@ -3142,10 +3139,10 @@ _omp_zsh_complete_widget() {
         else
           case "$chosen" in
             new|tui|fork|status|help|doctor|context|tools|retry|gs)
-              LBUFFER=":${slash}${chosen}"
+              LBUFFER=":${ui_prefix}${chosen}"
               ;;
             *)
-              LBUFFER=":${slash}${chosen} "
+              LBUFFER=":${ui_prefix}${chosen} "
               ;;
           esac
         fi
@@ -3470,7 +3467,7 @@ if (( ${zvm_after_init_commands[(Ie)_omp_zsh_bind_widgets]} == 0 )); then
 fi
 
 # ---------------------------------------------------------------------------
-# Custom zsh-syntax-highlighting rules for `: <prompt>` and `:<cmd>` / `:/<cmd>`
+# Custom zsh-syntax-highlighting rules for `: <prompt>` and `:<cmd>`
 # ---------------------------------------------------------------------------
 typeset -gA ZSH_HIGHLIGHT_STYLES
 : ${ZSH_HIGHLIGHT_STYLES[omp-prefix]:=fg=cyan,bold}
@@ -3565,7 +3562,7 @@ _omp_zsh_highlight_paint() {
   local -i i j tok_start tok_end arg_idx colon_pos run_options=1
   local cmd norm_cmd token base effort ch
 
-  # 1. Meta-commands (`:<cmd>`, `:/<cmd>`, or `::<git-ui-cmd>`, no space after `:`)
+  # 1. Meta-commands (`:<cmd>` or `::<git-ui-cmd>`, no space after `:`)
   if [[ "${buf[2]}" != [[:space:]] ]]; then
     if [[ "${buf[2]}" == ':' ]]; then
       _omp_zsh_hl_add 1 2 omp-prefix
@@ -3586,7 +3583,6 @@ _omp_zsh_highlight_paint() {
       fi
     else
       i=2
-      [[ "${buf[i]}" == '/' ]] && (( i++ ))
       if [[ "${buf[i]}" == ('!'|'>'|';'|'?'|'+') ]]; then
         (( i++ ))
       else
@@ -3596,7 +3592,7 @@ _omp_zsh_highlight_paint() {
       fi
       # Command covers 1-based [2, i-1] -> 0-based [1, i-1)
       cmd="${buf[2,i-1]}"
-      norm_cmd="${cmd#/}"
+      norm_cmd="$cmd"
       case "$norm_cmd" in
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command

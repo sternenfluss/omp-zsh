@@ -271,7 +271,7 @@ function formatStateModel(data: Record<string, unknown>): string | undefined {
 async function run(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
 
-  // Helper mode for `:/resume <id-prefix>`
+  // Helper mode for `:resume <id-prefix>`
   if (args.resolveSession) {
     const file = findSessionFile(args.resolveSession);
     if (!file) {
