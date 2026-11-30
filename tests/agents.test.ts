@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import {
   compileAgentRunnerArgs,
   discoverAgents,
+  discoverCustomCommands,
   discoverPersistedSubagents,
   findAgentByName,
   formatAgentPreview,
@@ -17,6 +18,7 @@ import {
   scaffoldAgentFile,
   updateTaskAgentOverride,
 } from "../src/agents.ts";
+import { extractPromptImages } from "../src/rpc-ui.ts";
 import { buildRunnerOmpCmd, parseArgs } from "../src/runner.ts";
 
 const tempDirs: string[] = [];
@@ -520,5 +522,249 @@ check_hl ":agents ui"
     expect(runs[2]).toContain("--model openai/gpt-5.2");
     expect(runs[2]).not.toContain("--tools read,edit,write");
     expect(runs[2]).toEndWith("-- implement feature");
+  });
+
+  test("extractPromptImages handles quoted paths with spaces (@\"...\" and @'...')", () => {
+    const dir = makeTempDir("omp-zsh-paste-img-");
+    const img = join(dir, "my screenshot 1.png");
+    writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    const dq = extractPromptImages(`explain @"${img}" please`, dir);
+    expect(dq.images).toHaveLength(1);
+    expect(dq.images[0].mimeType).toBe("image/png");
+    expect(dq.message).toBe(`explain [image: ${img}] please`);
+
+    const sq = extractPromptImages(`explain @'${img}' please`, dir);
+    expect(sq.images).toHaveLength(1);
+    expect(sq.message).toBe(`explain [image: ${img}] please`);
+  });
+
+  test("discoverCustomCommands discovers .omp/commands/*.md with project precedence over user", () => {
+    const dir = makeTempDir("omp-zsh-custom-cmds-");
+    const repo = join(dir, "repo");
+    const agentDir = join(dir, "agent");
+    mkdirSync(join(repo, ".omp", "commands"), { recursive: true });
+    mkdirSync(join(agentDir, "commands"), { recursive: true });
+
+    writeFileSync(
+      join(agentDir, "commands", "deploy.md"),
+      "---\ndescription: Global deploy helper\n---\nDeploy globally.\n",
+    );
+    writeFileSync(
+      join(agentDir, "commands", "notes.md"),
+      "# Summarize release notes\nBody text.\n",
+    );
+    writeFileSync(
+      join(repo, ".omp", "commands", "deploy.md"),
+      "---\ndescription: Project-specific deploy\n---\nDeploy repo.\n",
+    );
+
+    const cmds = discoverCustomCommands(repo, agentDir);
+    expect(cmds.map((c) => `${c.name}:${c.source}:${c.description}`)).toEqual([
+      "deploy:project:Project-specific deploy",
+      "notes:user:Summarize release notes",
+    ]);
+  });
+
+  test("session-copy supports transcript (post-/clear) and all (full session)", () => {
+    const dir = makeTempDir("omp-zsh-copy-all-");
+    const sessFile = join(dir, "sess.jsonl");
+    const fakeBin = join(dir, "bin");
+    const clipOut = join(dir, "clipboard.txt");
+    mkdirSync(fakeBin, { recursive: true });
+    for (const tool of ["clip.exe", "xclip", "wl-copy", "pbcopy", "xsel"]) {
+      writeFileSync(join(fakeBin, tool), `#!/bin/sh\ncat > ${JSON.stringify(clipOut)}\n`, { mode: 0o755 });
+    }
+
+    writeFileSync(
+      sessFile,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "cp-1", cwd: dir }),
+        JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: [{ type: "text", text: "old question" }] } }),
+        JSON.stringify({ type: "message", id: "m2", parentId: "m1", message: { role: "assistant", content: [{ type: "text", text: "old answer" }] } }),
+        JSON.stringify({ type: "reset_boundary", id: "r1", parentId: "m2" }),
+        JSON.stringify({ type: "message", id: "m3", parentId: "r1", message: { role: "user", content: [{ type: "text", text: "new question" }] } }),
+        JSON.stringify({ type: "message", id: "m4", parentId: "m3", message: { role: "assistant", content: [{ type: "text", text: "new answer" }] } }),
+      ].join("\n") + "\n",
+    );
+
+    const cliPath = resolve(import.meta.dir, "../src/cli.ts");
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}`, WSL_DISTRO_NAME: "" };
+
+    const r1 = Bun.spawnSync(["bun", cliPath, "session-copy", "--active-file", sessFile, "--", "transcript"], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r1.exitCode).toBe(0);
+    const copied1 = readFileSync(clipOut, "utf8");
+    expect(copied1).toContain("new question");
+    expect(copied1).toContain("new answer");
+    expect(copied1).not.toContain("old answer");
+
+    const r2 = Bun.spawnSync(["bun", cliPath, "session-copy", "--active-file", sessFile, "--", "all"], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r2.exitCode).toBe(0);
+    const copied2 = readFileSync(clipOut, "utf8");
+    expect(copied2).toContain("old answer");
+    expect(copied2).toContain("new answer");
+  });
+
+  test("Zsh Backlog §1: :new <prompt>, bare :<agent> sticky switch, :c - / :sessions - toggle, bracketed-paste @file, and highlighting", () => {
+    const dir = makeTempDir("omp-zsh-sec1-");
+    const repoDir = join(dir, "repo");
+    const agentDir = join(dir, "agent-dir");
+    const sessDir = join(agentDir, "sessions", "--test--");
+    const logFile = join(dir, "runner.log");
+    mkdirSync(join(repoDir, ".omp", "agents"), { recursive: true });
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    mkdirSync(sessDir, { recursive: true });
+    writeFileSync(join(repoDir, "src", "app.ts"), "export const x = 1;\n");
+    writeFileSync(join(repoDir, "my shot.png"), "fake-png");
+    writeFileSync(join(agentDir, "config.yml"), "modelRoles:\n  default: openai/gpt-5.2\n");
+    writeFileSync(
+      join(repoDir, ".omp", "agents", "writer.md"),
+      "---\nname: writer\ndescription: Docs writer\nmode: primary\nbadge: \"✍\"\n---\nWrite docs.\n",
+    );
+
+    const s1 = join(sessDir, "2026-11-30_sess1111.jsonl");
+    const s2 = join(sessDir, "2026-11-30_sess2222.jsonl");
+    writeFileSync(
+      s1,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "sess1111", cwd: repoDir }),
+        JSON.stringify({ type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "first session" }] } }),
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      s2,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "sess2222", cwd: repoDir }),
+        JSON.stringify({ type: "message", id: "u1", message: { role: "user", content: [{ type: "text", text: "second session" }] } }),
+      ].join("\n") + "\n",
+    );
+
+    const pluginPath = resolve(import.meta.dir, "../omp-zsh.plugin.zsh");
+    const script = `
+export PI_CODING_AGENT_DIR=${JSON.stringify(agentDir)}
+cd ${JSON.stringify(repoDir)}
+source ${JSON.stringify(pluginPath)}
+
+bun() {
+  if [[ "$1" == */src/runner.ts ]]; then
+    print -r -- "RUNNER:$*" >> ${JSON.stringify(logFile)}
+    return 0
+  fi
+  command bun "$@"
+}
+
+_omp_zsh_dispatch ":resume sess1111"
+print -r -- "S_AFTER_R1=\${OMP_ZSH_SESSION_ID}"
+_omp_zsh_dispatch ":resume sess2222"
+print -r -- "S_AFTER_R2=\${OMP_ZSH_SESSION_ID}|PREV=\${OMP_ZSH_PREV_SESSION_ID}"
+_omp_zsh_dispatch ":c -"
+print -r -- "S_AFTER_C_DASH=\${OMP_ZSH_SESSION_ID}|PREV=\${OMP_ZSH_PREV_SESSION_ID}"
+_omp_zsh_dispatch ":sessions -"
+print -r -- "S_AFTER_S_DASH=\${OMP_ZSH_SESSION_ID}|PREV=\${OMP_ZSH_PREV_SESSION_ID}"
+_omp_zsh_dispatch ":new"
+print -r -- "S_AFTER_NEW=\${OMP_ZSH_SESSION_ID}|PREV=\${OMP_ZSH_PREV_SESSION_ID}"
+_omp_zsh_dispatch ":c -"
+print -r -- "S_AFTER_RECOVER=\${OMP_ZSH_SESSION_ID}"
+
+_omp_zsh_dispatch ":new fresh start task"
+print -r -- "S_AFTER_NEW_PROMPT=\${OMP_ZSH_SESSION_ID}|PREV=\${OMP_ZSH_PREV_SESSION_ID}"
+
+_omp_zsh_dispatch ":plan"
+print -r -- "AG_PLAN=\${OMP_ZSH_AGENT}|\${OMP_ZSH_AGENT_BADGE}"
+_omp_zsh_dispatch ":build quick edit"
+print -r -- "AG_STILL_PLAN=\${OMP_ZSH_AGENT}"
+_omp_zsh_dispatch ":ask"
+print -r -- "AG_ASK=\${OMP_ZSH_AGENT}|\${OMP_ZSH_AGENT_BADGE}"
+_omp_zsh_dispatch ":scout"
+print -r -- "AG_SCOUT=\${OMP_ZSH_AGENT}|\${OMP_ZSH_AGENT_BADGE}"
+_omp_zsh_dispatch ":writer"
+print -r -- "AG_WRITER=\${OMP_ZSH_AGENT}|\${OMP_ZSH_AGENT_BADGE}"
+_omp_zsh_dispatch ":build"
+print -r -- "AG_BUILD=\${OMP_ZSH_AGENT}"
+
+print -r -- "PASTE_PLAIN=$(_omp_zsh_format_paste_text "src/app.ts")"
+print -r -- "PASTE_QUOTED=$(_omp_zsh_format_paste_text "'${join(repoDir, "my shot.png")}'")"
+print -r -- "PASTE_FILEURI=$(_omp_zsh_format_paste_text "file://${join(repoDir, "src/app.ts")}")"
+print -r -- "PASTE_PROSE=$(_omp_zsh_format_paste_text "hello world not a file")"
+print -r -- "PASTE_URL=$(_omp_zsh_format_paste_text "https://example.com/a/b")"
+print -r -- "PASTE_CODE=$(_omp_zsh_format_paste_text $'const a = 1;\\nconst b = 2;')"
+print -r -- "PASTE_MULTIPATH=$(_omp_zsh_format_paste_text $'src/app.ts\\nmy shot.png')"
+
+typeset -gA ZSH_HIGHLIGHT_STYLES=(
+  omp-prefix PREFIX
+  omp-command CMD
+  omp-agent AGENT
+  omp-command-unknown UNK
+  omp-subcommand SUB
+  omp-flag FLAG
+  omp-arg ARG
+  omp-prompt PROMPT
+  omp-file-ref FILE
+  omp-inline-code CODE
+  omp-model MODEL
+)
+check_hl() {
+  BUFFER="$1"
+  region_highlight=()
+  _omp_zsh_highlight_paint
+  local -a cleaned=("\${region_highlight[@]//, memo=zsh-syntax-highlighting/}")
+  print -r -- "HL:$1 => \${(j:, :)cleaned}"
+}
+check_hl ':new fix @src/app.ts'
+check_hl ':c -'
+check_hl ':sessions -'
+check_hl ':copy transcript'
+check_hl ':copy all'
+check_hl ': check @"my shot.png" ok'
+`;
+
+    const res = Bun.spawnSync(["zsh", "-fc", script], { stdout: "pipe", stderr: "pipe" });
+    expect(res.exitCode).toBe(0);
+    const out = res.stdout.toString();
+
+    expect(out).toContain("S_AFTER_R1=sess1111");
+    expect(out).toContain("S_AFTER_R2=sess2222|PREV=sess1111");
+    expect(out).toContain("S_AFTER_C_DASH=sess1111|PREV=sess2222");
+    expect(out).toContain("S_AFTER_S_DASH=sess2222|PREV=sess1111");
+    expect(out).toContain("S_AFTER_NEW=|PREV=sess2222");
+    expect(out).toContain("S_AFTER_RECOVER=sess2222");
+    expect(out).toContain("S_AFTER_NEW_PROMPT=|PREV=sess2222");
+
+    expect(out).toContain("AG_PLAN=plan|📐");
+    expect(out).toContain("AG_STILL_PLAN=plan");
+    expect(out).toContain("AG_ASK=ask|💬");
+    expect(out).toContain("AG_SCOUT=scout|🧭");
+    expect(out).toContain("AG_WRITER=writer|✍");
+    expect(out).toContain("AG_BUILD=");
+
+    expect(out).toContain("PASTE_PLAIN=@src/app.ts");
+    expect(out).toContain(`PASTE_QUOTED=@"${join(repoDir, "my shot.png")}"`);
+    expect(out).toContain(`PASTE_FILEURI=@${join(repoDir, "src/app.ts")}`);
+    expect(out).toContain("PASTE_PROSE=hello world not a file");
+    expect(out).toContain("PASTE_URL=https://example.com/a/b");
+    expect(out).toContain("PASTE_CODE=const a = 1;\nconst b = 2;");
+    expect(out).toContain('PASTE_MULTIPATH=@src/app.ts @"my shot.png"');
+
+    expect(out).toContain("HL::new fix @src/app.ts => 0 1 PREFIX, 1 4 CMD, 4 20 PROMPT, 9 20 FILE");
+    expect(out).toContain("HL::c - => 0 1 PREFIX, 1 2 CMD, 3 4 SUB");
+    expect(out).toContain("HL::sessions - => 0 1 PREFIX, 1 9 CMD, 10 11 SUB");
+    expect(out).toContain("HL::copy transcript => 0 1 PREFIX, 1 5 CMD, 6 16 SUB");
+    expect(out).toContain("HL::copy all => 0 1 PREFIX, 1 5 CMD, 6 9 SUB");
+    expect(out).toContain('HL:: check @"my shot.png" ok => 0 1 PREFIX, 1 25 PROMPT, 8 22 FILE');
+
+    const runs = readFileSync(logFile, "utf8").trim().split("\n");
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).not.toContain("--session");
+    expect(runs[0]).toEndWith("-- fresh start task");
+    expect(runs[1]).not.toContain("--tools");
+    expect(runs[1]).toEndWith("-- quick edit");
   });
 });

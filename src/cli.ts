@@ -1430,6 +1430,29 @@ function cmdSessionCopy(argv: string[]): number {
   const active = strFlag(flags, "--active") || "";
   const activeFile = strFlag(flags, "--active-file") || "";
   const kindRaw = (positional[0] || "text").toLowerCase();
+  const file = activeFile && existsSync(activeFile) ? activeFile : active ? findSessionFile(active) : null;
+  if (!file || !existsSync(file)) {
+    process.stderr.write(`${RED}No active session to copy from.${RESET}\n`);
+    return 1;
+  }
+
+  if (kindRaw === "all" || kindRaw === "transcript" || kindRaw === "context") {
+    const includeAll = kindRaw === "all";
+    const transcript = dumpSessionTranscript(file, includeAll).trim();
+    if (!transcript) {
+      process.stderr.write(`${DIM}No messages found in current session to copy.${RESET}\n`);
+      return 1;
+    }
+    const cp = copyToClipboard(transcript);
+    if (!cp.ok) {
+      process.stderr.write(`${RED}${cp.error}${RESET}\n`);
+      return 1;
+    }
+    const label = includeAll ? "full transcript" : "transcript";
+    process.stdout.write(`${DIM}Copied ${label} (${transcript.length} chars) via ${cp.tool}.${RESET}\n`);
+    return 0;
+  }
+
   const validKinds: Record<string, CopyKind> = {
     text: "text",
     reply: "text",
@@ -1442,13 +1465,7 @@ function cmdSessionCopy(argv: string[]): number {
   };
   const kind = validKinds[kindRaw];
   if (!kind) {
-    process.stderr.write(`${RED}Usage: :copy [code|cmd|link|local]${RESET}\n`);
-    return 1;
-  }
-
-  const file = activeFile && existsSync(activeFile) ? activeFile : active ? findSessionFile(active) : null;
-  if (!file || !existsSync(file)) {
-    process.stderr.write(`${RED}No active session to copy from.${RESET}\n`);
+    process.stderr.write(`${RED}Usage: :copy [code|cmd|link|local|transcript|all]${RESET}\n`);
     return 1;
   }
 

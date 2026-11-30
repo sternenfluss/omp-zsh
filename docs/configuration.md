@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.9.1
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.9.2
 # or switch an existing installation:
-omp-zsh update --version 0.9.1
+omp-zsh update --version 0.9.2
 ```
-Environment variables `OMP_ZSH_VERSION=0.9.1` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.9.2` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.9.1
+bun add -g github:sternenfluss/omp-zsh#v0.9.2
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.9.1"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.9.1"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.9.2"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.9.2"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.9.1"
+  # tag = "v0.9.2"
   ```
 - **Local development checkout:**
   ```sh
@@ -151,6 +151,7 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 | `OMP_ZSH_AGENT` | unset (`build`) | Active shell-scoped primary agent managed by `:agent` / `Alt-A`; displayed as a Starship badge when non-default |
 | `OMP_ZSH_AGENT_BADGE` | auto | Optional glyph displayed next to `OMP_ZSH_AGENT` in Starship (auto-derived from agent frontmatter `badge:` or built-in defaults) |
 | `OMP_ZSH_AGENT_CYCLE_KEY` | `^[a` (`Alt-A`) | ZLE keybinding to cycle primary agents (`build → plan → ask → <custom>`); set to `""` to disable |
+| `OMP_ZSH_PASTE_IMAGE_KEY` | `^[v` (`Alt-V`) | ZLE keybinding to paste clipboard images/screenshots/files inline as `@path` (`Ctrl-V` also triggers on `:` lines); set to `""` to disable |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
 ### Execution & Approvals
 | Variable | Default | Description |

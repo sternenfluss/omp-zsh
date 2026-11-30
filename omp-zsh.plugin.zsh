@@ -26,7 +26,10 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_AGENT=""
   export OMP_ZSH_AGENT_BADGE=""
   typeset -g OMP_ZSH_PREV_AGENT=""
+  typeset -g OMP_ZSH_PREV_SESSION_ID=""
+  typeset -g OMP_ZSH_PREV_SESSION_FILE=""
   typeset -ga _OMP_ZSH_AGENT_NAMES=()
+  typeset -ga _OMP_ZSH_PENDING_PASTE_FILES=()
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -34,7 +37,9 @@ fi
 if (( ! ${+_OMP_ZSH_AGENT_NAMES} )); then
   typeset -ga _OMP_ZSH_AGENT_NAMES=()
 fi
-
+if (( ! ${+_OMP_ZSH_PENDING_PASTE_FILES} )); then
+  typeset -ga _OMP_ZSH_PENDING_PASTE_FILES=()
+fi
 # Shell-local terminal command context ring buffer (Tier 1: metadata only).
 # Kept non-exported so each shell maintains its own isolated history & watermarks.
 zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null || true
@@ -61,20 +66,31 @@ _omp_zsh_err() {
   print -u2 -r -- $'\e[31m'"$1"$'\e[0m'
 }
 
+_omp_zsh_remember_prev_session() {
+  local prev_id="$1" prev_file="$2" next_id="$3"
+  if [[ -n "$prev_id" && "$prev_id" != "$next_id" ]]; then
+    OMP_ZSH_PREV_SESSION_ID="$prev_id"
+    OMP_ZSH_PREV_SESSION_FILE="$prev_file"
+  fi
+}
+
 _omp_zsh_reset_session() {
+  local quiet=0
+  [[ "$1" == "--quiet" ]] && quiet=1
+  _omp_zsh_remember_prev_session "$OMP_ZSH_SESSION_ID" "$OMP_ZSH_SESSION_FILE" ""
   export OMP_ZSH_SESSION_ID=""
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_BTW_ID=""
   OMP_ZSH_PLAN_RETURN_MODEL=""
-  _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
+  (( ! quiet )) && _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
 }
 
 _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   print -r -- "  : <prompt>            Send prompt inline (requires a space after ':'; continues in this shell)"
-  print -r -- "  :ask <prompt>         Read-only Q&A mode without modifying files (alias: :sage)"
-  print -r -- "  :plan [-m M] <prompt> Read-only implementation plan using modelRoles.plan (restores model on :ok)"
+  print -r -- "  :ask [prompt]         Read-only Q&A mode (bare :ask switches sticky agent; alias: :sage)"
+  print -r -- "  :plan [-m M] [prompt] Read-only planning turn (bare :plan switches sticky agent; restores model on :ok)"
   print -r -- "  :architect [opts] <p> 2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into M; alias: :arch)"
   print -r -- "  :suggest <desc>       Generate a runnable Zsh command into your buffer (alias: :?[desc])"
   print -r -- "  :edit [draft]         Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
@@ -97,13 +113,13 @@ _omp_zsh_print_help() {
   print -r -- "  :effort [lvl|reset]   Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick)"
   print -r -- "  :fast [on|ultra|off]  Toggle fast/priority service tier (shown in prompt & :info)"
   print -r -- "  :slow [on|off|status] Toggle slow/flex service tier (shown in prompt & :info)"
-  print -r -- "  :sessions [query]     Interactive session picker (Tab mark, Enter attach, Ctrl-O TUI, Ctrl-D delete; aliases: :session, :s)"
+  print -r -- "  :sessions [query|-]   Interactive session picker or '-' previous session (aliases: :session, :s)"
   print -r -- "  :sessions list [q]    List recent sessions (add --cwd for current directory)"
-  print -r -- "  :resume [id|query]    Attach to session by ID prefix, search, or interactive picker"
-  print -r -- "  :continue [--any]     Attach to most recent session in cwd (fallback: global; alias: :c)"
+  print -r -- "  :resume [id|query|-]  Attach to session by ID prefix, search, '-' previous, or picker"
+  print -r -- "  :continue [--any|-]   Attach to most recent session in cwd or '-' previous (alias: :c)"
   print -r -- "  :pin / :unpin [id|q]  Pin or unpin active (or matching) session at top of session lists"
   print -r -- "  :delete [-f] [id|q]   Delete active (or named/picked) session and its artifacts (aliases: :del, :rm)"
-  print -r -- "  :new                  Clear current shell session so the next ':' starts fresh"
+  print -r -- "  :new [prompt]         Clear current shell session (and optionally send prompt immediately)"
   print -r -- "  :clear [-f]           Clear live model context in-place (append reset_boundary, keep session)"
   print -r -- "  :compact [mode] [msg] Compact session context (optional mode: soft|remote|snapcompact|handoff)"
   print -r -- "  :handoff [focus]      Generate a handoff summary for the current session"
@@ -117,7 +133,7 @@ _omp_zsh_print_help() {
   print -r -- "  :todo [subcmd]        Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd"
   print -r -- "  :local [name]         Browse session local:// artifacts via fzf and open in \$EDITOR"
   print -r -- "  :browse [url|query]   Open last or fzf-picked URL from session in browser (alias: :url)"
-  print -r -- "  :copy [kind]          Copy last reply, code, cmd, link, or local artifact to clipboard"
+  print -r -- "  :copy [kind]          Copy reply, code, cmd, link, local artifact, transcript, or all to clipboard"
   print -r -- "  :export [--themes] [p] Export active session to HTML"
   print -r -- "  :share [--gist]       Share active session via encrypted link"
   print -r -- "  :dump [all|anon]      Print Markdown transcript (all includes pre-/clear) or anonymize"
@@ -701,7 +717,7 @@ _omp_zsh_apply_btw_state() {
 _omp_zsh_refresh_agent_names() {
   emulate -L zsh
   setopt localoptions null_glob
-  local -a names=(review scout reviewer security-reviewer)
+  local -a names=(build review scout reviewer security-reviewer)
   local agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}"
   local f stem
   for f in "${agent_dir}/agents/"*.md(N) "${PWD}/.omp/agents/"*.md(N); do
@@ -750,6 +766,58 @@ _omp_zsh_apply_agent_state() {
   esac
 }
 
+_omp_zsh_switch_agent_by_name() {
+  local target_agent="$1"
+  local state_file rc
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-agent.XXXXXX") || return 1
+  bun "${_OMP_ZSH_DIR}/src/agents.ts" switch "$target_agent" \
+    --cwd "$PWD" --active "${OMP_ZSH_AGENT:-}" --prev "${OMP_ZSH_PREV_AGENT:-}" --state-file "$state_file"
+  rc=$?
+  (( rc == 0 )) && _omp_zsh_apply_agent_state "$state_file"
+  rm -f "$state_file"
+  return $rc
+}
+
+_omp_zsh_toggle_prev_session() {
+  if [[ -z "${OMP_ZSH_PREV_SESSION_ID:-}" ]]; then
+    if [[ -o interactive ]] && (( $+commands[fzf] )); then
+      local state_file rc
+      state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+      bun "${_OMP_ZSH_DIR}/src/cli.ts" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
+      rc=$?
+      (( rc == 0 )) && _omp_zsh_apply_session_state "$state_file"
+      rm -f "$state_file"
+      return $rc
+    fi
+    _omp_zsh_dim "No previous session to switch back to."
+    return 1
+  fi
+  if [[ -n "${OMP_ZSH_PREV_SESSION_FILE:-}" && ! -f "$OMP_ZSH_PREV_SESSION_FILE" ]]; then
+    OMP_ZSH_PREV_SESSION_ID=""
+    OMP_ZSH_PREV_SESSION_FILE=""
+    _omp_zsh_err "Previous session was deleted on disk."
+    return 1
+  fi
+  local target_id="$OMP_ZSH_PREV_SESSION_ID"
+  local cur_id="$OMP_ZSH_SESSION_ID"
+  local state_file rc
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+  bun "${_OMP_ZSH_DIR}/src/cli.ts" sessions-resolve \
+    --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" \
+    --state-file "$state_file" -- "$target_id"
+  rc=$?
+  if (( rc == 0 )); then
+    if [[ -z "$cur_id" ]]; then
+      OMP_ZSH_PREV_SESSION_ID=""
+      OMP_ZSH_PREV_SESSION_FILE=""
+    fi
+    _omp_zsh_apply_session_state "$state_file"
+    rc=$?
+  fi
+  rm -f "$state_file"
+  return $rc
+}
+
 _omp_zsh_run_oneshot_agent() {
   local agent_cmd="$1"
   local agent_prompt="$2"
@@ -766,8 +834,8 @@ _omp_zsh_run_oneshot_agent() {
     return 2
   fi
   if [[ -z "$agent_prompt" ]]; then
-    _omp_zsh_err "Usage: :${agent_cmd} <prompt> (or ':agent ${OMP_ZSH_RESOLVED_AGENT}' to switch persistently)"
-    return 1
+    _omp_zsh_switch_agent_by_name "$OMP_ZSH_RESOLVED_AGENT"
+    return $?
   fi
   if [[ -n "$OMP_ZSH_RESOLVED_MODEL" ]]; then
     local prev_model
@@ -783,6 +851,7 @@ _omp_zsh_run_oneshot_agent() {
 _omp_zsh_apply_session_state() {
   local state_file="$1"
   [[ -s "$state_file" ]] || return 0
+  local prev_id="$OMP_ZSH_SESSION_ID" prev_file="$OMP_ZSH_SESSION_FILE"
   local OMP_ZSH_ACTION="" OMP_ZSH_SESSION_TITLE="" OMP_ZSH_SESSION_FALLBACK=""
   local OMP_ZSH_DELETED_ID="" OMP_ZSH_DELETED_TITLE="" OMP_ZSH_DELETED_COUNT=""
   local OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
@@ -793,10 +862,9 @@ _omp_zsh_apply_session_state() {
       _omp_zsh_reset_session
       ;;
     attach)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       export OMP_ZSH_BTW_ID=""
-      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
-      local note=""
       [[ "$OMP_ZSH_SESSION_FALLBACK" == "1" ]] && note=" [latest global]"
       [[ -n "$OMP_ZSH_TREE_MSG" ]] && note="${note} (${OMP_ZSH_TREE_MSG})"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
@@ -806,8 +874,8 @@ _omp_zsh_apply_session_state() {
       fi
       ;;
     fork)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-      export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
         _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
@@ -816,8 +884,8 @@ _omp_zsh_apply_session_state() {
       fi
       ;;
     branch_fork)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-      export OMP_ZSH_BTW_ID=""
       local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
       _omp_zsh_dim "Rewound into new session ${short_id} (${OMP_ZSH_MODEL:-default}; original session unchanged)."
       if [[ -n "$OMP_ZSH_PREFILL" && -o interactive ]]; then
@@ -836,11 +904,13 @@ _omp_zsh_apply_session_state() {
       return $?
       ;;
     tui)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       _omp_zsh_open_tui
       return $?
       ;;
     inherit)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
       if [[ "$OMP_ZSH_SET_OVERRIDE" == "1" ]]; then
         export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
@@ -1180,6 +1250,18 @@ _omp_zsh_run_prompt() {
     rm -f "$ack_file"
   fi
   rm -f "$state_file"
+  if (( ${#_OMP_ZSH_PENDING_PASTE_FILES[@]} > 0 )); then
+    local _pf
+    local -a _remaining_pf=()
+    for _pf in "${_OMP_ZSH_PENDING_PASTE_FILES[@]}"; do
+      if [[ -n "$_pf" && "$prompt" == *"$_pf"* ]]; then
+        rm -f -- "$_pf"
+      elif [[ -n "$_pf" && -f "$_pf" ]]; then
+        _remaining_pf+=("$_pf")
+      fi
+    done
+    _OMP_ZSH_PENDING_PASTE_FILES=("${_remaining_pf[@]}")
+  fi
   return $rc
 }
 
@@ -1276,6 +1358,11 @@ _omp_zsh_dispatch() {
 
     case "$cmd" in
       new|reset)
+        if [[ -n "$arg" ]]; then
+          _omp_zsh_reset_session --quiet
+          _omp_zsh_run_prompt -- "$arg"
+          return $?
+        fi
         _omp_zsh_reset_session
         return 0
         ;;
@@ -1284,6 +1371,10 @@ _omp_zsh_dispatch() {
         return $?
         ;;
       resume)
+        if [[ "$arg" == "-" ]]; then
+          _omp_zsh_toggle_prev_session
+          return $?
+        fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         if [[ -z "$arg" ]]; then
           bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
@@ -1299,12 +1390,15 @@ _omp_zsh_dispatch() {
         return $rc
         ;;
       sessions|session|s)
+        if [[ "$arg" == "-" ]]; then
+          _omp_zsh_toggle_prev_session
+          return $?
+        fi
         local sub="${arg%%[[:space:]]*}"
         local rest="${arg#"$sub"}"
         rest="${rest#"${rest%%[![:space:]]*}"}"
 
         if [[ "$sub" == "list" || "$sub" == "ls" ]]; then
-          local -a list_args=(--active "$OMP_ZSH_SESSION_ID")
           if [[ "$rest" == "--cwd"* ]]; then
             list_args+=(--cwd "$PWD")
             rest="${rest#--cwd}"
@@ -1339,6 +1433,10 @@ _omp_zsh_dispatch() {
         return $rc
         ;;
       continue|c)
+        if [[ "$arg" == "-" ]]; then
+          _omp_zsh_toggle_prev_session
+          return $?
+        fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         local -a cont_args=(--cwd "$PWD" --state-file "$state_file")
         [[ "$arg" == "--any" || "$arg" == "--all" || "$arg" == "-a" ]] && cont_args+=(--any)
@@ -2074,10 +2172,18 @@ _omp_zsh_dispatch() {
         rm -f "$tmp_md"
         return $rc
         ;;
+      build)
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_switch_agent_by_name "build"
+          return $?
+        fi
+        _omp_zsh_run_prompt --no-agent -- "$arg"
+        return $?
+        ;;
       ask|sage)
         if [[ -z "$arg" ]]; then
-          _omp_zsh_err "Usage: :ask <prompt> (alias: :sage)"
-          return 1
+          _omp_zsh_switch_agent_by_name "ask"
+          return $?
         fi
         _omp_zsh_run_prompt --no-agent -- "$arg" \
           --tools "read,grep,glob,find,web_search,lsp" \
@@ -2107,6 +2213,10 @@ _omp_zsh_dispatch() {
           plan_prompt="${pl_pos[*]}"
         fi
         if [[ -z "$plan_prompt" ]]; then
+          if [[ -z "$plan_model_flag" ]]; then
+            _omp_zsh_switch_agent_by_name "plan"
+            return $?
+          fi
           _omp_zsh_err "Usage: :plan [-m <model>] <prompt>"
           return 1
         fi
@@ -2920,9 +3030,15 @@ _omp_zsh_complete_commands_list() {
   while IFS= read -r ag_line; do
     [[ -z "$ag_line" ]] && continue
     ag_name="${ag_line%%$'\t'*}"
-    [[ "$ag_name" == (build|plan|ask|sage) ]] && continue
+    [[ "$ag_name" == (plan|ask|sage) ]] && continue
     print -r -- "$ag_line"
   done < <(bun "${_OMP_ZSH_DIR}/src/agents.ts" list --primary --tsv --cwd "$PWD" 2>/dev/null)
+  # Append custom project/user slash commands (.omp/commands/*.md)
+  local cmd_line
+  while IFS= read -r cmd_line; do
+    [[ -z "$cmd_line" ]] && continue
+    print -r -- "$cmd_line"
+  done < <(bun "${_OMP_ZSH_DIR}/src/agents.ts" commands --tsv --cwd "$PWD" 2>/dev/null)
 }
 _omp_zsh_complete_ui_commands_list() {
   print -r -- $'diff\tOpen omp fullscreen split-diff UI (::d)'
@@ -2979,14 +3095,18 @@ _omp_zsh_complete_widget() {
         --exit-0)
       chosen="${selection%%$'\t'*}"
       if [[ -n "$chosen" ]]; then
-        case "$chosen" in
-          new|tui|fork|status|help|doctor|context|tools|retry|gs)
-            LBUFFER=":${slash}${chosen}"
-            ;;
-          *)
-            LBUFFER=":${slash}${chosen} "
-            ;;
-        esac
+        if [[ "$chosen" == /* ]]; then
+          LBUFFER=": ${chosen} "
+        else
+          case "$chosen" in
+            new|tui|fork|status|help|doctor|context|tools|retry|gs)
+              LBUFFER=":${slash}${chosen}"
+              ;;
+            *)
+              LBUFFER=":${slash}${chosen} "
+              ;;
+          esac
+        fi
       fi
       zle reset-prompt
       return 0
@@ -3053,10 +3173,193 @@ _omp_zsh_cycle_agent_widget() {
     export OMP_ZSH_AGENT="$OMP_ZSH_AGENT_NEXT"
     export OMP_ZSH_AGENT_BADGE
     local label="${OMP_ZSH_AGENT_BADGE:+${OMP_ZSH_AGENT_BADGE} }${OMP_ZSH_AGENT_LABEL:-build}"
-    zle -M "Agent: ${label}"
+    # Call reset-prompt BEFORE zle -M so multi-line Starship prompts do not drift up 1 line per cycle
     zle reset-prompt
+    zle -M "Agent: ${label}"
   fi
   rm -f "$state_file"
+}
+
+_omp_zsh_format_paste_text() {
+  emulate -L zsh
+  setopt localoptions extendedglob
+  local pasted="$1"
+  [[ -z "$pasted" ]] && return 0
+
+  # Normalize one path token (quotes, file:// URI, Windows C:\... -> /mnt/c/..., POSIX escapes)
+  _omp_norm_path() {
+    local raw="$1" unq="$1"
+    if [[ ( "$unq" == '"'*'"' && ${#unq} -ge 2 ) || ( "$unq" == "'"*"'" && ${#unq} -ge 2 ) ]]; then
+      unq="${unq[2,-2]}"
+    fi
+    if [[ "$unq" == file://* ]]; then
+      unq="${unq#file://}"
+      unq="${unq//\%20/ }"
+      [[ "$unq" == /[A-Za-z]:/* ]] && unq="${unq#/}"
+    fi
+    if [[ "$unq" =~ '^([A-Za-z]):[\\/](.*)$' ]]; then
+      local drv="${match[1]:l}"
+      local rest="${match[2]//\\//}"
+      unq="/mnt/${drv}/${rest}"
+    else
+      unq="${(Q)raw}"
+      if [[ "$unq" == file://* ]]; then
+        unq="${unq#file://}"
+        unq="${unq//\%20/ }"
+      fi
+    fi
+    print -rn -- "$unq"
+  }
+
+  # Multi-line paste: only rewrite when every non-empty line resolves to an existing local path
+  if [[ "$pasted" == *$'\n'* ]]; then
+    local -a lines=("${(@f)pasted}")
+    local -a out_paths=()
+    local ln trimmed unq expanded
+    for ln in "${lines[@]}"; do
+      trimmed="${ln#"${ln%%[![:space:]]*}"}"
+      trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+      [[ -z "$trimmed" ]] && continue
+      if [[ "$trimmed" == @* ]]; then
+        out_paths+=("$trimmed")
+        continue
+      fi
+      unq=$(_omp_norm_path "$trimmed")
+      expanded="$unq"
+      [[ "$expanded" == "~/"* ]] && expanded="${HOME}/${expanded#\~/}"
+      if [[ -e "$expanded" ]] && { [[ "$unq" == (*/*|~/*) ]] || { [[ -f "$expanded" && "$unq" == *.* ]]; }; }; then
+        if [[ "$unq" == *[[:space:]]* ]]; then
+          out_paths+=("@\"${unq}\"")
+        else
+          out_paths+=("@${unq}")
+        fi
+      else
+        print -rn -- "$pasted"
+        return 0
+      fi
+    done
+    if (( ${#out_paths[@]} > 0 )); then
+      print -rn -- "${(j: :)out_paths}"
+    else
+      print -rn -- "$pasted"
+    fi
+    return 0
+  fi
+
+  # Single-line paste: inspect shell-lexed tokens (preserving quotes & backslash-escaped spaces)
+  local lead_ws="" trail_ws="" core="$pasted"
+  if [[ "$core" == [[:space:]]* ]]; then
+    lead_ws="${core%%[![:space:]]*}"
+    core="${core#"$lead_ws"}"
+  fi
+  if [[ "$core" == *[[:space:]] ]]; then
+    trail_ws="${core##*[![:space:]]}"
+    core="${core%"$trail_ws"}"
+  fi
+  [[ -z "$core" ]] && { print -rn -- "$pasted"; return 0; }
+
+  local -a toks=("${(z)core}")
+  local -a formatted=()
+  local changed=0 tok unq expanded
+  for tok in "${toks[@]}"; do
+    if [[ "$tok" == @* || "$tok" == (http|https|ssh|git)://* ]]; then
+      formatted+=("$tok")
+      continue
+    fi
+    unq=$(_omp_norm_path "$tok")
+    expanded="$unq"
+    [[ "$expanded" == "~/"* ]] && expanded="${HOME}/${expanded#\~/}"
+    if [[ -e "$expanded" ]] && { [[ "$unq" == (*/*|~/*) ]] || { [[ -f "$expanded" && "$unq" == *.* ]]; }; }; then
+      changed=1
+      if [[ "$unq" == *[[:space:]]* ]]; then
+        formatted+=("@\"${unq}\"")
+      else
+        formatted+=("@${unq}")
+      fi
+    else
+      formatted+=("$tok")
+    fi
+  done
+
+  if (( changed )); then
+    print -rn -- "${lead_ws}${(j: :)formatted}${trail_ws}"
+  else
+    print -rn -- "$pasted"
+  fi
+}
+
+_omp_zsh_paste_clipboard_into_buffer() {
+  setopt localoptions pipefail no_aliases no_multios 2>/dev/null
+  local image_only=0
+  [[ "$1" == "--image-only" ]] && image_only=1
+  local state_file rc=0
+  state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-clip.XXXXXX") || return 1
+  local -a args=(paste-inline --state-file "$state_file")
+  (( image_only )) && args+=(--image-only)
+  bun "${_OMP_ZSH_DIR}/src/local-cmd.ts" "${args[@]}" 2>/dev/null || rc=$?
+  local OMP_ZSH_CLIP_KIND="" OMP_ZSH_CLIP_INSERT="" OMP_ZSH_CLIP_CLEANUP="" OMP_ZSH_CLIP_SUMMARY=""
+  [[ -s "$state_file" ]] && source "$state_file"
+  rm -f "$state_file"
+
+  if [[ "$OMP_ZSH_CLIP_KIND" == (image|files) && -n "$OMP_ZSH_CLIP_INSERT" ]]; then
+    if [[ -n "$OMP_ZSH_CLIP_CLEANUP" ]]; then
+      _OMP_ZSH_PENDING_PASTE_FILES+=("$OMP_ZSH_CLIP_CLEANUP")
+    fi
+    if [[ -z "$BUFFER" ]]; then
+      LBUFFER=": ${OMP_ZSH_CLIP_INSERT}"
+    elif [[ -n "$LBUFFER" && "$LBUFFER" != *[[:space:]] ]]; then
+      LBUFFER+=" ${OMP_ZSH_CLIP_INSERT}"
+    else
+      LBUFFER+="${OMP_ZSH_CLIP_INSERT}"
+    fi
+    zle reset-prompt
+    zle -M "Attached ${OMP_ZSH_CLIP_SUMMARY}"
+    return 0
+  elif [[ "$OMP_ZSH_CLIP_KIND" == "text" && -n "$OMP_ZSH_CLIP_INSERT" ]]; then
+    local formatted
+    formatted=$(_omp_zsh_format_paste_text "$OMP_ZSH_CLIP_INSERT")
+    LBUFFER+="$formatted"
+    zle redisplay
+    return 0
+  fi
+  if (( ! image_only )); then
+    zle reset-prompt
+    zle -M "${OMP_ZSH_CLIP_SUMMARY:-Clipboard is empty}"
+  fi
+  return 1
+}
+
+_omp_zsh_paste_image_widget() {
+  if [[ "$BUFFER" == :* || -z "$BUFFER" ]]; then
+    _omp_zsh_paste_clipboard_into_buffer
+    return 0
+  fi
+  zle "${_OMP_ZSH_ORIG_CTRLV_WIDGET:-quoted-insert}"
+}
+
+_omp_zsh_ctrl_v_widget() {
+  if [[ "$BUFFER" == :* ]]; then
+    _omp_zsh_paste_clipboard_into_buffer
+    return 0
+  fi
+  zle "${_OMP_ZSH_ORIG_CTRLV_WIDGET:-quoted-insert}"
+}
+
+_omp_zsh_bracketed_paste() {
+  if [[ "$BUFFER" != :* ]]; then
+    zle .bracketed-paste "$@"
+    return
+  fi
+  local pasted=""
+  zle .bracketed-paste pasted
+  if [[ -z "$pasted" ]]; then
+    _omp_zsh_paste_clipboard_into_buffer --image-only || true
+    return
+  fi
+  local formatted
+  formatted=$(_omp_zsh_format_paste_text "$pasted")
+  LBUFFER+="$formatted"
+  zle redisplay
 }
 
 _omp_zsh_bind_widgets() {
@@ -3073,20 +3376,44 @@ _omp_zsh_bind_widgets() {
       typeset -g _OMP_ZSH_ORIG_TAB_WIDGET="expand-or-complete"
     fi
   fi
+  if [[ -z "${_OMP_ZSH_ORIG_CTRLV_WIDGET:-}" ]]; then
+    local _omp_cv_bind="${$(bindkey '^V' 2>/dev/null)##* }"
+    _omp_cv_bind="${_omp_cv_bind#\"}"
+    _omp_cv_bind="${_omp_cv_bind%\"}"
+    _omp_cv_bind="${_omp_cv_bind#\'}"
+    _omp_cv_bind="${_omp_cv_bind%\'}"
+    if [[ -n "$_omp_cv_bind" && "$_omp_cv_bind" != "_omp_zsh_ctrl_v_widget" && "$_omp_cv_bind" != "undefined-key" ]]; then
+      typeset -g _OMP_ZSH_ORIG_CTRLV_WIDGET="$_omp_cv_bind"
+    else
+      typeset -g _OMP_ZSH_ORIG_CTRLV_WIDGET="quoted-insert"
+    fi
+  fi
   zle -N accept-line _omp_zsh_accept_line
   zle -N _omp_zsh_complete_widget
   zle -N _omp_zsh_cycle_agent_widget
+  zle -N _omp_zsh_paste_image_widget
+  zle -N _omp_zsh_ctrl_v_widget
+  zle -N bracketed-paste _omp_zsh_bracketed_paste
   bindkey '^I' _omp_zsh_complete_widget
+  bindkey '^V' _omp_zsh_ctrl_v_widget
   local _omp_cycle_key="${OMP_ZSH_AGENT_CYCLE_KEY-^[a}"
   if [[ -n "$_omp_cycle_key" ]]; then
     bindkey "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
+  fi
+  local _omp_paste_key="${OMP_ZSH_PASTE_IMAGE_KEY-^[v}"
+  if [[ -n "$_omp_paste_key" ]]; then
+    bindkey "$_omp_paste_key" _omp_zsh_paste_image_widget
   fi
   local -a _omp_keymaps=("${(f)$(bindkey -l 2>/dev/null)}")
   if (( ${_omp_keymaps[(Ie)viins]} )); then
     bindkey -M viins '^I' _omp_zsh_complete_widget
     bindkey -M viins '^M' accept-line
+    bindkey -M viins '^V' _omp_zsh_ctrl_v_widget
     if [[ -n "$_omp_cycle_key" ]]; then
       bindkey -M viins "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
+    fi
+    if [[ -n "$_omp_paste_key" ]]; then
+      bindkey -M viins "$_omp_paste_key" _omp_zsh_paste_image_widget
     fi
   fi
 }
@@ -3155,6 +3482,18 @@ _omp_zsh_hl_prompt_body() {
     fi
     # `@file` reference (after whitespace)
     if [[ "$ch" == "@" ]] && { (( i == start_i )) || { (( i > 1 )) && [[ "${buf[i-1]}" == [[:space:]] ]]; }; }; then
+      if (( i + 1 <= len )) && [[ "${buf[i+1]}" == ('"'|"'") ]]; then
+        local qch="${buf[i+1]}"
+        j=$(( i + 2 ))
+        while (( j <= len )) && [[ "${buf[j]}" != "$qch" ]]; do
+          (( j++ ))
+        done
+        if (( j <= len && j > i + 2 )); then
+          _omp_zsh_hl_add $(( i - 1 )) $j omp-file-ref
+          i=$(( j + 1 ))
+          continue
+        fi
+      fi
       j=$(( i + 1 ))
       while (( j <= len )) && [[ "${buf[j]}" != [[:space:]] ]]; do
         (( j++ ))
@@ -3232,7 +3571,7 @@ _omp_zsh_highlight_paint() {
     fi
 
     case "$norm_cmd" in
-      ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|paste|skill:?*)
+      new|reset|ask|sage|plan|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|paste|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -3288,7 +3627,7 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
       elif [[ "$norm_cmd" == (sessions|session|s) ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|info|delete|del|rm) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (list|ls|info|delete|del|rm|-) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == (--cwd|--all|-a|--force|-f|--yes|-y|.) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
@@ -3357,8 +3696,10 @@ _omp_zsh_highlight_paint() {
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
-      elif [[ "$norm_cmd" == (continue|c) ]]; then
-        if [[ "$token" == (--any|--all|-a) ]]; then
+      elif [[ "$norm_cmd" == (continue|c|resume) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == "-" ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$norm_cmd" == (continue|c) && "$token" == (--any|--all|-a) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
@@ -3391,7 +3732,7 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
         fi
       elif [[ "$norm_cmd" == "copy" ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (text|reply|code|cmd|command|link|url|local) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (text|reply|code|cmd|command|link|url|local|transcript|context|all) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown

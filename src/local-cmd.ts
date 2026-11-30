@@ -20,6 +20,7 @@ export type ExecFn = (cmd: string, args: string[]) => ExecResult;
 
 export type ClipboardResult =
   | { kind: "image"; path: string; mimeType: string; bytes: number }
+  | { kind: "files"; paths: string[] }
   | { kind: "text"; text: string }
   | { kind: "empty"; reason?: string };
 
@@ -29,6 +30,7 @@ export interface ReadClipboardOptions {
   tempDir?: string;
   exec?: ExecFn;
   isWsl?: boolean;
+  imageOnly?: boolean;
 }
 
 const IMAGE_MIMES: Array<{ mime: string; ext: string }> = [
@@ -299,6 +301,15 @@ function detectIsWsl(env: Record<string, string | undefined>, platform: NodeJS.P
   }
 }
 
+export function windowsPathToWslPath(p: string): string {
+  const trimmed = p.trim();
+  const match = trimmed.match(/^([A-Za-z]):[\\/](.*)$/);
+  if (!match) return trimmed;
+  const drive = match[1].toLowerCase();
+  const rest = match[2].replace(/\\/g, "/");
+  return `/mnt/${drive}/${rest}`;
+}
+
 function makeTempImagePath(tempDir: string, ext: string): string {
   const id = randomBytes(6).toString("hex");
   return join(tempDir, `omp-zsh-paste-${id}${ext}`);
@@ -310,8 +321,9 @@ export function readClipboard(opts: ReadClipboardOptions = {}): ClipboardResult 
   const tempDir = opts.tempDir ?? tmpdir();
   const exec = opts.exec ?? defaultExec;
   const isWsl = opts.isWsl ?? detectIsWsl(env, platform);
+  const imageOnly = Boolean(opts.imageOnly);
 
-  // 1. WSL (via Windows powershell.exe — reads image as base64 PNG to avoid path translation issues)
+  // 1. WSL (via Windows powershell.exe — reads image as base64 PNG, or FileDropList from Explorer Ctrl+C)
   if (isWsl) {
     const psImgScript =
       "Add-Type -AssemblyName System.Windows.Forms; " +
@@ -320,19 +332,36 @@ export function readClipboard(opts: ReadClipboardOptions = {}): ClipboardResult 
       "$ms = New-Object System.IO.MemoryStream; " +
       "$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); " +
       "[Convert]::ToBase64String($ms.ToArray()) " +
+      "} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { " +
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+      "Write-Output 'OMP_ZSH_FILE_DROP'; " +
+      "[System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { Write-Output $_ } " +
       "}";
     const imgRes = exec("powershell.exe", ["-NoProfile", "-Sta", "-Command", psImgScript]);
     if (imgRes.status === 0) {
-      const b64 = imgRes.stdout.toString("utf8").replace(/\s+/g, "");
-      if (b64.length > 0) {
-        const bytes = Buffer.from(b64, "base64");
-        if (bytes.length > 0) {
-          const outPath = makeTempImagePath(tempDir, ".png");
-          writeFileSync(outPath, bytes);
-          return { kind: "image", path: outPath, mimeType: "image/png", bytes: bytes.length };
+      const rawOut = imgRes.stdout.toString("utf8");
+      if (rawOut.startsWith("OMP_ZSH_FILE_DROP")) {
+        const files = rawOut
+          .split(/\r?\n/)
+          .slice(1)
+          .map((s) => windowsPathToWslPath(s))
+          .filter((s) => s.length > 0);
+        if (files.length > 0) {
+          return { kind: "files", paths: files };
+        }
+      } else {
+        const b64 = rawOut.replace(/\s+/g, "");
+        if (b64.length > 0) {
+          const bytes = Buffer.from(b64, "base64");
+          if (bytes.length > 0) {
+            const outPath = makeTempImagePath(tempDir, ".png");
+            writeFileSync(outPath, bytes);
+            return { kind: "image", path: outPath, mimeType: "image/png", bytes: bytes.length };
+          }
         }
       }
     }
+    if (imageOnly) return { kind: "empty", reason: "No image or file in clipboard." };
     const txtRes = exec("powershell.exe", [
       "-NoProfile",
       "-Command",
@@ -397,7 +426,7 @@ export function readClipboard(opts: ReadClipboardOptions = {}): ClipboardResult 
         // ignore
       }
     }
-
+    if (imageOnly) return { kind: "empty", reason: "No image in clipboard." };
     const txtRes = exec("pbpaste", []);
     if (txtRes.status === 0) {
       const text = txtRes.stdout.toString("utf8").replace(/\r\n/g, "\n");
@@ -429,6 +458,7 @@ export function readClipboard(opts: ReadClipboardOptions = {}): ClipboardResult 
         }
       }
     }
+    if (imageOnly) return { kind: "empty", reason: "No image in clipboard." };
     const txtRes = exec("wl-paste", ["--no-newline"]);
     if (txtRes.status === 0) {
       const text = txtRes.stdout.toString("utf8").replace(/\r\n/g, "\n");
@@ -459,6 +489,7 @@ export function readClipboard(opts: ReadClipboardOptions = {}): ClipboardResult 
         }
       }
     }
+    if (imageOnly) return { kind: "empty", reason: "No image in clipboard." };
     const xclipTxt = exec("xclip", ["-selection", "clipboard", "-o"]);
     if (xclipTxt.status === 0) {
       const text = xclipTxt.stdout.toString("utf8").replace(/\r\n/g, "\n");
@@ -486,6 +517,47 @@ function formatBytes(n: number): string {
   return `${n} B`;
 }
 
+function formatAtPath(filePath: string): string {
+  return /\s/.test(filePath) ? `@"${filePath}"` : `@${filePath}`;
+}
+
+export function formatInlineClipboardInsert(clip: ClipboardResult): {
+  kind: ClipboardResult["kind"];
+  insert: string;
+  cleanupPath?: string;
+  summary: string;
+} {
+  if (clip.kind === "image") {
+    const extUpper = clip.mimeType.replace(/^image\//, "").toUpperCase();
+    return {
+      kind: "image",
+      insert: `${formatAtPath(clip.path)} `,
+      cleanupPath: clip.path,
+      summary: `image (${formatBytes(clip.bytes)} ${extUpper})`,
+    };
+  }
+  if (clip.kind === "files") {
+    const refs = clip.paths.map(formatAtPath).join(" ");
+    return {
+      kind: "files",
+      insert: `${refs} `,
+      summary: `${clip.paths.length} ${clip.paths.length === 1 ? "file" : "files"}`,
+    };
+  }
+  if (clip.kind === "text") {
+    return {
+      kind: "text",
+      insert: clip.text,
+      summary: `text (${clip.text.length} chars)`,
+    };
+  }
+  return {
+    kind: "empty",
+    insert: "",
+    summary: clip.reason || "Clipboard is empty.",
+  };
+}
+
 export function buildPastePrompt(
   clip: Exclude<ClipboardResult, { kind: "empty" }>,
   userPrompt = "",
@@ -494,12 +566,20 @@ export function buildPastePrompt(
   if (clip.kind === "image") {
     const extUpper = clip.mimeType.replace(/^image\//, "").toUpperCase();
     const prompt = trimmedPrompt
-      ? `@${clip.path} ${trimmedPrompt}`
-      : `@${clip.path} Please inspect this pasted image.`;
+      ? `${formatAtPath(clip.path)} ${trimmedPrompt}`
+      : `${formatAtPath(clip.path)} Please inspect this pasted image.`;
     return {
       prompt,
       cleanupPath: clip.path,
       summary: `Pasted image (${formatBytes(clip.bytes)} ${extUpper})`,
+    };
+  }
+  if (clip.kind === "files") {
+    const refs = clip.paths.map(formatAtPath).join(" ");
+    const prompt = trimmedPrompt ? `${refs} ${trimmedPrompt}` : `${refs} Please inspect the attached files.`;
+    return {
+      prompt,
+      summary: `Pasted ${clip.paths.length} ${clip.paths.length === 1 ? "file" : "files"}`,
     };
   }
 
@@ -513,7 +593,6 @@ export function buildPastePrompt(
   const prompt = `${trimmedPrompt}\n\n${fence}\n${clip.text}\n${fence}`;
   return { prompt, summary };
 }
-
 function writeVars(stateFile: string, vars: Record<string, string>): void {
   const lines = Object.entries(vars).map(([k, v]) => `${k}=${shQuote(v)}`);
   writeFileSync(stateFile, `${lines.join("\n")}\n`, "utf8");
@@ -934,8 +1013,34 @@ function main(argv: string[]): number | Promise<number> {
     return 0;
   }
 
+  if (sub === "paste-inline") {
+    let stateFile = "";
+    let imageOnly = false;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--state-file" && i + 1 < argv.length) {
+        stateFile = argv[++i];
+      } else if (a === "--image-only") {
+        imageOnly = true;
+      }
+    }
+    const clip = readClipboard({ imageOnly });
+    const res = formatInlineClipboardInsert(clip);
+    if (stateFile) {
+      writeVars(stateFile, {
+        OMP_ZSH_CLIP_KIND: res.kind,
+        OMP_ZSH_CLIP_INSERT: res.insert,
+        OMP_ZSH_CLIP_CLEANUP: res.cleanupPath || "",
+        OMP_ZSH_CLIP_SUMMARY: res.summary,
+      });
+    } else if (res.insert) {
+      process.stdout.write(res.insert);
+    }
+    return res.kind === "empty" ? 1 : 0;
+  }
+
   process.stderr.write(
-    `${RED}Usage: local-cmd.ts <detect-test|detect-lint|format-failure|paste|local|browse> [options]${RESET}\n`,
+    `${RED}Usage: local-cmd.ts <detect-test|detect-lint|format-failure|paste|paste-inline|local|browse> [options]${RESET}\n`,
   );
   return 1;
 }

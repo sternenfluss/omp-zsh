@@ -156,8 +156,9 @@ export function extractPromptImages(
   const images: RpcImageContent[] = [];
   const seen = new Set<string>();
 
-  const regex = /(^|\s)@([^\s]+)/g;
-  const message = prompt.replace(regex, (match, prefix: string, rawPath: string) => {
+  const regex = /(^|\s)@(?:"([^"]+)"|'([^']+)'|([^\s]+))/g;
+  const message = prompt.replace(regex, (match, prefix: string, dqPath: string, sqPath: string, barePath: string) => {
+    const rawPath = dqPath || sqPath || barePath || "";
     const ext = extname(rawPath).toLowerCase();
     const mimeType = IMAGE_MIME_BY_EXT[ext];
     if (!mimeType) return match;
