@@ -11,13 +11,13 @@
 | `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
 | `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `--tools`/`--skills`/`--system-prompt`/`--append-system-prompt`/`--thinking`/`--advisor`/`--prewalk`/`--plan-yolo` forwarding, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
 | `src/agents.ts` | Bun / TS | Stateless agent registry & Phase-2 control plane: `.omp/agents/*.md` + `~/.omp/agent/agents/*.md` + plugin/bundled discovery, frontmatter parser (native `omp` + `mode`/`prompt-mode`/`badge`), flag compiler, `config.yml` `task.agent*` overrides, `:agent`/`:agents` `fzf` switchers, `:ps` `fzf` monitor, and persisted `:hub` subagent transcript browser |
+| `src/git.ts` | Bun / TS | Fast inline `:diff` (`turn`/`staged`/`stat`), `:gs` with last-turn markers, `:stash`, `:gb`, `:commit-preview`/`:cp` message generator, and reversible `:undo` (`commit`/`turn`/`file`/`redo`) |
 | `src/goal.ts` | Bun / TS | Foreground autonomous `:goal` loop over `omp --mode rpc` (`--config` overlay enabling `goal.continuationModes: ["rpc"]`), `status`/`resume`/`pause`/`drop`, `--budget`, turn banners, `/dev/tty` approvals, and clean `Ctrl-C` pause |
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
-| `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` cross-platform URL launcher |
+| `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` (`:url`, `:open`) cross-platform URL launcher |
 | `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `formatFzfHeader`, `getFzfPaneWidth`, `getFzfPreviewWindow`, `FZF_BASE_ARGS`, `shQuote`) with responsive multi-line headers & narrow-terminal preview stacking |
 | `src/settings-data.ts` | Bun / TS | Live native configuration adapter: CLI-backed values, categories, enum choices and explicit layers; native validation/persistence; allowlisted shell preference validation and quoted state handoff |
-| `src/settings.ts` | Bun / TS | `:settings` category/search picker, typed editors, redacted previews, `:config` inspection and `$EDITOR` configuration access |
-| `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset` (direct `config.yml` YAML persistence), `:ssh`, `:plugins`, `:marketplace`, unified `:skills`, `:status`/`:extensions` Control Center, `:dirs`/`:add-dir`/`:remove-dir` (in-place `Ctrl-D` live reload), and any-path `:move` (`move-dir`) |
+| `src/settings.ts` | Bun / TS | `:settings` (`:se`) by-tab picker with top category tab bar, aligned rows, bottom details pane, typed editors, redacted previews, aligned `:config` (`:cf`) inspection, and `$EDITOR` (`:ce`) access |
 | `src/tree-graph.ts` | Bun / TS | Unified multi-session git-graph DAG builder (`parentSession` + deleted-ancestor stitching via shared entry IDs), crossing-free sequential `L+1` lane rails, collapsible linear runs, monochrome role typography, and Markdown previews for `:tree` |
 | `src/rpc-ui.ts` | Bun / TS | RPC v2 `rpc_chunk` frame reassembly, `@image` attachment extraction, `/dev/tty` interactive approval prompts (`select`, `confirm`, `input`, `editor`) |
 | `src/rpc-cmd.ts` | Bun / TS | One-shot RPC maintenance & inspection commands (`compact`, `handoff`, `shake`, `rename`, `fork`, `:tree` git-graph browser, `:branch`/`:rewind`, `btw`, `todo` `fzf` board, `context`, `tools`, `login`, `logout`, `mcp`, `memory`, `move`, `add-dir`/`remove-dir`/`dirs`, `forget-approvals`, `changelog`, `trace`, `fresh`, `reload-plugins`, `modelpreset`, `export-themes`, `bash`) |
@@ -27,8 +27,8 @@
 | `src/term-context.ts` | Bun / TS | Tier 1 shell command parsing, secret scrubbing, noise filtering, repo scoping, TTL/cap enforcement, `<shell_activity>` XML formatting, ack file writer |
 | `src/term-context-ext.ts` | Bun / TS (`omp -e`) | Bundled `omp` extension: injects Tier 1 shell context on `before_agent_start`, commits ack on `agent_start`, and records main-session exit state on `session_shutdown` |
 | `src/markdown.ts` | Bun / TS | Streaming terminal Markdown renderer with box-drawn aligned Unicode tables, OSC-8 hyperlinks, task lists, nested bullets/blockquotes, ANSI-safe wrapping, and `bat`-backed fenced code highlighting |
----
 
+---
 ## Execution Flows
 
 ### 1. Clean ZLE Prompt Dispatch (`: ...`)
@@ -44,11 +44,11 @@
 
 ### 3. Maintenance & Local Commands
 - **Local (<20 ms):** `:model`/`:m`, `:config-model`/`:cm`, `:effort`/`:ef`, `:agent`/`:a`, `:agents`/`:ag`, `:hub`/`:subagents`, `:sessions`/`:s`, `:resume`/`:rs`, `:continue`/`:c`, `:pin`, `:unpin`, `:delete`/`:rm`, `:clear`, `:copy`/`:y`, `:dump`, `:edit`/`:ed`, `:status`/`:ex`, `:ctx`, `:doctor`, `:new`/`:n`, `:diff`/`:d`, `:gs`, `:undo`/`:u`, `:stash`, `:gb` operate directly on JSONL/JSON/YAML/SQLite/Git/env via `src/cli.ts`, `src/agents.ts`, `src/git.ts`, or pure Zsh.
-- **CLI passthrough:** `:export`, `:share`, `:dump anon`, `:usage`, `:stats`, `:cleanse`, `:agents unpack`, `:ps <subcmd>`, `:git` (`:g`, `::diff`), `:wt`, `:commit`, `:login` invoke `omp` subcommands directly.
-- **One-shot RPC / print:** `:compact`, `:handoff`, `:shake`, `:rename`, `:fork`, `:btw`, `:context`, `:tools`, `:logout`, `:export --themes` run `src/rpc-cmd.ts`; `:suggest`/`:?` runs `src/suggest.ts`; `:commit-preview`/`:cp` runs `src/git.ts`; `:ask`/`:sage`, `:plan`, `:architect`/`:arch`, `:<agent> <prompt>`, `:autoresearch`, and `:retry`/`:r` stream through `src/runner.ts`.
-- **Settings:** `:settings` queries the installed binary's `omp config list` (categories/enum choices) and JSON lists (effective/global/project values). It does not import a potentially mismatched global npm package or launch an LLM. Native writes use `omp config set/reset`; shell-only preferences return quoted state to the parent Zsh. Preview snapshots are private temporary files, redacted and removed on exit. Native TUI components, defaults, conditional visibility and live theme previews are unavailable through this CLI boundary; the UI exposes this limitation instead of maintaining a duplicate schema.
----
+- **CLI passthrough:** `:export`, `:share`, `:dump anon`, `:usage`, `:stats`, `:cleanse`, `:agents unpack`, `:ps <subcmd>`, `:git` (`:g`, `::diff`), `:wt`, `:commit` (`:gc`), `:login` invoke `omp` subcommands directly.
+- **One-shot RPC / print:** `:compact`/`:co`, `:handoff`/`:ho`, `:shake`, `:rename`/`:rn`, `:fork`/`:clone`, `:btw`/`:;`, `:context`, `:tools`, `:logout`, `:export --themes` run `src/rpc-cmd.ts`; `:suggest`/`:?` runs `src/suggest.ts`; `:commit-preview`/`:cp` runs `src/git.ts`; `:ask`/`:sage`, `:plan`/`:p`, `:architect`/`:arch`, `:<agent> <prompt>`, `:autoresearch`/`:ar`, and `:retry`/`:r` stream through `src/runner.ts`.
+- **Settings:** `:settings` (`:se`) queries the installed binary's `omp config list` (categories/enum choices) and JSON lists (effective/global/project values). It does not import a potentially mismatched global npm package or launch an LLM. Native writes use `omp config set/reset`; shell-only preferences return quoted state to the parent Zsh. Preview snapshots are private temporary files, redacted and removed on exit. Native TUI components, defaults, conditional visibility and live theme previews are unavailable through this CLI boundary; the UI exposes this limitation instead of maintaining a duplicate schema.
 
+---
 ### 4. Quick Prompts, Local Checks & Shell Execution
 - **`:ok`** builds a fixed approval prompt with optional extra instructions and uses the normal inline runner.
 - **`:test` / `:lint`** run the explicit check command, or ask `src/local-cmd.ts` to resolve it using `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` or project files. Zsh streams and captures combined output with `tee`, reading the check's own exit status from `pipestatus`. Success makes no RPC call; failure uses `src/local-cmd.ts` to format bounded output for the normal prompt runner.
@@ -65,9 +65,9 @@ bun test
 
 Test suites live under `tests/`:
 - `tests/agents.test.ts` — agent frontmatter parsing & reserved-name guard, discovery precedence, runner flag compilation, `config.yml` `task.agent*` overrides, `omp ps --json` parsing, persisted `:hub` discovery, Starship agent badge, and Zsh `:agent` / `:<agent>` / highlighting dispatch
+- `tests/aliases.test.ts` — Layer 2–4 command aliases, `BUILTIN_META_COMMANDS` parity, highlighter recognition, normalized dispatch, and rejection of `:changemodel`/`:e`/`:/`
 - `tests/git.test.ts` — pre-turn `write-tree` snapshots, `:diff turn`, `:gs`, `:commit-preview` arg/message formatting, reversible `:undo` (`commit`/`turn`/`redo`)
-- `tests/goal.test.ts` — `:goal` arg/budget parsing, status/banner formatting, mock-RPC multi-turn completion & `Ctrl-C` pause lifecycle, single-symbol shortcuts & `:/` deprecation notice
-- `tests/local-cmd.test.ts` — test/lint detection, clipboard import, `:local`, `:browse`
+- `tests/goal.test.ts` — `:goal` arg/budget parsing, status/banner formatting, mock-RPC multi-turn completion & `Ctrl-C` pause lifecycle, single-symbol shortcuts, `:/` removal, and `: /<cmd>` prompt passthrough
 - `tests/markdown.test.ts` — streaming Markdown, box tables, wrapping, OSC-8 links & code block formatting
 - `tests/models.test.ts` — model spec splitting, `models.yml` / `agent.db` loading, filtering
 - `tests/omp-pickers.test.ts` — `:modelpreset`, `:skills`, `:status`/`:extensions`, `:dirs`, any-path `:move` directory picker, `:plugins`, `:ssh`

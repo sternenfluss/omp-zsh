@@ -2,7 +2,7 @@
 
 All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 
-- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`). *(Deprecation notice: the `:/` alias form such as `:/model` or `:/sessions` is deprecated as of `v0.8.0` and will be removed in `v1.0.0`—use `:<cmd>` instead. Every `:/` form is covered by `:<cmd>` or single-symbol shortcuts; `: /<cmd>` with a space remains unchanged for `omp` prompt-expanding slash commands.)*
+- **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`).
 - **Single-symbol shortcuts** (`:>` goal, `:;` btw, `:?` suggest, `:+` tui, `:!` run) accept their argument/prompt with or without a space after the symbol (e.g. `:>Example goal.` or `:> Example goal.`, `:?list large files` or `:? list large files`, `:;what is this?`, `:+fix tests`).
 - **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
 - **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
@@ -44,7 +44,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `:test [cmd]` | Run a test command locally and stream its combined stdout and stderr. |
 | `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
-| `:run [-y] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>` (`:/!<cmd>` is deprecated and will be removed in `v1.0.0`). |
+| `:run [-y] <cmd>` | Run a shell command through the active `omp` session and record its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>`. |
 
 For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/local-cmd.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
 
@@ -67,9 +67,9 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:effort` | `:ef` | Show current active thinking effort and valid levels |
 | `:effort <level>` | `:ef <level>` | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
 | `:effort pick` | `:ef pick` | Open interactive `fzf` picker for thinking levels |
+| `:effort reset` | `:ef reset`, `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 | `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:info`. |
 | `:slow [on\|off\|status]` | — | Toggle slow/flex (`flex`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`▽`) and `:info`. |
-| `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 
 ### `:model` & `:config-model` `fzf` Keybindings
 - `Enter` — select (or save default for `:cm`) highlighted model
@@ -231,13 +231,13 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:wt [list\|add\|clear]` *(alias `:worktree`)* | Manage linked Git and `omp` `ovnfs` worktrees (`omp worktree`). |
 | `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`/`::gc`, `::undo`/`::u`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
-| `:info` *(aliases `:i`, `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
+| `:info` *(aliases `:i`, `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, active todo progress, and goal status |
 | `:status [list\|filter]` *(aliases `:extensions`, `:ex`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
 | `:help` *(alias `:h`)* | Print inline command summary |
 
 ## ZLE Tab Completion & Terminal Markers
 
-- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands, discovered primary/all agents, and custom `.omp/commands/*.md` slash commands (`:/<prefix>` still works until removal in `v1.0.0`).
+- **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands, discovered primary/all agents, and custom `.omp/commands/*.md` slash commands.
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
 - **Drag-and-drop / `bracketed-paste` on `:` lines:** Pasting local file paths (including Windows `C:\…` paths on WSL, quoted paths with spaces, `file://` URIs, or multi-line dropped file lists) automatically wraps existing paths as `@path` / `@"path with spaces"` while leaving normal shell pastes, URLs, prose, and code blocks untouched.
 - **Clipboard screenshots & files (`Alt-V` / `Ctrl-V` on `:` lines):** Terminals only transmit text over `Ctrl+Shift+V` / `Cmd+V`. Press **`Alt-V`** (works on `:` lines or an empty prompt) or **`Ctrl-V`** (on `:` lines; normal shell `Ctrl-V` stays `quoted-insert`) to pull a clipboard screenshot (`Win+Shift+S`, macOS screenshot, Wayland/X11) or copied Explorer file list (`GetFileDropList` on WSL) inline as `@/tmp/omp-zsh-paste-….png` (auto-deleted after the turn) or `@/mnt/c/…`. Empty `bracketed-paste` events on `:` lines also fall back to clipboard image import automatically.

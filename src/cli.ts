@@ -251,7 +251,7 @@ function cmdModelsResolve(argv: string[]): number {
     return cmdModelsPick(argv);
   }
 
-  // Shorthand effort switch: `:/model :high`, `:/model :off`, etc.
+  // Shorthand effort switch: `:model :high`, `:model :off`, etc.
   if (spec.startsWith(":")) {
     const effort = spec.slice(1).trim();
     if (!isThinkingLevel(effort)) {

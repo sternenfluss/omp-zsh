@@ -41,7 +41,7 @@ for item in ${cmds.map((c) => `'${c}'`).join(" ")}; do
   _omp_zsh_highlight_paint
   print -r -- "$item => \${region_highlight[*]}"
 done
-for bad in ':changemodel' ':e'; do
+for bad in ':changemodel' ':e' ':/model' ':/>goal'; do
   BUFFER="$bad"
   region_highlight=()
   _omp_zsh_highlight_paint
@@ -59,6 +59,8 @@ done
     }
     expect(lines.find((l) => l.startsWith("BAD::changemodel => "))).toContain("fg=red,bold");
     expect(lines.find((l) => l.startsWith("BAD::e => "))).toContain("fg=red,bold");
+    expect(lines.find((l) => l.startsWith("BAD::/model => "))).toContain("fg=red,bold");
+    expect(lines.find((l) => l.startsWith("BAD::/>goal => "))).toContain("fg=red,bold");
   });
 
   test("normalized aliases dispatch to their canonical backend targets and :changemodel fails", () => {

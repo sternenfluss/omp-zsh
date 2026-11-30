@@ -13,14 +13,16 @@ Every new Zsh shell initializes clean, shell-local session variables (guarded by
 | `OMP_ZSH_SESSION_ID` | Active `omp` session UUID for this shell (empty until first `: <prompt>`, `:resume`, `:continue`, or TUI handoff) |
 | `OMP_ZSH_SESSION_FILE` | Path to the active session `.jsonl` file on disk |
 | `OMP_ZSH_MODEL` | Last known model/thinking spec recorded for the active session |
-| `OMP_ZSH_MODEL_OVERRIDE` | Explicit shell override set by `:model`, `:effort`, or an unpersisted TUI model switch; passed as `--model` / `--thinking` to `omp` |
+| `OMP_ZSH_MODEL_OVERRIDE` | Explicit shell override set by `:model` (`:m`, `:switch`), `:effort` (`:ef`), or an unpersisted TUI model switch; passed as `--model` / `--thinking` to `omp` |
+| `OMP_ZSH_AGENT` | Active shell-scoped primary agent managed by `:agent` (`:a`) / `Alt-A` (empty = default `build`) |
+| `OMP_ZSH_SERVICE_TIER` | Active service tier (`priority`, `ultrafast`, `flex`) managed by `:fast` / `:slow` |
 | `OMP_ZSH_BTW_ID` | Active `/btw` topic ID for `:btw + <follow-up>` (auto-cleared on session switch/reset) |
 
 ### Effective Model Precedence
 1. **`OMP_ZSH_MODEL_OVERRIDE`** — explicit shell override (wins even in a non-session shell)
 2. **Active session `.jsonl`** — latest `model_change` + `thinking_level_change` (falling back to last assistant `provider/model`)
 3. **`OMP_ZSH_MODEL`** — cached shell env fallback when an active session file is not yet materialized
-4. **`config.yml`** — `modelRoles.default` in `<cwd>/.omp/config.yml` (project override; updated via `:cm --project`) then `${PI_CODING_AGENT_DIR:-~/.omp/agent}/config.yml` (global default; updated via `:cm`)
+4. **`config.yml`** — `modelRoles.default` in `<cwd>/.omp/config.yml` (project override; updated via `:config-model --project` / `:cm -p`) then `${PI_CODING_AGENT_DIR:-~/.omp/agent}/config.yml` (global default; updated via `:config-model` / `:cm`)
 
 If the active session file is deleted externally, `_omp_zsh_prune_stale_session` detects the missing file before commands run and resets `OMP_ZSH_SESSION_ID`, `OMP_ZSH_SESSION_FILE`, `OMP_ZSH_MODEL`, and `OMP_ZSH_BTW_ID`.
 
@@ -104,6 +106,7 @@ Inspect or control the queue at any time with `:ctx`, `:ctx clear`, `:ctx on`, `
 | `:compact` | Appends `compaction` entry (`tokensBefore`, `tokensAfter`) | Summarizes / compacts context | Updates displayed tokens to `tokensAfter` (or hides stale pre-compaction count if omitted); preserves cumulative `$cost` |
 | `:handoff` | Appends handoff compaction entry | Summarizes for handoff | Same as `:compact` |
 | `:shake` | Prunes heavy tool results / images / thinking | Reduces context weight mechanically | Updates on next turn |
+| `:run` (`:!`) | Appends native `bashExecution` entry | Adds command + stdout/stderr to next turn (0 tokens) | No immediate model turn; updates on next turn |
 | `:btw` (`:;`) | Written to separate BTW sidecar store | Zero tokens added to main transcript | No change to main session tokens |
 | `:goal` (`:>`) | Appends `mode_change` (`goal` / `goal_paused` / `none`) and `custom` (`goal-completed`) | Autonomous continuation turns until completion or `Ctrl-C` pause | Updates goal badge in `[custom.omp_todo]` (`◎`/`⏸`/`⚠`/`✓`) and `:info`; aborted turns preserve previous context token length |
 

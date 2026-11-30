@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.10.1
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.0
 # or switch an existing installation:
-omp-zsh update --version 0.10.1
+omp-zsh update --version 1.0.0
 ```
-Environment variables `OMP_ZSH_VERSION=0.10.1` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=1.0.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.10.1
+bun add -g github:sternenfluss/omp-zsh#v1.0.0
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.10.1"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.10.1"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.0"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.0"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.10.1"
+  # tag = "v1.0.0"
   ```
 - **Local development checkout:**
   ```sh
@@ -132,8 +132,8 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
   :cm -p reset                     # remove project override (fall back to global)
   ```
   Project `modelRoles.default` overrides the global default automatically in both `omp` and `omp-starship-model`. Sibling `modelRoles` entries (`smol`, `tiny`, `plan`, comments) are preserved intact.
----
 
+---
 ## Interactive Settings
 
 `:settings` provides a searchable browser over the installed `omp` configuration, without requiring an active conversation. Native edits use `omp config set/reset`, retaining upstream validation and atomic persistence. These writes target **global** config; they do not clear project, environment, or active shell model/agent overrides. Resumed-session settings may also take precedence over changed defaults.
@@ -161,6 +161,7 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_AGENT_CYCLE_KEY` | `^[a` (`Alt-A`) | ZLE keybinding to cycle primary agents (`build → plan → ask → <custom>`); set to `""` to disable |
 | `OMP_ZSH_PASTE_IMAGE_KEY` | `^[v` (`Alt-V`) | ZLE keybinding to paste clipboard images/screenshots/files inline as `@path` (`Ctrl-V` also triggers on `:` lines); set to `""` to disable |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
+
 ### Execution & Approvals
 | Variable | Default | Description |
 |---|---|---|
@@ -168,6 +169,7 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_APPROVAL_MODE` | unset | Override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts |
 | `OMP_ZSH_ALLOW_HOME` | `0` | Set to `1` to pass `--allow-home` to `omp` |
 | `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` | unset | Override auto-detected project commands for `:test` and `:lint` |
+
 ### TUI & Shell Command Context
 | Variable | Default | Description |
 |---|---|---|
@@ -193,7 +195,7 @@ When `zsh-syntax-highlighting` is installed, `omp-zsh` wraps `_zsh_highlight_hig
 | Style Key | Default | Matches |
 |---|---|---|
 | `omp-prefix` | `fg=cyan,bold` | Leading `:` (and `::` Git UI prefix) |
-| `omp-command` | `fg=green,bold` | Valid `:<cmd>` commands (and deprecated `:/<cmd>` until `v1.0.0`) |
+| `omp-command` | `fg=green,bold` | Valid `:<cmd>` commands and aliases |
 | `omp-agent` | `fg=yellow,bold` | Recognized one-shot `:<agent> <prompt>` agent names (e.g. `:scout`, `:reviewer`, custom `.omp/agents/*.md`) |
 | `omp-command-unknown` | `fg=red,bold` | Unknown commands or invalid effort/subcommand tokens |
 | `omp-subcommand` | `fg=yellow` | Subcommands (`list`, `find`, `reset`, `soft`, `elide`, `all`, `anon`, `show`, `use`, etc.) |
