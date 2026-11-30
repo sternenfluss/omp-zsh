@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.9.2
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 0.10.1
 # or switch an existing installation:
-omp-zsh update --version 0.9.2
+omp-zsh update --version 0.10.1
 ```
-Environment variables `OMP_ZSH_VERSION=0.9.2` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=0.10.1` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v0.9.2
+bun add -g github:sternenfluss/omp-zsh#v0.10.1
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.9.2"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.9.2"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v0.10.1"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v0.10.1"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v0.9.2"
+  # tag = "v0.10.1"
   ```
 - **Local development checkout:**
   ```sh
@@ -116,7 +116,7 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
 
 ## Persistent Default Model
 
-`:model` and `:effort` apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells, use `:changemodel` (alias `:cm`):
+`:model` (`:m`, `:switch`) and `:effort` (`:ef`) apply to the **current shell** via `OMP_ZSH_MODEL_OVERRIDE`. To persist a default across all new shells, use `:config-model` (alias `:cm`):
 
 - **Global default** (`~/.omp/agent/config.yml`):
   ```zsh
@@ -133,6 +133,14 @@ Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to t
   ```
   Project `modelRoles.default` overrides the global default automatically in both `omp` and `omp-starship-model`. Sibling `modelRoles` entries (`smol`, `tiny`, `plan`, comments) are preserved intact.
 ---
+
+## Interactive Settings
+
+`:settings` provides a searchable browser over the installed `omp` configuration, without requiring an active conversation. Native edits use `omp config set/reset`, retaining upstream validation and atomic persistence. These writes target **global** config; they do not clear project, environment, or active shell model/agent overrides. Resumed-session settings may also take precedence over changed defaults.
+
+`:config` displays resolved settings, while `:config-edit` (`:ce`) opens the native config file. These inspection/edit shortcuts follow [ForgeCode's configuration workflow](https://github.com/tailcallhq/forgecode/blob/main/shell-plugin/lib/actions/config.zsh), without adopting its unrelated model/provider configuration schema.
+
+The **omp-zsh** category is justified because inline display, Starship badges and shell-context capture are not native TUI settings. Its controls change existing environment variables in the **current shell only**. Persistent preferences remain explicit exports in `.zshrc`; no second config file or automatic dotfile editing is introduced. Use `:settings omp-zsh` to jump directly there. See [command syntax and picker keys](commands.md#settings--configuration).
 
 ## Environment Variables
 

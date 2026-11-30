@@ -15,7 +15,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
 | `:ask [prompt]` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`). Bare `:ask` / `:sage` switches sticky `OMP_ZSH_AGENT` to `ask`. |
-| `:plan [-m <model>] [prompt]` | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` with automatic coding-model restoration. Bare `:plan` switches sticky `OMP_ZSH_AGENT` to `plan`. |
+| `:plan [-m <model>] [prompt]` *(alias `:p`)* | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` with automatic coding-model restoration. Bare `:plan` / `:p` switches sticky `OMP_ZSH_AGENT` to `plan`. |
 | `:build [prompt]` | Bare `:build` switches sticky `OMP_ZSH_AGENT` back to default `build`; `:build <prompt>` runs a one-shot coding turn bypassing any sticky read-only agent. |
 | `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
 | `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
@@ -24,7 +24,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:ok [extra]` | Send `Ok, please go ahead and make those changes.` as an inline prompt. Appends `[extra]` after a space when provided. |
 | `:init [args]` | Generate `AGENTS.md` for the current codebase (alias for `: /init [args]`). |
 | `:green [args]` | Iterate on CI failures until the branch is green (alias for `: /green [args]`). |
-| `:autoresearch [goal\|off\|clear]` | Start, resume, disable, or clear an autonomous optimization loop (alias for `: /autoresearch [args]`). |
+| `:autoresearch [goal\|off\|clear]` *(alias `:ar`)* | Start, resume, disable, or clear an autonomous optimization loop (alias for `: /autoresearch [args]`). |
 | `:skill:<name> [args]` | Invoke a skill command directly (alias for `: /skill:<name> [args]`; `:skill <name> [args]` also works). |
 | `:paste [prompt]` | Send the clipboard as an inline prompt, optionally with your instructions. Images take precedence over text. |
 | `: /<omp-cmd> [args]` | Pass prompt-expanding `omp` slash commands (`/review`, `/ratchet`, `/autoresearch`, custom `.omp/commands/*.md`, etc.) through to the active session. |
@@ -44,11 +44,11 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 |---|---|
 | `:test [cmd]` | Run a test command locally and stream its combined stdout and stderr. |
 | `:lint [cmd]` | Run a lint command locally and stream its combined stdout and stderr. |
-| `:run [-y] [--no-context] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>` (`:/!<cmd>` is deprecated and will be removed in `v1.0.0`). |
+| `:run [-y] <cmd>` | Run a shell command through the active `omp` session and print its output without starting a model turn. Aliases: `:!<cmd>` and `:! <cmd>` (`:/!<cmd>` is deprecated and will be removed in `v1.0.0`). |
 
 For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/local-cmd.ts` uses the exported `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` when set, otherwise it looks for a project check command. If no command is found, the plugin prints usage. Passing checks use zero tokens; failed checks send their exit code and bounded output to `omp` as a fix request.
 
-`:run` requires an active session and asks for `[Y/n]` confirmation in a terminal. Use `-y` or `--yes` to skip confirmation; non-interactive calls also skip it. Output is recorded in the session as a native `bashExecution` entry. Use `--no-context` or `--exclude` to keep it out of future model context. Before the command, `--` ends option parsing; flags after the command name are passed to that command. The command's exit status is returned, or `130` on cancellation and `124` on timeout.
+`:run` requires an active session and asks for `[Y/n]` confirmation in a terminal. Use `-y` or `--yes` to skip confirmation; non-interactive calls also skip it. Output is recorded in the session as a native `bashExecution` entry. Before the command, `--` ends option parsing; flags after the command name are passed to that command. The command's exit status is returned, or `130` on cancellation and `124` on timeout.
 
 ---
 
@@ -56,29 +56,47 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 
 | Command | Aliases | Action |
 |---|---|---|
-| `:model` | — | Open interactive `fzf` picker over configured & recently used models |
+| `:model` | `:m`, `:switch` | Open interactive `fzf` picker over configured & recently used models |
 | `:model --all [query]` | `:model -a [q]` | Open `fzf` picker over the full `omp` model catalog |
-| `:model <spec\|query>` | — | Set directly (`provider/model[:effort]`), set effort shorthand (`:medium`), auto-select a unique match, or open a pre-filtered `fzf` picker |
+| `:model <spec\|query>` | `:m`, `:switch` | Set directly (`provider/model[:effort]`), set effort shorthand (`:medium`), auto-select a unique match, or open a pre-filtered `fzf` picker |
 | `:model find [query]` | `:model search` | Open `fzf` picker pre-filtered with `[query]` |
 | `:model list [query]` | `:model ls`, `:models` | Print configured models (add `--all` / `-a` for full catalog) |
 | `:model reset` | `:model default` | Clear the shell-scoped `OMP_ZSH_MODEL_OVERRIDE` |
-| `:changemodel [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
-| `:modelpreset [list\|save\|switch\|delete] [name]` | `:preset` | Interactive `fzf` browser over saved `config.yml` model presets (showing all `modelRoles` + `defaultThinkingLevel` in preview; `Enter`: switch & persist, `Ctrl-N`: save current config, `Ctrl-D`: delete). Switching persists directly to `config.yml` and syncs the active shell/session. |
-| `:effort` | — | Show current active thinking effort and valid levels |
-| `:effort <level>` | — | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
-| `:effort pick` | — | Open interactive `fzf` picker for thinking levels |
+| `:config-model [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
+| `:modelpreset [list\|save\|switch\|delete] [name]` | `:preset`, `:mp` | Interactive `fzf` browser over saved `config.yml` model presets (showing all `modelRoles` + `defaultThinkingLevel` in preview; `Enter`: switch & persist, `Ctrl-N`: save current config, `Ctrl-D`: delete). Switching persists directly to `config.yml` and syncs the active shell/session. |
+| `:effort` | `:ef` | Show current active thinking effort and valid levels |
+| `:effort <level>` | `:ef <level>` | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
+| `:effort pick` | `:ef pick` | Open interactive `fzf` picker for thinking levels |
 | `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:info`. |
 | `:slow [on\|off\|status]` | — | Toggle slow/flex (`flex`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`▽`) and `:info`. |
 | `:effort reset` | `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 
-### `:model` & `:changemodel` `fzf` Keybindings
+### `:model` & `:config-model` `fzf` Keybindings
 - `Enter` — select (or save default for `:cm`) highlighted model
 - `Ctrl-T` — select highlighted model, then pick a thinking-effort level
 - `Ctrl-A` — reload picker with full `omp` model catalog
 - `Ctrl-R` — reload picker with configured/recent models only
 - `Ctrl-X` — reset (`:model` clears shell override; `:cm --project` removes project default override)
 
-> **Scope note:** `:model` and `:effort` set `OMP_ZSH_MODEL_OVERRIDE` in the **current shell** only. Use `:changemodel` / `:cm` (or `:cm --project`) to persist `modelRoles.default` across new shells (see [Configuration](./configuration.md#persistent-default-model)).
+> **Scope note:** `:model` and `:effort` set `OMP_ZSH_MODEL_OVERRIDE` in the **current shell** only. Use `:config-model` / `:cm` (or `:cm --project`) to persist `modelRoles.default` across new shells (see [Configuration](./configuration.md#persistent-default-model)).
+
+---
+
+## Settings & Configuration
+
+| Command | Action |
+|---|---|
+| `:settings [category\|query]` *(alias `:se`)* | Interactive settings browser. Uses native `omp` categories, descriptions, values and enum choices; `all` searches across categories, `internal` exposes config-only entries, `omp-zsh` contains shell preferences. |
+| `:config` / `:cf` / `:settings list [--json]` | Inspect resolved configuration without opening a picker. Credentials are masked. |
+| `:settings get <key>` | Inspect one setting without revealing credentials. Also available through `:config get`. |
+| `:settings set <key> <value>` | Set a native key globally through `omp config set`, or an `OMP_ZSH_…` preference in this shell. Quote strings with spaces and JSON arrays/objects. Also available through `:config set`. |
+| `:settings reset <key>` | Remove the global native override, or unset a shell preference. Project/environment overrides may remain effective. Also available through `:config reset`. |
+| `:settings edit` / `:config-edit` / `:ce` | Open global `config.yml` (or existing `config.yaml`) in `$VISUAL` / `$EDITOR`, defaulting to `vi`. |
+| `:settings path` | Print the global configuration file path. |
+
+Picker: opens in a by-tab layout with a top category tab bar (starting on **Appearance**, or **All** when a search query is passed) and a bottom details pane. **Enter** toggles booleans or edits a value; **Tab / Shift-Tab** (or **Alt-Right / Alt-Left**) switch tabs; **Ctrl-G** jumps to a tab; **Ctrl-A** searches all categories; **Ctrl-R** resets the selected setting; **Ctrl-E** opens native config; **Esc / Ctrl-C** closes the picker. Text input can be canceled with **Ctrl-C**. Changes apply immediately, not on close. The preview distinguishes explicit global/project settings from effective values; environment overrides can still win. Native defaults, runtime visibility conditions, and graphical theme previews are not exposed by the CLI and are not fabricated.
+
+The **omp-zsh** category is deliberately separate from native **Shell** (which configures the agent's Bash/Eval tools). It covers inline thinking display, Starship badges, OSC 133, TUI handoff, shell-context capture and local check commands. Changes apply to the current shell only; put `export OMP_ZSH_…=…` in `.zshrc` for persistence. It does not alter active sessions, agents, model overrides or keybindings. Native appearance options configure the full `omp` TUI, not the inline renderer.
 
 ---
 
@@ -88,16 +106,16 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 |---|---|---|
 | `:sessions [query\|-]` | `:session`, `:s` | Open interactive `fzf` session browser with live conversation preview, or `-` to toggle back to the previous session |
 | `:sessions list [q]` | `:sessions ls` | Print recent sessions (add `--cwd` / `-c` for current directory; pinned sessions sort first with `★`) |
-| `:session info` | `:info` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, todo count, and goal status/objective/usage |
-| `:resume [id\|query\|-]` | — | Attach by session ID prefix, search query, `-` (previous session), or open picker when omitted |
+| `:session info` | `:info`, `:i` | Print current shell session ID, file path, resolved model, override, service tier, extra dirs, todo count, and goal status/objective/usage |
+| `:resume [id\|query\|-]` | `:rs` | Attach by session ID prefix, search query, `-` (previous session), or open picker when omitted |
 | `:continue [--any\|-]` | `:c` | Attach to most recent session in current directory (`--any` / `-a` for global; `-` toggles back to previous session including recovery after `:new`) |
 | `:pin [id\|query]` | — | Pin active (or matching) session to top of `:sessions` and `omp` TUI resume lists (`<agentDir>/session-pins.json`) |
 | `:unpin [id\|query]` | — | Unpin active (or matching) session |
-| `:rename [title]` | — | Rename active session via RPC (`set_session_name`), or auto-generate a title when omitted |
-| `:fork` | — | Fork active session (including artifacts/spills) via RPC and switch this shell to the forked session |
-| `:tree [-a\|-e\|-c\|-y] [list\|id]` | — | Interactive git-graph `fzf` browser across the active session's full lineage family (`parentSession` forks/rewinds + deleted-ancestor stitching via shared entry IDs + in-session branches) with stable per-lane colors, capped nesting depth, and collapsed linear runs. `-a`/`--all` includes raw `toolResult`/metadata entries; `-e`/`--expanded` expands all runs; `-c`/`--current` scopes to the current session; `-y`/`--yes` skips confirmation prompts. Selecting a non-tip node in *another* session prompts (`[n]` move leaf in-place / `[a]` attach tip / `[f]` rewind into new session / cancel); `^F` confirms before creating a new session. |
-| `:branch [-i\|-y] [list\|#N\|id]` | `:rewind` | Rewind to a previous user message via `fzf` (`Enter`: rewind in a new session leaving current unchanged — prompts `[y/N]` unless `-y`/`--yes`, preloads prompt into ZLE; `Ctrl-I` / `-i` / `--in-place`: rewind in-place keeping the old branch in `:tree`; `Ctrl-O`: `:tree`) |
-| `:new [prompt]` | `:reset` | Detach the current shell session (saving it for `:c -`) so the next `: <prompt>` starts fresh, or immediately send `[prompt]` to the new session |
+| `:rename [title]` | `:rn` | Rename active session via RPC (`set_session_name`), or auto-generate a title when omitted |
+| `:fork` | `:clone` | Fork active session (including artifacts/spills) via RPC and switch this shell to the forked session |
+| `:tree [-a\|-e\|-c\|-y] [list\|id]` | `:tr` | Interactive git-graph `fzf` browser across the active session's full lineage family (`parentSession` forks/rewinds + deleted-ancestor stitching via shared entry IDs + in-session branches) with stable per-lane colors, capped nesting depth, and collapsed linear runs. `-a`/`--all` includes raw `toolResult`/metadata entries; `-e`/`--expanded` expands all runs; `-c`/`--current` scopes to the current session; `-y`/`--yes` skips confirmation prompts. Selecting a non-tip node in *another* session prompts (`[n]` move leaf in-place / `[a]` attach tip / `[f]` rewind into new session / cancel); `^F` confirms before creating a new session. |
+| `:branch [-i\|-y] [list\|#N\|id]` | `:rewind`, `:rw` | Rewind to a previous user message via `fzf` (`Enter`: rewind in a new session leaving current unchanged — prompts `[y/N]` unless `-y`/`--yes`, preloads prompt into ZLE; `Ctrl-I` / `-i` / `--in-place`: rewind in-place keeping the old branch in `:tree`; `Ctrl-O`: `:tree`) |
+| `:new [prompt]` | `:reset`, `:n` | Detach the current shell session (saving it for `:c -`) so the next `: <prompt>` starts fresh, or immediately send `[prompt]` to the new session |
 | `:delete [-f] [-y] [id\|q]` | `:del`, `:rm`, `:sessions delete` | Delete active (or matching/multi-picked) session JSONL, artifacts, and lockfile. Checks `omp session lease` and skips/refuses live sessions unless `-f`/`--force` is passed. Prompts with delete count unless `-y`/`--yes` is passed. |
 
 ### `:sessions` `fzf` Keybindings
@@ -117,8 +135,8 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 |---|---|
 | `:context` | Show context window usage breakdown (tokens, percentage, messages, cost) for the active session via RPC |
 | `:clear [-f]` | Clear live model context in-place by appending a native `reset_boundary` JSONL entry (keeps session ID and on-disk history; checks lease unless `-f`/`--force`) |
-| `:compact [mode] [focus]` | Compact active session context via RPC. Optional mode: `soft`, `remote`, `snapcompact`, `handoff`. Reports `tokensBefore → tokensAfter` when available. |
-| `:handoff [focus]` | Generate a handoff summary for the active session via RPC |
+| `:compact [mode] [focus]` *(alias `:co`)* | Compact active session context via RPC. Optional mode: `soft`, `remote`, `snapcompact`, `handoff`. Reports `tokensBefore → tokensAfter` when available. |
+| `:handoff [focus]` *(alias `:ho`)* | Generate a handoff summary for the active session via RPC |
 | `:shake [elide\|images\|thinking]` | Mechanically prune heavy tool results (`elide`), images (`images`), or thinking blocks (`thinking`) without an LLM call |
 | `:ctx` | Inspect pending Tier 1 shell commands queued for the next turn in the current repo |
 | `:ctx clear` | Clear the in-memory shell command ring buffer |
@@ -157,9 +175,9 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | Command | Action |
 |---|---|
 | `:local [name]` | Browse active session `local://` artifacts via `fzf` with live preview and open in `$VISUAL`/`$EDITOR` |
-| `:browse [url\|query]` | Open last or `fzf`-picked URL from the active session in your browser (`xdg-open`, `open`, `wslview`/`powershell.exe` on WSL; alias: `:url`; also accepts a direct `https://` URL) |
-| `:copy` | Copy the latest assistant reply to the system clipboard |
-| `:copy <kind>` | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, `local` (`local://` artifact), `transcript`/`context` (Markdown since last `/clear`), or `all` (full transcript) |
+| `:browse [url\|query]` *(aliases `:url`, `:open`)* | Open last or `fzf`-picked URL from the active session in your browser (`xdg-open`, `open`, `wslview`/`powershell.exe` on WSL; also accepts a direct `https://` URL) |
+| `:copy` *(alias `:y`)* | Copy the latest assistant reply to the system clipboard |
+| `:copy <kind>` *(alias `:y <kind>`)* | Copy (or `fzf`-pick when multiple exist) a specific item kind: `text`/`reply`, `code`, `cmd`/`command`, `link`/`url`, `local` (`local://` artifact), `transcript`/`context` (Markdown since last `/clear`), or `all` (full transcript) |
 | `:dump` | Print active session Markdown transcript (entries since last `/clear`) |
 | `:dump all` | Print full transcript including pre-`/clear` entries |
 | `:dump anon [args]` | Run `omp anonymize` on the active session file (alias: `:dump anonymize`) |
@@ -172,23 +190,23 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 | Command | Action |
 |---|---|
-| `:todo [subcmd]` | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
-| `:agent [name\|-\|reset\|cycle\|list\|new <name>]` | ForgeCode/OpenCode-style primary agent switcher. Bare `:agent` opens an `fzf` picker (`Enter` switch, `Ctrl-O` switch+prompt, `Ctrl-E` `$EDITOR`, `Ctrl-N` new `.omp/agents/<name>.md`, `Ctrl-X` reset to `build`). Supports `:agent -` toggle previous, `Alt-A` ZLE quick-cycle, and one-shot `:<agent> <prompt>` with automatic model restore. |
-| `:agents [ui\|list\|unpack ...]` | Bare `:agents` opens a 2-tab `fzf` dashboard (`Primary / All` ↔ `Subagents` via `Ctrl-G`, `Ctrl-M` model override, `Ctrl-P` prewalk, `Ctrl-A` advisor, `Ctrl-E` edit, `Ctrl-N` new, `Ctrl-U` `omp agents unpack`). Subcommands like `:agents unpack --project --force` pass through to `omp agents`. |
+| `:todo [subcmd]` *(alias `:td`)* | Bare `:todo` opens an interactive `fzf` task board over `get_state.todoPhases` (`Enter`: start/done toggle, `Ctrl-D`: done, `Ctrl-X`: drop, `Ctrl-R`: rm, `Ctrl-N`: append, `Ctrl-E`: `$EDITOR` Markdown round-trip). Also supports `list`, `append`, `start`, `done`, `drop`, `rm`, `copy`, `export`, `import`, `edit`. |
+| `:agent [name\|-\|reset\|cycle\|list\|new <name>]` *(alias `:a`)* | ForgeCode/OpenCode-style primary agent switcher. Bare `:agent` opens an `fzf` picker (`Enter` switch, `Ctrl-O` switch+prompt, `Ctrl-E` `$EDITOR`, `Ctrl-N` new `.omp/agents/<name>.md`, `Ctrl-X` reset to `build`). Supports `:agent -` toggle previous, `Alt-A` ZLE quick-cycle, and one-shot `:<agent> <prompt>` with automatic model restore. |
+| `:agents [ui\|list\|unpack ...]` *(alias `:ag`)* | Bare `:agents` opens a 2-tab `fzf` dashboard (`Primary / All` ↔ `Subagents` via `Ctrl-G`, `Ctrl-M` model override, `Ctrl-P` prewalk, `Ctrl-A` advisor, `Ctrl-E` edit, `Ctrl-N` new, `Ctrl-U` `omp agents unpack`). Subcommands like `:agents unpack --project --force` pass through to `omp agents`. |
 | `:hub` *(alias `:subagents`)* | Persisted subagent history `fzf` browser scanning `<session>/` JSONLs (`Enter` print transcript, `Ctrl-E` open in `$EDITOR`; live steer/cancel requires persistent `omp-zshd` or `:tui /hub`). |
 | `:cleanse [request] [flags]` | Detect and fix project diagnostics with weighted parallel subagents (`omp cleanse`; supports `-n`/`--agents`, `-m`/`--model`, `-t`/`--tests`, `-a`/`--all`). |
 | `:ps [action] [args]` | Bare `:ps` (or `:ps -a`/`--all`) opens an interactive `fzf` monitor over `omp ps --json` (`Enter` logs, `Ctrl-R` restart, `Ctrl-X` stop, `Ctrl-K` kill, `Ctrl-A` toggle scope). Explicit subcommands (`logs`, `stop`, `kill`, `restart`, `send`, `mode`, `info`, `--json`, `--plain`) pass through to `omp ps`. |
 | `:jobs` / `:tan` / `:vibe` | Status & persistent-process guidance (`:jobs` also prints `omp ps --plain`; `:vibe tui` / `:tan tui` hand off to `:tui`). |
-| `:dirs` / `:add-dir [path]` / `:remove-dir [path]` | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
-| `:move [path]` | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
+| `:dirs` / `:add-dir [path]` (`:ad`) / `:remove-dir [path]` (`:rd`) | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
+| `:move [path]` *(alias `:mv`)* | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
 | `:fresh` | Reset provider stream state for the active session without changing the local transcript |
 | `:trace` | Print the active session's trace URL in `omp`'s stats dashboard |
 | `:mcp [subcmd]` | Manage MCP servers via one-shot RPC (`/mcp list\|add\|remove\|test\|enable\|disable\|reload\|resources\|prompts`) |
 | `:ssh [subcmd]` | Bare `:ssh` opens an interactive `fzf` host browser (`omp ssh list --json`; `Ctrl-A` add, `Ctrl-D` remove); subcommands pass through to `omp ssh` |
-| `:plugins [subcmd]` *(alias `:plugin`)* | Bare `:plugins` opens an interactive `fzf` plugin browser (`omp plugin list --json`; `Ctrl-E` enable, `Ctrl-D` disable, `Ctrl-U` upgrade, `Ctrl-X` uninstall, `Ctrl-I` install, `Ctrl-M` marketplace); `:marketplace` wraps `omp plugin marketplace`; `:reload-plugins` reloads plugins via RPC |
-| `:skills [subcmd]` *(alias `:skill`)* | Bare `:skills` opens a unified interactive `fzf` browser over installed and local `SKILL.md` skills (`Enter`: run `/skill:<name>` with optional args, `Ctrl-I`: info, `Ctrl-U`: update, `Ctrl-X`: uninstall, `Ctrl-F`: search registry). Direct `:skill <name> [args]` and `:skill:<name> [args]` run `/skill:<name>` immediately; `:skills search [q]` searches `skills.omp.sh`. |
-| `:memory [subcmd]` | Long-term memory diagnostics & maintenance via RPC (`/memory view\|stats\|diagnose\|clear\|sync`) |
-| `:forget-approvals` | Clear remembered tool/folder approvals via RPC |
+| `:plugins [subcmd]` *(aliases `:plugin`, `:pl`)* | Bare `:plugins` opens an interactive `fzf` plugin browser (`omp plugin list --json`; `Ctrl-E` enable, `Ctrl-D` disable, `Ctrl-U` upgrade, `Ctrl-X` uninstall, `Ctrl-I` install, `Ctrl-M` marketplace); `:marketplace` (`:mk`) wraps `omp plugin marketplace`; `:reload-plugins` (`:rp`) reloads plugins via RPC |
+| `:skills [subcmd]` *(aliases `:skill`, `:sk`)* | Bare `:skills` opens a unified interactive `fzf` browser over installed and local `SKILL.md` skills (`Enter`: run `/skill:<name>` with optional args, `Ctrl-I`: info, `Ctrl-U`: update, `Ctrl-X`: uninstall, `Ctrl-F`: search registry). Direct `:skill <name> [args]` and `:skill:<name> [args]` run `/skill:<name>` immediately; `:skills search [q]` searches `skills.omp.sh`. |
+| `:memory [subcmd]` *(alias `:mm`)* | Long-term memory diagnostics & maintenance via RPC (`/memory view\|stats\|diagnose\|clear\|sync`) |
+| `:forget-approvals` *(alias `:fa`)* | Clear remembered tool/folder approvals via RPC |
 | `:changelog [full\|last [N]]` *(alias `:news`)* | Show `omp` changelog rendered as terminal Markdown |
 
 ---
@@ -204,18 +222,18 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:stats [args]` | Launch or print usage statistics (`omp stats`) |
 | `:git [rev\|ui]` *(alias `:g`)* | Open `omp`'s native fullscreen split-diff, staging sidebar & commit composer (`omp git [rev]`). Subcommands: `:git ui` (panel UI), `:git status`, `:git branch`, `:git stash`. |
 | `:diff [turn\|staged\|stat\|ref]` *(alias `:d`)* | Fast inline colored git diff (`delta`/`less -FRX` auto-paged). `:diff turn` shows only files changed since the last `:`/`:goal` turn (including new untracked files); `::diff [rev]` opens `omp git [rev]`. |
-| `:commit [instructions\|flags\|--amend]` | Generate commit message and commit (`omp commit`; non-flag text passed as `-c <instructions>`; `--amend` runs `git commit --amend`). Records commit SHA for `:undo`. `::commit` opens visual git UI. |
+| `:commit [instructions\|flags\|--amend]` *(alias `:gc`)* | Generate commit message and commit (`omp commit`; non-flag text passed as `-c <instructions>`; `--amend` runs `git commit --amend`). Records commit SHA for `:undo`. `::commit` (`::gc`) opens visual git UI. |
 | `:commit-preview [ctx]` *(alias `:cp`)* | Generate a Conventional Commit message (`-s`/`--staged`, `-a`/`--all`, `-m <model>`) and preload `git commit -m '...'` into your Zsh prompt buffer (`print -z`) for editing before Enter. |
-| `:undo [commit\|turn\|file\|redo]` | Safe rollback with diff stat & `[y/N]` confirm (`-y` skips confirm): soft-resets last `:commit` (warns if pushed), reverts last agent turn (`:undo turn`), or restores one file. Saves pre-undo snapshot so `:undo redo` reverses it. |
+| `:undo [commit\|turn\|file\|redo]` *(alias `:u`)* | Safe rollback with diff stat & `[y/N]` confirm (`-y` skips confirm): soft-resets last `:commit` (warns if pushed), reverts last agent turn (`:undo turn`), or restores one file. Saves pre-undo snapshot so `:undo redo` reverses it. |
 | `:gs` | Compact git status showing branch, ahead/behind, staged/modified/untracked counts, and `*` markers on files modified in the last agent turn. |
 | `:stash [msg\|pop\|apply\|list]` | Quick `git stash push -u` (with optional message) when dirty, `git stash list` when clean, or forwards standard `git stash` subcommands. |
 | `:gb [name\|-c name\|-]` | Git branch list/switcher (`git switch`, distinct from `:branch` conversation rewind). |
 | `:wt [list\|add\|clear]` *(alias `:worktree`)* | Manage linked Git and `omp` `ovnfs` worktrees (`omp worktree`). |
-| `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`, `::undo`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
+| `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`/`::gc`, `::undo`/`::u`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
-| `:info` *(alias `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
-| `:status [list\|filter]` *(alias `:extensions`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
-| `:help` | Print inline command summary |
+| `:info` *(aliases `:i`, `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, and active todo progress |
+| `:status [list\|filter]` *(aliases `:extensions`, `:ex`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
+| `:help` *(alias `:h`)* | Print inline command summary |
 
 ## ZLE Tab Completion & Terminal Markers
 

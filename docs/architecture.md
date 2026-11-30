@@ -15,6 +15,8 @@
 | `src/suggest.ts` | Bun / TS | One-shot `:suggest` / `:?` command generator using `omp -p --no-session --no-tools` and `modelRoles.smol` |
 | `src/local-cmd.ts` | Bun / TS | Test/lint command detection, bounded failure prompt formatting, image-first clipboard import (`:paste`), `:local` artifact browser, and `:browse` cross-platform URL launcher |
 | `src/fzf.ts` | Bun / TS | Shared `fzf` runner (`runFzf`, `canUseInteractiveFzf`, `formatFzfHeader`, `getFzfPaneWidth`, `getFzfPreviewWindow`, `FZF_BASE_ARGS`, `shQuote`) with responsive multi-line headers & narrow-terminal preview stacking |
+| `src/settings-data.ts` | Bun / TS | Live native configuration adapter: CLI-backed values, categories, enum choices and explicit layers; native validation/persistence; allowlisted shell preference validation and quoted state handoff |
+| `src/settings.ts` | Bun / TS | `:settings` category/search picker, typed editors, redacted previews, `:config` inspection and `$EDITOR` configuration access |
 | `src/omp-pickers.ts` | Bun / TS | Interactive `fzf` browsers for `:modelpreset` (direct `config.yml` YAML persistence), `:ssh`, `:plugins`, `:marketplace`, unified `:skills`, `:status`/`:extensions` Control Center, `:dirs`/`:add-dir`/`:remove-dir` (in-place `Ctrl-D` live reload), and any-path `:move` (`move-dir`) |
 | `src/tree-graph.ts` | Bun / TS | Unified multi-session git-graph DAG builder (`parentSession` + deleted-ancestor stitching via shared entry IDs), crossing-free sequential `L+1` lane rails, collapsible linear runs, monochrome role typography, and Markdown previews for `:tree` |
 | `src/rpc-ui.ts` | Bun / TS | RPC v2 `rpc_chunk` frame reassembly, `@image` attachment extraction, `/dev/tty` interactive approval prompts (`select`, `confirm`, `input`, `editor`) |
@@ -41,15 +43,16 @@
 4. On turn end, queries `get_state` for authoritative session ID/file/model and writes a shell-quoted state file sourced back into Zsh.
 
 ### 3. Maintenance & Local Commands
-- **Local (<20 ms):** `:model`, `:changemodel`/`:cm`, `:effort`, `:agent`, `:agents`, `:hub`/`:subagents`, `:sessions`, `:resume`, `:continue`, `:pin`, `:unpin`, `:delete`, `:clear`, `:copy`, `:dump`, `:edit`, `:status`, `:ctx`, `:doctor`, `:new`, `:diff`, `:gs`, `:undo`, `:stash`, `:gb` operate directly on JSONL/JSON/YAML/SQLite/Git/env via `src/cli.ts`, `src/agents.ts`, `src/git.ts`, or pure Zsh.
+- **Local (<20 ms):** `:model`/`:m`, `:config-model`/`:cm`, `:effort`/`:ef`, `:agent`/`:a`, `:agents`/`:ag`, `:hub`/`:subagents`, `:sessions`/`:s`, `:resume`/`:rs`, `:continue`/`:c`, `:pin`, `:unpin`, `:delete`/`:rm`, `:clear`, `:copy`/`:y`, `:dump`, `:edit`/`:ed`, `:status`/`:ex`, `:ctx`, `:doctor`, `:new`/`:n`, `:diff`/`:d`, `:gs`, `:undo`/`:u`, `:stash`, `:gb` operate directly on JSONL/JSON/YAML/SQLite/Git/env via `src/cli.ts`, `src/agents.ts`, `src/git.ts`, or pure Zsh.
 - **CLI passthrough:** `:export`, `:share`, `:dump anon`, `:usage`, `:stats`, `:cleanse`, `:agents unpack`, `:ps <subcmd>`, `:git` (`:g`, `::diff`), `:wt`, `:commit`, `:login` invoke `omp` subcommands directly.
 - **One-shot RPC / print:** `:compact`, `:handoff`, `:shake`, `:rename`, `:fork`, `:btw`, `:context`, `:tools`, `:logout`, `:export --themes` run `src/rpc-cmd.ts`; `:suggest`/`:?` runs `src/suggest.ts`; `:commit-preview`/`:cp` runs `src/git.ts`; `:ask`/`:sage`, `:plan`, `:architect`/`:arch`, `:<agent> <prompt>`, `:autoresearch`, and `:retry`/`:r` stream through `src/runner.ts`.
+- **Settings:** `:settings` queries the installed binary's `omp config list` (categories/enum choices) and JSON lists (effective/global/project values). It does not import a potentially mismatched global npm package or launch an LLM. Native writes use `omp config set/reset`; shell-only preferences return quoted state to the parent Zsh. Preview snapshots are private temporary files, redacted and removed on exit. Native TUI components, defaults, conditional visibility and live theme previews are unavailable through this CLI boundary; the UI exposes this limitation instead of maintaining a duplicate schema.
 ---
 
 ### 4. Quick Prompts, Local Checks & Shell Execution
 - **`:ok`** builds a fixed approval prompt with optional extra instructions and uses the normal inline runner.
 - **`:test` / `:lint`** run the explicit check command, or ask `src/local-cmd.ts` to resolve it using `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` or project files. Zsh streams and captures combined output with `tee`, reading the check's own exit status from `pipestatus`. Success makes no RPC call; failure uses `src/local-cmd.ts` to format bounded output for the normal prompt runner.
-- **`:run` / `:!`** pass the raw command to `src/rpc-cmd.ts`. After optional terminal confirmation, the worker issues native `bash` RPC with `excludeFromContext` and prints the result. `omp` records the `bashExecution` entry itself; no `prompt` RPC or model turn is sent.
+- **`:run` / `:!`** pass the raw command to `src/rpc-cmd.ts`. After optional terminal confirmation, the worker issues native `bash` RPC and prints the result. `omp` records the `bashExecution` entry itself; no `prompt` RPC or model turn is sent.
 - **`:paste`** uses `src/local-cmd.ts` to retrieve an image or text and write a shell-quoted prompt, summary, and optional temporary attachment path. Zsh sources the state, invokes the inline runner (whose image parser recognizes the `@path`), and removes the temporary files.
 
 ---
@@ -71,6 +74,7 @@ Test suites live under `tests/`:
 - `tests/rpc-ui.test.ts` — RPC chunk reassembly, image extraction, TTY UI handling
 - `tests/session.test.ts` — JSONL parsing, multi-select batch deletion & reopen loop, `readConfigModelRole`, `runner.ts` `--prewalk`/`--plan-yolo` forwarding, breadcrumbs, TUI exit reconciliation
 - `tests/slash-commands.test.ts` — slash command helpers, `:effort`, `:cm`, `:btw`, `:tools`, `:logout`, `:tree`/`:branch`
+- `tests/settings-data.test.ts`, `tests/settings.test.ts`, `tests/settings-shell.test.ts` — native metadata and CRUD, redaction, shell preference validation and parent-shell state handoff, picker/CLI behavior
 - `tests/starship.test.ts` — `bin/omp-starship-model` formatting, effort glyphs, todo+goal ticker, compaction/reset handling, caching
 - `tests/suggest.test.ts` — `:suggest` / `:?` command cleaning, `smol` model resolution, and `omp` argument building
 - `tests/term-context.test.ts` — secret/noise filtering, repo scoping, extension injection/ack & shutdown state capture
