@@ -30,6 +30,8 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   typeset -g OMP_ZSH_PREV_SESSION_FILE=""
   typeset -ga _OMP_ZSH_AGENT_NAMES=()
   typeset -ga _OMP_ZSH_PENDING_PASTE_FILES=()
+  typeset -gA _OMP_ZSH_PASTE_STORE=()
+  typeset -gi _OMP_ZSH_PASTE_SEQ=0
 fi
 if (( ! ${+OMP_ZSH_EXTRA_DIRS} )); then
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -39,6 +41,10 @@ if (( ! ${+_OMP_ZSH_AGENT_NAMES} )); then
 fi
 if (( ! ${+_OMP_ZSH_PENDING_PASTE_FILES} )); then
   typeset -ga _OMP_ZSH_PENDING_PASTE_FILES=()
+fi
+if (( ! ${+_OMP_ZSH_PASTE_STORE} )); then
+  typeset -gA _OMP_ZSH_PASTE_STORE=()
+  typeset -gi _OMP_ZSH_PASTE_SEQ=0
 fi
 # Shell-local terminal command context ring buffer (Tier 1: metadata only).
 # Kept non-exported so each shell maintains its own isolated history & watermarks.
@@ -187,7 +193,7 @@ _omp_zsh_print_help() {
   for cmd desc in "${entries[@]}"; do
     printf '  %-*s  %s\n' "$max_w" "$cmd" "$desc"
   done
-  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Use ": /<cmd>" (with a space) for omp slash prompts. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
+  print -r -- $'\e[2;38;5;245m  Note: ::<git-cmd> opens visual UI (e.g. ::diff, ::commit). Symbol shortcuts (:>, :;, :?, :+, :!) accept text with or without a space. Newlines: Shift+Enter, Alt+Enter, Ctrl+J, or trailing \\ + Enter. Large pastes collapse to [Paste #N, ...] and expand on Enter. Use ": /<cmd>" (with a space) for omp slash prompts. Prefix with a space (" : ...") for Zsh builtin ":".\e[0m'
 }
 
 _omp_zsh_prune_stale_session() {
@@ -1232,7 +1238,14 @@ _omp_zsh_run_prompt() {
   if (( ${#extra_args[@]} > 0 )); then
     runner_args+=("${extra_args[@]}")
   fi
-  runner_args+=(-- "$prompt")
+  local prompt_file=""
+  if (( ${#prompt} > 32768 )); then
+    prompt_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-prompt.XXXXXX") || { rm -f "$state_file"; return 1; }
+    print -rn -- "$prompt" > "$prompt_file"
+    runner_args+=(--prompt-file "$prompt_file")
+  else
+    runner_args+=(-- "$prompt")
+  fi
 
   local ack_file="" rc
   if (( ! skip_term_ctx )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
@@ -1261,7 +1274,7 @@ _omp_zsh_run_prompt() {
     _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
     rm -f "$ack_file"
   fi
-  rm -f "$state_file"
+  rm -f "$state_file" ${prompt_file:+"$prompt_file"}
   if (( ${#_OMP_ZSH_PENDING_PASTE_FILES[@]} > 0 )); then
     local _pf
     local -a _remaining_pf=()
@@ -2846,7 +2859,7 @@ typeset -g _OMP_ZSH_HIDE_PROMPT=0
 _omp_zsh_term_preexec() {
   [[ "${OMP_ZSH_TERM_CONTEXT:-1}" != "1" ]] && return 0
   local raw="$1"
-  [[ -z "$raw" ]] && return 0
+  [[ -z "$raw" || "$raw" == "_omp_zsh_exec_pending"* ]] && return 0
   if _omp_zsh_term_is_sensitive "$raw"; then
     _OMP_ZSH_TERM_PENDING_CMD=""
     return 0
@@ -2928,33 +2941,107 @@ _omp_zsh_precmd() {
     _OMP_ZSH_HIDE_PROMPT=0
   fi
   if [[ -n "$_OMP_ZSH_PENDING_RAW" ]]; then
-    local raw="$_OMP_ZSH_PENDING_RAW"
     _OMP_ZSH_PENDING_RAW=""
-    (( $+functions[prompt_starship_preexec] )) && prompt_starship_preexec "$raw" "$raw" "$raw"
-    local _omp_osc=0
-    _omp_zsh_osc133_enabled && _omp_osc=1
-    (( _omp_osc )) && print -rn -- $'\e]133;C\a'
-    _omp_zsh_dispatch "$raw"
-    local _omp_rc=$?
-    (( _omp_osc )) && print -rn -- $'\e]133;D;'${_omp_rc}$'\a'
-    return $_omp_rc
   fi
 }
 
-# Run before prompt_starship_precmd so Starship sees updated session model/duration and we capture true $?
+_omp_zsh_zshaddhistory() {
+  [[ "$1" == "_omp_zsh_exec_pending"* ]] && return 1
+  return 0
+}
+
+_omp_zsh_exec_pending() {
+  if (( _OMP_ZSH_HIDE_PROMPT )); then
+    # Erase the single transient synthetic command line left by `zle .accept-line`
+    [[ -t 1 && "${TERM:-}" != "dumb" ]] && print -rn -- $'\e[1A\r\e[2K'
+    PROMPT="$_OMP_ZSH_SAVED_PROMPT"
+    RPROMPT="$_OMP_ZSH_SAVED_RPROMPT"
+    _OMP_ZSH_HIDE_PROMPT=0
+  fi
+  local raw="$_OMP_ZSH_PENDING_RAW"
+  _OMP_ZSH_PENDING_RAW=""
+  [[ -z "$raw" ]] && return 0
+  local _omp_osc=0
+  _omp_zsh_osc133_enabled && _omp_osc=1
+  (( _omp_osc )) && print -rn -- $'\e]133;C\a'
+  _omp_zsh_dispatch "$raw"
+  local _omp_rc=$?
+  (( _omp_osc )) && print -rn -- $'\e]133;D;'${_omp_rc}$'\a'
+  return $_omp_rc
+}
+
+# Run before prompt_starship_precmd so Starship sees updated session model/duration and true $?
 preexec_functions=("${(@)preexec_functions:#_omp_zsh_term_preexec}" _omp_zsh_term_preexec)
 precmd_functions=(_omp_zsh_precmd "${(@)precmd_functions:#_omp_zsh_precmd}")
+zshaddhistory_functions=(_omp_zsh_zshaddhistory "${(@)zshaddhistory_functions:#_omp_zsh_zshaddhistory}")
+
+_omp_zsh_store_paste_text() {
+  emulate -L zsh
+  local text="$1"
+  (( _OMP_ZSH_PASTE_SEQ++ ))
+  local id="$_OMP_ZSH_PASTE_SEQ"
+  _OMP_ZSH_PASTE_STORE[$id]="$text"
+  # Retain the 20 most recent paste bodies so Up-arrow recall can re-expand them
+  if (( ${#_OMP_ZSH_PASTE_STORE} > 20 )); then
+    local -i min_keep=$(( _OMP_ZSH_PASTE_SEQ - 19 ))
+    local k
+    for k in "${(@k)_OMP_ZSH_PASTE_STORE}"; do
+      (( k < min_keep )) && unset "_OMP_ZSH_PASTE_STORE[$k]"
+    done
+  fi
+  local -a _lines=("${(@ps:\n:)text}")
+  local -i line_count=${#_lines} char_count=${#text}
+  local -i line_thresh="${OMP_ZSH_PASTE_COLLAPSE_LINES:-6}"
+  if (( line_thresh > 0 && line_count >= line_thresh )); then
+    REPLY="[Paste #${id}, +${line_count} lines]"
+  else
+    REPLY="[Paste #${id}, ${char_count} chars]"
+  fi
+}
+
+_omp_zsh_expand_paste_markers() {
+  emulate -L zsh
+  local text="$1"
+  if (( ${#_OMP_ZSH_PASTE_STORE} == 0 )) || [[ "$text" != *'[Paste #'* ]]; then
+    REPLY="$text"
+    return 0
+  fi
+  local out="" rest="$text" pid
+  local pat='\[Paste #([0-9]+)(, (\+[0-9]+ lines|[0-9]+ chars))?\]'
+  while [[ "$rest" =~ $pat ]]; do
+    (( MBEGIN > 1 )) && out+="${rest[1,MBEGIN-1]}"
+    pid="${match[1]}"
+    if (( ${+_OMP_ZSH_PASTE_STORE[$pid]} )); then
+      out+="${_OMP_ZSH_PASTE_STORE[$pid]}"
+    else
+      out+="$MATCH"
+    fi
+    rest="${rest[MEND+1,-1]}"
+  done
+  out+="$rest"
+  REPLY="$out"
+}
 
 _omp_zsh_accept_line() {
   if [[ "$CONTEXT" == start && "$BUFFER" == :* ]]; then
     local raw="$BUFFER"
     local body="${raw#:}"
+    # Trailing unescaped `\` + Enter inserts a newline inside `:` prompts (except `:run` / `:!`)
+    if [[ "$body" != ('!'*|run[[:space:]]*) ]]; then
+      local _bs_rest="${LBUFFER##*[^\\]}"
+      if (( ${#_bs_rest} % 2 == 1 )); then
+        LBUFFER="${LBUFFER%\\}"$'\n'
+        return 0
+      fi
+    fi
     local trimmed="${body#"${body%%[![:space:]]*}"}"
     if [[ -n "$trimmed" ]]; then
-      # Save the original `: ...` line to history instead of a rewritten command
+      # Save the compact `: ...` line to history instead of the synthetic runner command
       print -s -- "$raw" 2>/dev/null
-      # Commit `: ...` visually, exit ZLE with empty hidden prompt, and run outside ZLE in precmd
-      _OMP_ZSH_PENDING_RAW="$raw"
+      local REPLY=""
+      _omp_zsh_expand_paste_markers "$raw"
+      # Commit `: ...` visually, exit ZLE, and execute as a real command so `$?` and Starship update accurately
+      _OMP_ZSH_PENDING_RAW="$REPLY"
       _OMP_ZSH_SAVED_PROMPT="$PROMPT"
       _OMP_ZSH_SAVED_RPROMPT="$RPROMPT"
       _OMP_ZSH_HIDE_PROMPT=1
@@ -2963,7 +3050,7 @@ _omp_zsh_accept_line() {
       zle -I
       PROMPT=""
       RPROMPT=""
-      BUFFER=""
+      BUFFER="_omp_zsh_exec_pending"
       CURSOR=0
       zle .accept-line
       return 0
@@ -3355,10 +3442,7 @@ _omp_zsh_paste_clipboard_into_buffer() {
     zle -M "Attached ${OMP_ZSH_CLIP_SUMMARY}"
     return 0
   elif [[ "$OMP_ZSH_CLIP_KIND" == "text" && -n "$OMP_ZSH_CLIP_INSERT" ]]; then
-    local formatted
-    formatted=$(_omp_zsh_format_paste_text "$OMP_ZSH_CLIP_INSERT")
-    LBUFFER+="$formatted"
-    zle redisplay
+    _omp_zsh_insert_pasted_text "$OMP_ZSH_CLIP_INSERT"
     return 0
   fi
   if (( ! image_only )); then
@@ -3366,6 +3450,63 @@ _omp_zsh_paste_clipboard_into_buffer() {
     zle -M "${OMP_ZSH_CLIP_SUMMARY:-Clipboard is empty}"
   fi
   return 1
+}
+
+_omp_zsh_insert_pasted_text() {
+  local pasted="$1"
+  [[ -z "$pasted" ]] && return 0
+  # Normalize CRLF / CR line endings to LF
+  pasted="${pasted//$'\r\n'/$'\n'}"
+  pasted="${pasted//$'\r'/$'\n'}"
+
+  local -i line_thresh="${OMP_ZSH_PASTE_COLLAPSE_LINES:-6}"
+  local -i char_thresh="${OMP_ZSH_PASTE_COLLAPSE_CHARS:-400}"
+  local -a _pl=("${(@ps:\n:)pasted}")
+  local -i line_count=${#_pl}
+  local -i char_count=${#pasted}
+
+  local formatted="$pasted"
+  local is_path_rewrite=0
+  if (( char_count <= 4096 )); then
+    formatted=$(_omp_zsh_format_paste_text "$pasted")
+    local pasted_trim="$pasted" fmt_trim="$formatted"
+    while [[ "$pasted_trim" == *$'\n' ]]; do pasted_trim="${pasted_trim%$'\n'}"; done
+    while [[ "$fmt_trim" == *$'\n' ]]; do fmt_trim="${fmt_trim%$'\n'}"; done
+    [[ "$fmt_trim" != "$pasted_trim" ]] && is_path_rewrite=1
+  fi
+
+  if [[ "$BUFFER" == :* ]] && (( ! is_path_rewrite )); then
+    local should_collapse=0
+    (( line_thresh > 0 && line_count >= line_thresh )) && should_collapse=1
+    (( char_thresh > 0 && char_count > char_thresh )) && should_collapse=1
+    if (( should_collapse )); then
+      local REPLY=""
+      _omp_zsh_store_paste_text "$pasted"
+      local marker="$REPLY"
+      if [[ -n "$LBUFFER" && "$LBUFFER" != *[[:space:]] ]]; then
+        LBUFFER+=" ${marker}"
+      else
+        LBUFFER+="${marker}"
+      fi
+      zle redisplay
+      return 0
+    fi
+  fi
+
+  LBUFFER+="$formatted"
+  zle redisplay
+}
+
+_omp_zsh_newline_widget() {
+  LBUFFER+=$'\n'
+}
+
+_omp_zsh_ctrl_j_widget() {
+  if [[ "$BUFFER" == :* ]]; then
+    LBUFFER+=$'\n'
+    return 0
+  fi
+  zle "${_OMP_ZSH_ORIG_CTRLJ_WIDGET:-accept-line}"
 }
 
 _omp_zsh_paste_image_widget() {
@@ -3395,10 +3536,7 @@ _omp_zsh_bracketed_paste() {
     _omp_zsh_paste_clipboard_into_buffer --image-only || true
     return
   fi
-  local formatted
-  formatted=$(_omp_zsh_format_paste_text "$pasted")
-  LBUFFER+="$formatted"
-  zle redisplay
+  _omp_zsh_insert_pasted_text "$pasted"
 }
 
 _omp_zsh_bind_widgets() {
@@ -3427,14 +3565,39 @@ _omp_zsh_bind_widgets() {
       typeset -g _OMP_ZSH_ORIG_CTRLV_WIDGET="quoted-insert"
     fi
   fi
+  if [[ -z "${_OMP_ZSH_ORIG_CTRLJ_WIDGET:-}" ]]; then
+    local _omp_cj_bind="${$(bindkey '^J' 2>/dev/null)##* }"
+    _omp_cj_bind="${_omp_cj_bind#\"}"
+    _omp_cj_bind="${_omp_cj_bind%\"}"
+    _omp_cj_bind="${_omp_cj_bind#\'}"
+    _omp_cj_bind="${_omp_cj_bind%\'}"
+    if [[ -n "$_omp_cj_bind" && "$_omp_cj_bind" != "_omp_zsh_ctrl_j_widget" && "$_omp_cj_bind" != "undefined-key" ]]; then
+      typeset -g _OMP_ZSH_ORIG_CTRLJ_WIDGET="$_omp_cj_bind"
+    else
+      typeset -g _OMP_ZSH_ORIG_CTRLJ_WIDGET="accept-line"
+    fi
+  fi
   zle -N accept-line _omp_zsh_accept_line
   zle -N _omp_zsh_complete_widget
   zle -N _omp_zsh_cycle_agent_widget
   zle -N _omp_zsh_paste_image_widget
   zle -N _omp_zsh_ctrl_v_widget
+  zle -N _omp_zsh_newline_widget
+  zle -N _omp_zsh_ctrl_j_widget
   zle -N bracketed-paste _omp_zsh_bracketed_paste
   bindkey '^I' _omp_zsh_complete_widget
   bindkey '^V' _omp_zsh_ctrl_v_widget
+  bindkey '^J' _omp_zsh_ctrl_j_widget
+  bindkey '^[^M' _omp_zsh_newline_widget
+  bindkey '^[^J' _omp_zsh_newline_widget
+  bindkey $'\e[13;2u' _omp_zsh_newline_widget
+  bindkey $'\e[27;2;13~' _omp_zsh_newline_widget
+  bindkey $'\e[13;5u' _omp_zsh_newline_widget
+  bindkey $'\e[27;5;13~' _omp_zsh_newline_widget
+  local _omp_newline_key="${OMP_ZSH_NEWLINE_KEY:-}"
+  if [[ -n "$_omp_newline_key" ]]; then
+    bindkey "$_omp_newline_key" _omp_zsh_newline_widget
+  fi
   local _omp_cycle_key="${OMP_ZSH_AGENT_CYCLE_KEY-^[a}"
   if [[ -n "$_omp_cycle_key" ]]; then
     bindkey "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
@@ -3448,6 +3611,16 @@ _omp_zsh_bind_widgets() {
     bindkey -M viins '^I' _omp_zsh_complete_widget
     bindkey -M viins '^M' accept-line
     bindkey -M viins '^V' _omp_zsh_ctrl_v_widget
+    bindkey -M viins '^J' _omp_zsh_ctrl_j_widget
+    bindkey -M viins '^[^M' _omp_zsh_newline_widget
+    bindkey -M viins '^[^J' _omp_zsh_newline_widget
+    bindkey -M viins $'\e[13;2u' _omp_zsh_newline_widget
+    bindkey -M viins $'\e[27;2;13~' _omp_zsh_newline_widget
+    bindkey -M viins $'\e[13;5u' _omp_zsh_newline_widget
+    bindkey -M viins $'\e[27;5;13~' _omp_zsh_newline_widget
+    if [[ -n "$_omp_newline_key" ]]; then
+      bindkey -M viins "$_omp_newline_key" _omp_zsh_newline_widget
+    fi
     if [[ -n "$_omp_cycle_key" ]]; then
       bindkey -M viins "$_omp_cycle_key" _omp_zsh_cycle_agent_widget
     fi
@@ -3481,8 +3654,8 @@ typeset -gA ZSH_HIGHLIGHT_STYLES
 : ${ZSH_HIGHLIGHT_STYLES[omp-arg]:=none}
 : ${ZSH_HIGHLIGHT_STYLES[omp-prompt]:=none}
 : ${ZSH_HIGHLIGHT_STYLES[omp-file-ref]:=fg=cyan,underline}
+: ${ZSH_HIGHLIGHT_STYLES[omp-paste-ref]:=fg=magenta,bold}
 : ${ZSH_HIGHLIGHT_STYLES[omp-inline-code]:=fg=yellow}
-
 _omp_zsh_hl_add() {
   local -i start=$1 end=$2
   local style_key=$3
@@ -3502,11 +3675,24 @@ _omp_zsh_hl_prompt_body() {
   (( start_i <= len )) || return
 
   _omp_zsh_hl_add $(( start_i - 1 )) $len omp-prompt
+  (( len <= 4000 )) || return
 
   local -i i=$start_i j
   local ch
   while (( i <= len )); do
     ch="${buf[i]}"
+    # Collapsed large-paste marker: `[Paste #N, +M lines]` or `[Paste #N, K chars]`
+    if [[ "$ch" == "[" && "${buf[i,i+6]}" == "[Paste " ]]; then
+      j=$(( i + 7 ))
+      while (( j <= len )) && [[ "${buf[j]}" != "]" ]]; do
+        (( j++ ))
+      done
+      if (( j <= len )) && [[ "${buf[i,j]}" =~ '^\[Paste #[0-9]+(, (\+[0-9]+ lines|[0-9]+ chars))?\]$' ]]; then
+        _omp_zsh_hl_add $(( i - 1 )) $j omp-paste-ref
+        i=$(( j + 1 ))
+        continue
+      fi
+    fi
     # Matched inline backtick span
     if [[ "$ch" == '`' ]]; then
       j=$(( i + 1 ))
@@ -3835,6 +4021,9 @@ _omp_zsh_install_highlighter() {
   (( $+functions[_omp_zsh_orig_main_paint] )) && return 0
   functions[_omp_zsh_orig_main_paint]="${functions[_zsh_highlight_highlighter_main_paint]}"
   _zsh_highlight_highlighter_main_paint() {
+    if (( _OMP_ZSH_HIDE_PROMPT )) || [[ "$BUFFER" == "_omp_zsh_exec_pending" ]]; then
+      return
+    fi
     if [[ "$BUFFER" == :* ]]; then
       _omp_zsh_highlight_paint
       return

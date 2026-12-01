@@ -1,0 +1,302 @@
+# `omp-zsh` Next Plan (`v2-next` / Code Name: `next`)
+
+Design and roadmap for the next major generation of `omp-zsh` (**`v2`**, code name **`next`**), consolidating the remaining post-`v1.0.0` backlog alongside researched porting candidates from **OpenCode** and **Oh My OpenCode / Oh My OpenAgent (`omo`)**.
+
+---
+
+## 1. Dual-Branch Strategy (`master` / `v1.x` vs `v2-next`)
+
+`omp-zsh` maintains two parallel development tracks after `v1.0.0`:
+
+| Branch | Release Track | Charter | What Belongs Here |
+|---|---|---|---|
+| `master` | **`v1.x`** | Faithful, zero-daemon Zsh shell integration for upstream `omp` | Bug fixes, ZLE/highlighter/completion polish, upstream `omp` CLI/RPC/slash-command parity, `:git` / `:settings` / `:sessions` improvements, documentation, and housekeeping |
+| `v2-next` | **`next` (`v2.x`)** | Beyond-OMP orchestration, persistent shell runtime, and multi-model agent workflows | Everything from `master` (merged/cherry-picked continuously) **plus** aggressive features that expand beyond stock `omp` capabilities: `omp-zshd` daemon, extension hook harness, Ultrawork/Ralph autonomous loops, boulder-backed plan→execute workflows, semantic category/fallback routing, Team Mode + `tmux` orchestration, pull-based scrollback, and predictive ZLE |
+
+### Boundary Rule
+- **Ships on both (`master` + `v2-next`):** Wraps an existing `omp` primitive (CLI, RPC, session JSONL, config) or improves pure Zsh/`fzf`/Git shell ergonomics without introducing a resident daemon or new orchestration state machine.
+- **Ships on `v2-next` only:** Introduces a persistent per-shell runtime (`omp-zshd`), a bundled `omp` extension hook pipeline, cross-session orchestration state (`.omp-zsh/`), multi-model delegation/fallback policies, or shell-native workflows that `omp` itself does not provide.
+
+### Merge Flow
+1. Core fixes and `v1.x` features land on `master` first, then fast-forward/merge into `v2-next`.
+2. `v2-next`-only subsystems live in isolated modules (`src/daemon/`, `src/next/`, `extensions/next-*`) so merging `master` → `v2-next` stays low-conflict.
+3. Experimental `v2-next` features are opt-in via `OMP_ZSH_NEXT=1` or explicit command/config flags until `v2.0.0` stabilization.
+
+---
+
+## 2. Remaining Backlog (Carried Forward)
+
+*All `v1.0.0` prerequisites—including `:/<cmd>` deprecation removal, 4-layer aliases, `:config-model`, `:settings`, `:agent`/`:agents`, Phase 1 Git workflow, and foreground `:goal`—are already shipped. Below are the remaining unshipped items, tagged by target track.*
+
+### 2.1 Remaining `omp` Slash Commands & Local Polish (`v1.x` + `next`)
+
+| `omp` Surface | Description | Upstream Mechanism | Implementation Path | Track |
+|---|---|---|---|---|
+| `/security <subcmd>` | OMP-native security scans | RPC (`/security`) | One-shot RPC `/security` (optional `fzf` over `scans` → `show`) | `v1.x` + `next` |
+| `/setup` (`providers`) | Provider onboarding wizard | CLI (`omp setup`) | Direct CLI passthrough `:setup` → `omp setup` | `v1.x` + `next` |
+| `/omfg` / `ttsr` | Inspect & test TTSR rules | CLI (`omp ttsr list\|test\|scan --json`) | `fzf` rule inspector (`Enter` view/test); complaint forging stays in `:tui` | `v1.x` + `next` |
+| `/prewalk`, `/advisor`, `/extended-context`, `/skillful`, `/computer`, `/browser` | Per-session mode toggles | CLI flags (`--prewalk`, `--advisor`, `--config`) | Optional shell env toggles (`OMP_ZSH_PREWALK=1`, `OMP_ZSH_ADVISOR=1`, …) mirroring `:fast`/`:slow` (note: per-agent `prewalk`/`advisor` already work via `:agent`/`:agents`) | `v1.x` + `next` |
+| Auto-`$PAGER` for long static output | Auto-pipe `:changelog full` / `:dump` into `less -FRX` when taller than terminal height | Local (`src/rpc-cmd.ts` / `src/cli.ts`) | Reuse `src/git.ts` pager helper | `v1.x` + `next` |
+
+**Already covered or intentionally TUI-only:**
+- Prompt-expanding commands (`/review [ref|#N|!N] [focus]`, `/annotate code-review [focus]`, `/ratchet [goal]`, and custom `.omp/commands/*.md`) already work inline via `: /<cmd> [args]`.
+- TUI-only overlays (`/hotkeys`, `/debug`, `/extensions` live toggles, `/collab`/`/join`/`/leave`, `/live`, `/record`, `/restart`, `/exit`, `/quit`) remain in `:tui` unless upstream adds an `--open-overlay` / `--command` CLI flag.
+
+### 2.2 Unified Git Workflow — Phase 2 & 3 (`v1.x` + `next`)
+
+*(Phase 1 shipped in `v0.7.0`: `:git`/`:g`, `::` prefix, pre-turn `write-tree` snapshots, `:diff`/`:d`, `:commit` + `--amend` + SHA tracking, `:commit-preview`/`:cp`, reversible `:undo`, `:gs`, `:stash`, `:gb`, `:wt` passthrough.)*
+
+- **Phase 2 — Multi-Mode `:git ui` `fzf` Panel & `:wt` Worktree Manager (`v1.x` + `next`):**
+  - 5-mode `fzf` panel (`Ctrl-G` cycle: **Changes** → **Commits** → **Worktrees** → **Stashes** → **Branches**) built on `src/fzf.ts`:
+    - `Tab` multi-select stage/discard with count confirm
+    - `Enter` toggle/switch/`cd`
+    - `Ctrl-O` → native `omp git` split-diff round-trip (returning to `:git ui`)
+    - `Ctrl-C` → `omp commit`
+    - `Ctrl-P` → `:commit-preview` ZLE preload
+    - `Ctrl-X` → discard/drop with confirm
+  - Upgrade `::commit`, `::undo`, `::gs`, `::stash`, `::gb`, `::wt` to open `:git ui <mode>` directly (`::diff` stays `omp git`).
+  - Interactive `:wt [branch|add|clear]` unifying `git worktree list --porcelain` + `omp worktree list --json` (`ovnfs` + session bindings) + RPC `/wt <branch>` + Zsh `cd` sync.
+- **Phase 3 — Agent-Aware Git Polish (`v1.x` + `next`):**
+  - `:review [ref|turn] [focus]` shortcut + `:diff --ask` / `Ctrl-R` in `:git ui` sending selected file/commit/turn diffs to the active session or `: /review`.
+
+### 2.3 Release & Codebase Housekeeping (`v1.x` + `next`)
+
+- **`omp-zsh update --version latest`:** Add `git ls-remote --tags --sort=-v:refname` resolution in `bin/omp-zsh` so users can track the highest `vX.Y.Z` tag (with `--ref master` / `--ref v2-next` for edge tracks).
+- **Consolidate remaining inline `fzf` wrappers:** Migrate remaining inline `spawnSync("fzf", ...)` calls in `src/rpc-cmd.ts` and `src/local-cmd.ts` onto `src/fzf.ts`.
+
+### 2.4 Persistent Per-Shell Supervisor (`omp-zshd`) & Live Agent/Job Operations (`next`)
+
+Consolidates persistent-process goals (`:goal --bg`, `:steer`, `:queue`, `:pause`, `:loop`) and live agent/job operations (`:hub`/`:subagents`, `:jobs`, `:tan`, `:vibe`, `:autoresearch --bg`).
+
+- **Transport & Lifecycle:** Lightweight Bun supervisor per shell owning one resident `omp --mode rpc --resume <id>` over `$XDG_RUNTIME_DIR/omp-zsh/shell-<pid>.sock`, cleaned up via `zshexit` hook + parent-PID liveness reaping. Opt-in via `OMP_ZSH_DAEMON=1` or automatically started on stateful commands.
+- **Session Lease Hygiene:** `:tui` cleanly pauses/hands off the daemon's RPC lease before opening TUI and re-attaches on exit.
+- **Detached Approvals (`:approve` / `:watch`):** Parks incoming `extension_ui_request` frames, raises a Starship alert badge (`⚠ approve`), and resolves via `:approve` or `:watch` (`Ctrl-C` detaches without killing the background turn).
+- **Capabilities Unlocked:**
+  1. **Background Autonomous Loops:** `:goal --bg <obj>`, `:autoresearch --bg <goal>`, `:loop`, live `:steer` / `:queue` / `:pause`, and **<50 ms** warm prompt latency.
+  2. **Live `:hub` / `:subagents`:** Queries live RPC `get_subagents` + `get_subagent_messages`, adding **`Ctrl-T` steer (`steer_subagent`)**, **`Ctrl-X` cancel (`cancel_subagent`)**, and **`Enter` live stream** (avoiding `Ctrl-S` due to PTY `IXON`).
+  3. **Live `:jobs`:** Queries in-process `session.getAsyncJobTree()` and `/jobs kill <id|all>` over the resident RPC pipe.
+  4. **Background `:tan <work>`:** Forks/clones the current session into a daemon-managed background RPC worker (`:tan list|show|steer|inject|cancel`, Starship `⚡ tan 1`) without waiting for upstream RPC `tan`.
+  5. **Unified 4-Tab Operations Center (`fzf`):** `Ctrl-G` cycles **Subagents** → **Jobs** → **Tan/Vibe Workers** → **Daemon Services (`omp ps`)**.
+  6. **Native `:vibe` Parity (Upstream Dependency):** Requires both `omp-zshd` and upstream RPC commands (`vibe_mode` / `get_vibe_workers`) over `VibeSessionRegistry`; until then `:vibe` hands off to `:tui`.
+
+### 2.5 Planning Mode — Phase B (`v1.x` local loop / `next` full review loop)
+
+*(Phase A shipped in `v0.8.0`: one-shot `:plan` + 2-step `:architect`/`:arch` with auto model restoration; sticky multi-turn read-only planning + Starship `📐 plan` pill also works via `:agent plan` / `Alt-A`.)*
+
+- **Editable plan artifact loop (`:plan edit` / `:plan show`) (`v1.x` + `next`):** Reads/writes `local://plan.md` in the session artifact dir and opens it in `$VISUAL`/`$EDITOR` for line-level edits before feeding the approved plan into execution.
+- **Native `/plan` & `/plan-review` parity (`next`, upstream RPC + `omp-zshd` dependency):** Requires upstream RPC `enter_plan_mode`, `exit_plan_mode`, and `plan_review_requested` (`extension_ui_request`) to enforce `local://`-only writes via `plan-mode-guard.ts` and propagate `OverallPlanReference` into subagents. (See also §4.2 for `next`'s own `:ulw-plan` → `:ulw-execute` workflow.)
+
+### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next`)
+
+Extend `src/term-context-ext.ts` with a pull-based `terminal_scrollback` tool (`pi.registerTool(...)`) so unrelated prompts pay **0 extra tokens** and preserve prompt prefix cache hits, while fetched output lands in a normal `tool_result` (prunable by `:shake` & `:compact`):
+
+- **Backends:** `tmux` (`tmux capture-pane -p -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output`, paired with existing OSC 133 markers), `wezterm` (`wezterm cli get-text`), optional macOS `iTerm2`.
+- **Hygiene:** Strip ANSI & alternate-screen frames (`\e[?1049h`..`\e[?1049l`), scrub secrets, cap lines/bytes (default 120 lines / 16 KiB).
+- **Pipe Fallback for Non-API Terminals:** Support `cmd 2>&1 | : fix this` alongside existing `:run`/`:!`.
+
+### 2.7 Autocomplete, Next-Prompt Suggestion & 2-Tier Intent Detection (`next`)
+
+- **Word Autocomplete (`predict_word`):** Upstream `crates/predict` (`ngram` sub-ms default, opt-in `SmolLM2-135M` Q8_0 GGUF ~10–16 ms, macOS `apple`) exposed via RPC `predict_word` / `predict_word_feedback`. Render as ZLE ghost text (`POSTDISPLAY` + async `zle -F` fd) scoped to `: ` / `:>` / `:;` so `zsh-autosuggestions` keeps normal shell commands. Needs warm `omp-zshd` or RPC sidecar for <20 ms keystroke latency.
+- **Next-Prompt Suggestion:** Post-turn cache rendered in `POSTDISPLAY` on empty `: `; uses upstream RPC `predict_next_prompt` when exposed (fallback: background `omp -p --no-session --no-tools --model @smol`).
+- **2-Tier Intent Detection:** Tier 0 deterministic Zsh check (`whence -w`, paths, assignments, syntax — <1 ms) → Tier 1 only on ambiguous multi-word fallback using a warm tiny local instruct model (`lfm2.5-230m` / `gemma-3-1b`) via `omp-zshd`.
+
+---
+
+## 3. Ecosystem Research: OpenCode & Oh My OpenCode / Oh My OpenAgent (`omo`)
+
+Primary sources reviewed: [OpenCode Docs (`opencode.ai/docs`)](https://opencode.ai/docs/cli), [OpenCode Commands](https://opencode.ai/docs/commands), [OpenCode Agents](https://opencode.ai/docs/agents), [OpenCode Snapshots](https://opencode.ai/docs/snapshots), [OpenCode Keybinds](https://opencode.ai/docs/cli/keybinds), [Oh My OpenAgent Docs (`ohmyopenagent.com/docs`)](https://ohmyopenagent.com/docs), and [`code-yeongyu/oh-my-opencode`](https://github.com/code-yeongyu/oh-my-opencode) (rebranded to `oh-my-openagent` / `omo`).
+
+### 3.1 OpenCode (`v2`) — Commands, Runtime & UX Primitives
+
+| Area | OpenCode Primitive | Notable Mechanism / Edge |
+|---|---|---|
+| **Runtime Architecture** | Shared background server (`opencode service`) + `--standalone` / `--server <url>` + `opencode mini` | Every local client attaches to one background daemon owning sessions, permissions, and tool execution; `opencode mini` provides a minimal non-fullscreen loop with `Ctrl-L` screen clear. |
+| **Combined History & FS Snapshots** | `/undo` (`<leader>u`) & `/redo` (`<leader>r`) | Captures pre-/post-step Git trees in a **separate internal Git object database** (never creates commits or touches `.git/index`). `/undo` restores **both** conversation state and attributed file changes and puts the reverted user prompt **back into the composer** for editing; `/redo` cancels the staged rollback until a new prompt commits it. |
+| **Rich Custom Commands** | `.opencode/commands/<nested>.md` + JSONC `commands` | Supports `$ARGUMENTS`, positional `$1..$N` (last placeholder consumes remainder), fallback append, **pre-submission shell injection** (`` !`git diff --cached` ``), and frontmatter `agent`, `model` (`provider/model#variant`), and `subagent: true|false` (runs in background child session and reports back to parent). Hot-reloads on edit. |
+| **Context References & Prompt Ergonomics** | `@path#20-45`, `prompt.stash` / `pop` / `list`, `prompt.queue` vs steer | Line-range `@path#start-end` attachment syntax; stashing half-written prompts; Enter steers a running session while `<leader>Enter` queues for after completion; `Ctrl-B` backgrounds blocking tools. |
+| **Diff Review State** | Diff scope switcher (**All / Committed / Uncommitted / Last turn / Base**) + per-file `reviewed` toggle (`m`) | Tracks which files the user has reviewed during a turn/branch review and advances automatically in single-file mode. |
+| **Agent Permissions & Step Caps** | Ordered wildcard `permissions` (`action`, `resource`, `effect: allow\|ask\|deny`, last match wins) + `steps: N` | Declarative per-agent tool/path/command/subagent guardrails; on step `N`, tools are stripped and the model summarizes cleanly. |
+| **Code Mode & Built-in Session/Worktree Tools** | `execute` JS sandbox over tool catalog; `opencode.session.{rename,move}`; `worktree_{create,list,remove}` | Lets the model chain parallel reads/tool calls without stuffing intermediate blobs into context, and move its own session into a freshly created worktree. |
+
+### 3.2 Oh My OpenCode / Oh My OpenAgent (`omo`) — Orchestration Frameworks & Commands
+
+`oh-my-opencode` evolved into `oh-my-openagent` (`omo`) across Ultimate (OpenCode plugin), Light (Codex CLI hook/component suite), and OmO Native (`omo` standalone). Its design separates **intent detection**, **planning**, **execution**, **verification**, and **lifecycle discipline**:
+
+#### 1. Ultrawork (`ultrawork` / `ulw`) & IntentGate
+- **IntentGate (`keyword-detector` hook):** Regex-based detector on user prompts (not an extra LLM classifier) for explicit mode keywords: `ultrawork`/`ulw`, `team mode`/`team-mode`/`teammode`, `hyperplan`, `hyperplan ultrawork`, plus `think`/`ultrathink` (`think-mode` hook bumps reasoning effort to `high`).
+- **Ultrawork Mode (`ulw`):** Zero-ceremony "just finish it" prompt injection: forces parallel read-only exploration, notepad planning, delegated execution, verification with concrete evidence, and refusal to stop halfway.
+
+#### 2. Ralph Loop → Persistent `/goal` & Evidence-Audited `ulw-loop`
+- **Classic Ralph Loop (`/ralph-loop`, `/ulw-loop`, `/cancel-ralph`):** Self-referential development loop (`"task" [--completion-promise=TEXT] [--max-iterations=N]`) driven by a `Stop` / `session.idle` hook that keeps re-injecting continuation prompts until the model emits a verified completion promise or hits the iteration cap.
+- **Evolved `/goal` & `/stop-continuation`:** Replaced `/ulw-loop` slash command in OmO Ultimate with persistent per-session `.omo/goal/<sessionID>.json` (`create_goal`, `update_goal`, `get_goal`), idle re-injection, and `/stop-continuation` (single kill-switch clearing todo continuation, active Goal, and boulder state).
+- **Codex/Native `ulw-loop` Evidence Audit Trail:** Stores structured state under `.omo/ulw-loop/` and gates completion behind a dedicated **reviewer trio**: `code-reviewer` (diff, tests, risk), `qa-executor` (runs real scenarios and records surface evidence), and `gate-reviewer` (approves unless it can cite a failed success criterion).
+
+#### 3. Structured Plan → Execute Pipeline (Prometheus / Metis / Momus → Atlas → Boulder + Notepads)
+Originally named after Greek mythology (`Prometheus` planner, `Metis` gap consultant, `Momus` ruthless reviewer, `Atlas` conductor, `Sisyphus-Junior` executor), refined in OmO Native into same-session skills + plan-gated specialists:
+
+- **Planning (`/ulw-plan`):**
+  1. Parallel read-only codebase/docs research (`explore`, `librarian`, `architect`).
+  2. Adaptive interview (**CLEAR intent** → asks only surviving owner-decisions; **UNCLEAR intent** → adopts best-practice defaults and forces high-accuracy review).
+  3. **Gap Analysis (`plan-consultant` / Metis):** Read-only specialist catches implicit knowledge, scope creep, ambiguities, and missing acceptance criteria before writing the plan.
+  4. **Decision-Complete Plan Artifact (`.omo/plans/<slug>.md`):** Drafted in `.omo/drafts/<slug>.md` (compaction-safe), finalized as column-zero `- [ ] N. <title>` checkboxes with file refs, concrete acceptance criteria, QA scenarios, and recommended executor category.
+  5. **High-Accuracy Review Loop (`plan-reviewer` / Momus):** One-shot, approval-biased contract reviewer that verifies every file reference exists, tasks don't contradict, and QA scenarios specify tool/steps/expected result; loops until `APPROVE`.
+  6. **Adversarial Alternative (`/hyperplan`):** Spawns hostile critics in Team Mode to cross-critique high-stakes plans before finalizing `.omo/plans/*.md`.
+- **Execution (`/ulw-execute` / legacy `/start-work`):**
+  - Flags: `[plan-name] [--worktree <path>] [--make-pr] [--ship]` (`--ship` stays on the job until CI + review gates pass and PR merges).
+  - **Boulder State (`.omo/boulder.json`):** Multi-work registry (`active_plan`, `plan_name`, `session_ids`, `status`, `worktree_path`). Combined with `ulw-execute-continuation`, any dead/new session resumes seamlessly from unchecked checkboxes (`"Resuming 'user-auth' - 2 of 8 tasks complete"`).
+  - **Wisdom Accumulation Notepads (`.omo/notepads/<plan>/`):** `learnings.md`, `decisions.md`, `issues.md`, `verification.md`, `problems.md` — extracted after each completed task and passed forward to subsequent workers so mistakes never repeat.
+  - **5-Gate Checkbox Verification:** Plan reread → automated verification → manual QA artifact → adversarial QA → cleanup receipts, logged to `.omo/ulw-execute/ledger.jsonl` before flipping `- [ ]` → `- [x]`.
+
+#### 4. Semantic Categories, Model Profiles & Escalation Lanes
+- **Intent Profiles (`model_profile`):** Users choose an intent (`capable`, `deep`, or pinned `provider/model`) instead of memorizing model IDs; harness walks ordered provider fallback chains using connected providers.
+- **Semantic Categories (`task(category=...)`):** Decouples *what kind of work* from *which model ID*:
+  - `architect`, `ultrabrain`, `deep-low`, `deep-high`, `visual-engineering`, `artistry`, `quick`, `unspecified-low`, `unspecified-high`, `writing`.
+  - **Escalation pattern:** Default `deep-low` workers run on a fast/mid reasoning model and return `ESCALATE: deep-high` when a central architectural/invariant decision cannot be settled from local evidence alone.
+- **Runtime Fallback (`runtime-fallback` + `model-fallback` hooks):** Automatically fails over across a model chain on `429`/`5xx`/provider outage without aborting the turn.
+
+#### 5. Specialized Workflows & Built-in Skills
+- **`/refactor <target> [--scope=file|module|project] [--strategy=safe|aggressive]`:** LSP rename/refs + `ast-grep` structural transforms + architecture analysis + TDD verification loop.
+- **`/remove-ai-slops` + `comment-checker` hook:** Strips AI-generated code smells (verbose narration comments, redundant try/catch, over-engineered wrappers); `comment-checker` runs on `PostToolUse` (`edit`/`write`) with `// @allow` escape hatch.
+- **`init-deep [--create-new] [--max-depth=N]`:** Generates *hierarchical* `AGENTS.md` files across subdirectories (vs single root `AGENTS.md`).
+- **`ulw-research`:** Saturation research swarm across codebase, docs, and web with claim graph and execution-backed verification for contested claims.
+- **`review-work`:** Post-implementation real-surface QA + independent gate reviewer.
+- **`security-research`:** Multi-agent Team Mode skill (vulnerability hunters + PoC engineers).
+- **`git` (formerly `git-master`) skill:** Commit Architect (atomic multi-commit splitting by file count & repo commit style detection), Rebase Surgeon, History Archaeologist.
+
+#### 6. Team Mode, `mass-ulw` DAGs & `tmux`/`cmux` Visualization
+- **Team Mode (opt-in, 12 `team_*` tools):** Lead (current session) + up to 8 members (`category` or custom `subagent_type`), shared peer-to-peer mailbox (`team_send_message`), file-locked shared task board (`team_task_*`), graceful shutdown handshake, optional per-member Git worktrees, and optional **`tmux` / `cmux` live pane layout** streaming each member in its own pane.
+- **`mass-ulw`:** Dependency-graph (`workflow` DAG) orchestration across many ordered phases.
+
+#### 7. Kibitzer (Resident Memory-Recall Sidecar)
+- One lazy, resident, **read-only** sidecar per main session receiving bounded, redacted prompt/tool events. Wakes only when a stored memory becomes relevant, verifies against workspace/transcript (capped read-only tool budget), and emits a lightweight **nudge**—never writes files or memory.
+
+#### 8. 5-Tier Lifecycle Hook Architecture
+OmO composes 58+ hooks across 5 tiers (`Session`, `Tool Guard`, `Transform`, `Continuation`, `Skill`) over `PreToolUse`, `PostToolUse`, `Message`, `Event`, `Transform`, and `Params`. Highest-leverage hooks beyond stock `omp`:
+- **Continuation:** `todo-continuation-enforcer`, `ulw-execute-continuation`, `compaction-todo-preserver`, `stop-continuation-guard`.
+- **Quality & Safety:** `comment-checker`, `write-existing-file-guard` (blocks overwriting unread files), `edit-error-recovery`, `json-error-recovery`.
+- **Resilience:** `runtime-fallback`, `preemptive-compaction`, `compaction-context-injector`, `unstable-agent-babysitter`.
+- **Context & UX:** `rules-injector` (glob-conditional `.omp/rules/` or `.claude/rules/`), `session-notification` (OS alert on idle/approval), `background-notification`, `think-mode` keyword effort bump.
+
+---
+
+## 4. Porting Candidates Matrix (`omp-zsh` v1.x vs `next`)
+
+### 4.1 High-Leverage Candidates to Port
+
+| Candidate | Proposed `omp-zsh` Surface | Inspired By | What Stock `omp` Lacks / What `omp-zsh` Adds | Track | Implementation Layer | Priority |
+|---|---|---|---|---|---|---|
+| **Ultrawork Mode & IntentGate** | `:ulw <task>` + opt-in keyword detector (`ulw`, `ultrawork`, `think`/`ultrathink` on `: ` lines) | OmO (`ultrawork`, `IntentGate`, `think-mode`) | Zero-ceremony mode & effort injection directly from Zsh prompt before RPC dispatch; pairs with `:goal` and `:effort` | **`next`** | Zsh dispatch + `src/next/intent-gate.ts` + extension hook | **P0** |
+| **Ralph Loop / Evidence-Audited Goal Loop** | `:goal --loop` / `:ralph <task> [--promise TEXT] [--max N] [--verify-gate]` + `:stop` (`:stop-continuation`) | OmO (`/ralph-loop`, `/ulw-loop`, `/goal`, `/stop-continuation`) | Extends `v0.6.0` `:goal` with background `omp-zshd` execution, optional completion-promise verification, independent `code-reviewer` + `gate-reviewer` audit before marking done, and single `:stop` kill-switch for goal + todos + boulder | **`next`** | `omp-zshd` + `src/goal.ts` + `src/next/verify-gate.ts` | **P0** |
+| **Boulder Plan → Execute Loop + Notepads** | `:ulw-plan <topic>` → `.omp-zsh/plans/<slug>.md` → `:ulw-execute [plan] [--worktree] [--make-pr] [--ship]` + `:boulder` | OmO (`/ulw-plan`, `/ulw-execute`, Prometheus/Metis/Momus/Atlas, `.omo/boulder.json`, notepads) | Full decision-complete plan interview + read-only gap-analysis & plan-review passes, cross-session `.omp-zsh/boulder.json` resume across shells/restarts, `.omp-zsh/notepads/<slug>/` wisdom accumulation, and per-checkbox verification ledger | **`next`** | `src/next/plan-workflow.ts` + `omp-zshd` + extension continuation hook | **P0** |
+| **Semantic Categories, Model Profiles & Runtime Fallback** | `:profile [capable\|deep\|fast]` + `:route` / category config in `~/.omp-zsh/next.jsonc` (`ultrabrain`, `deep-low`/`deep-high`, `quick`, `visual`, `writing`) + automatic `429`/`5xx` chain failover | OmO (`model_profile`, categories, `runtime-fallback`) | Stock `omp` has static `modelRoles` (`default`/`smol`/`slow`/`plan`) without intent-based multi-provider fallback chains or automatic mid-session `429`/`5xx` failover across connected providers | **`next`** | `src/next/routing.ts` + `omp-zshd` RPC retry/fallback hook | **P1** |
+| **Unified `:undo` (Conversation + FS Snapshot) + Composer Restore** | `:undo --both` / upgrade `:undo` to optionally rewind session JSONL *and* pre-turn Git tree, preloading the reverted prompt into Zsh `LBUFFER` via `print -z` | OpenCode (`/undo`, `/redo`, internal Git ODB snapshots) | `omp-zsh` already captures pre-turn `write-tree` snapshots (`src/git.ts`) and rewinds conversation (`:branch`), but keeps them separate; combining them + restoring prompt into Zsh ZLE buffer gives instant edit-and-resend | **`v1.x` + `next`** (basic ZLE restore) / **`next`** (isolated snapshot ODB) | `src/git.ts` + `omp-zsh.plugin.zsh` | **P1** |
+| **Rich Custom Command Templates** | Extend `.omp/commands/*.md` discovery with frontmatter (`agent`, `model`, `subagent: true`), `$1..$N`, and opt-in `` !`cmd` `` shell expansion | OpenCode (`commands/*.md`) | Stock `omp` slash templates are simple text prompts; adding agent/model overrides, positional args, and background `subagent: true` unlocks portable team workflows | **`next`** | `src/next/commands.ts` + `omp-zshd` | **P1** |
+| **Line-Range `@path#start-end` & Prompt Stash** | ZLE `@file#20-45` syntax highlighting + expansion; `:stash-prompt` / `Alt-S` ZLE prompt stash stack | OpenCode (`@path#L1-L2`, `prompt.stash`) | Fast line-bounded file injection without wasting context on whole files; stash/pop half-written `:` prompts across shell turns | **`v1.x` + `next`** | `omp-zsh.plugin.zsh` + `src/runner.ts` | **P1** |
+| **Extension Lifecycle Hook Pack** | Bundled opt-in `omp` extensions configured in `~/.omp-zsh/next.jsonc`: `todo-continuation`, `comment-checker`, `write-existing-file-guard`, `rules-injector` (glob `.omp/rules/*.md`), `compaction-todo-preserver`, `session-notification` | OmO (5-tier hooks) | Turns `omp`'s extension API into a modular discipline & safety layer that runs uniformly across inline `:`, `:goal`, and `:tui` | **`next`** | `extensions/next-hooks/` | **P1** |
+| **Specialized Workflows (`:refactor`, `:de-slop`, `:init-deep`, `:research`)** | `:refactor <target> [--scope] [--strategy]`, `:deslop` (`:clean-slop`), `:init-deep [--max-depth=N]`, `:research <topic>` (`:ulw-research`) | OmO (`/refactor`, `/remove-ai-slops`, `init-deep`, `ulw-research`) | High-leverage repeatable workflows leveraging `omp`'s existing `lsp`, `ast_edit`, `web_search`, and subagent `task` tools with structured verification prompts & TDD/claim-graph discipline | **`next`** (or lightweight prompt-skill aliases on `v1.x`) | `src/next/workflows/` + bundled `SKILL.md` templates | **P1** |
+| **Team Mode & `tmux`/`cmux` Live Panes** | `:team create\|status\|send\|stop` + opt-in `tmux` split panes tailing live daemon/subagent streams | OmO (`team_mode`, `tmux_visualization`) | Coordinates parallel specialist workers touching overlapping modules via file-locked shared task list + mailbox + per-member worktrees, observable live in `tmux`/`cmux` panes | **`next`** | `omp-zshd` + `src/next/team/` + `extensions/team-tools.ts` | **P2** |
+| **Kibitzer Memory-Recall Sidecar** | Opt-in resident read-only sidecar watching `omp-zshd` event stream and nudging from `.omp/memory` / `AGENTS.md` / past session learnings | OmO (`Kibitzer`) | Surfaces forgotten repo invariants, past failure learnings (`.omp-zsh/notepads/`), and architectural constraints without polluting every turn's system prompt | **`next`** | `omp-zshd` sidecar worker + `src/next/kibitzer.ts` | **P2** |
+| **Diff Review Scope & Per-File Reviewed Tracking** | In `:git ui` Phase 2/3: switch scope (**All / Committed / Uncommitted / Last turn / Base**) and toggle `m` to mark files reviewed | OpenCode (`diff.switch_source`, `diff.mark_reviewed`) | Makes reviewing multi-file agent turns in `fzf` + `omp git` systematic | **`v1.x` + `next`** | `src/git.ts` | **P2** |
+| **OS Notifications on Idle / Approval / Completion** | Desktop/terminal bell + OSC 9 / OSC 777 / `notify-send` / `osascript` / WSL toast when background `:goal`, `:tan`, or `:approve` needs attention | OmO (`session-notification`, `background-notification`) | Essential once `omp-zshd` runs background turns so users aren't polling Starship | **`next`** | `omp-zshd` event emitter | **P1** |
+
+### 4.2 Explicit Non-Goals (Do Not Port / Already Covered by `omp`)
+
+| Feature in OpenCode / OmO | Reason Not to Port |
+|---|---|
+| **Hashline Edit Tool (`hashline_edit`)** | Already native to `omp` (stock `edit` uses hashlines). |
+| **Built-in LSP & AST-Grep MCP Servers** | Already native to `omp` (`lsp` and `ast_edit` tool commands). |
+| **Directory `AGENTS.md` Auto-Injector** | Already native to `omp` context loading; only glob-scoped `.omp/rules/*.md` (`rules-injector`) adds new value. |
+| **Full-Screen TUI Tabs / Split Panes / Themes** | `omp` already ships its own TUI (`:tui`); `omp-zsh` is Zsh-first and delegates full-screen rendering to `:tui`, `omp git`, and `tmux` panes. |
+| **Standalone Browser Engine (`omowright`)** | `omp` already provides `eval` `browser` namespace; keep browser workflows delegating to `omp` rather than shipping a second browser runtime. |
+| **Code Mode JS Sandbox (`execute`)** | `omp` already provides the `eval` (`py`/`js`) tool with session tool access (`await tool.<name>`). |
+| **Cross-Platform Messaging Bots (Discord/Telegram OpenClaw)** | Out of scope for a Zsh shell plugin; belong in a separate server project. |
+
+---
+
+## 5. `v2-next` System Architecture
+
+`v2-next` stays strictly **additive on top of stock `omp`**—no fork of `omp` is required. All beyond-OMP capabilities compose from four clean layers:
+
+```mermaid
+flowchart TB
+    subgraph Shell["Zsh Shell Layer (omp-zsh.plugin.zsh)"]
+        ZLE["ZLE Widgets<br/>Tab / Alt-A / Alt-V / POSTDISPLAY Ghost Text"]
+        Dispatch["Dispatcher + IntentGate<br/>:<cmd> · ::<git-ui> · :ulw · :ralph · :ulw-plan"]
+        Starship["Starship Indicator (~1–2ms)<br/>model · effort · todo · goal · ⚠ approve · ⚡ tan"]
+    end
+
+    subgraph Daemon["Per-Shell Supervisor (omp-zshd — $XDG_RUNTIME_DIR/omp-zsh/shell-<pid>.sock)"]
+        RPC["Resident omp --mode rpc Lease<br/>(<50ms warm turns, steer/queue/pause, :tui handoff)"]
+        Loops["Autonomous Loop Controller<br/>:goal --bg · :ralph · :ulw-execute · verify gates"]
+        Router["Category & Fallback Router<br/>profiles · categories · 429/5xx failover"]
+        Team["Background Workers & Team Coordinator<br/>:tan · :hub · :jobs · team_* mailbox · tmux panes"]
+        Kibitzer["Kibitzer Sidecar (read-only memory nudges)"]
+        Notify["Approval Park & OS Notifier (OSC 9/777)"]
+    end
+
+    subgraph Ext["Bundled OMP Extension Pack (extensions/)"]
+        TermExt["Tier 1 Shell Context + Tier 2 terminal_scrollback"]
+        HookExt["5-Tier Discipline Hooks<br/>todo-enforcer · comment-checker · write-guard · rules"]
+        WorkflowTools["Orchestration Tools<br/>goal_* · boulder_* · team_*"]
+    end
+
+    subgraph State["Workspace & User State"]
+        OmpState["Stock OMP State<br/>~/.omp/agent/ (sessions JSONL, config.yml)"]
+        NextState[".omp-zsh/ (Repo) & ~/.omp-zsh/ (User)<br/>next.jsonc · plans/*.md · boulder.json · notepads/ · teams/"]
+    end
+
+    ZLE --> Dispatch
+    Dispatch -->|"stateless v1.x cmds"| OmpState
+    Dispatch -->|"stateful next cmds"| Daemon
+    Daemon --> RPC
+    RPC -->|"loads extensions"| Ext
+    RPC <--> OmpState
+    Loops <--> NextState
+    Router <--> NextState
+    Team <--> NextState
+    Kibitzer -.->|"read-only nudge"| RPC
+    Notify -.-> Starship
+```
+
+### Design Invariants for `v2-next`
+1. **Zero Regression on Stateless Speed:** Plain shells without `OMP_ZSH_DAEMON=1` or active background workflows keep zero background processes and ~1–2 ms Starship prompt rendering.
+2. **Clean `:tui` Lease Handoff:** `omp-zshd` must release the session RPC lock before launching interactive `:tui` and re-attach cleanly on exit so JSONL writes never race.
+3. **Deterministic Guardrails Over Prose:** Enforcement (read-only plan mode, unread-file write guard, comment checker, step/iteration caps, verification gates) lives in code/hooks/tool allowlists rather than prompt prose alone.
+4. **Evidence-Bound Completion:** Autonomous loops (`:ralph`, `:ulw-execute`, `:goal --verify-gate`) never accept a bare model "I'm done" claim; completion flips state only after concrete verification receipts (tests/lint/diagnostics/gate reviewer) are recorded.
+5. **Explicit Opt-In & Kill Switch:** Heavy features (IntentGate auto-keywords, Team Mode, Kibitzer, comment-checker) default off or require explicit invocation, and `:stop` (`:stop-continuation`) halts every active loop, boulder continuation, and background worker in one command.
+
+---
+
+## 6. Phased Delivery Plan (`v2-next`)
+
+### Phase `Next M0` — Branch Setup & Shared Foundations (`v1.x` + `v2-next`)
+- Create long-lived `v2-next` branch from `master` (`v1.0.0`); add `omp-zsh update --version latest` and `--ref v2-next` channel support.
+- Finish `v1.x` shared ergonomics on `master` (merged into `v2-next`): remaining `omp` slash commands (`/security`, `/setup`, `/omfg`, mode env toggles, auto-`$PAGER`), `:git ui` Phase 2/3, `@path#start-end`, ZLE prompt stash, unified `:undo` + composer restore, and `src/fzf.ts` consolidation.
+
+### Phase `Next M1` — `omp-zshd` Supervisor & Extension Hook Runtime (`v2-next`)
+- Ship `omp-zshd` per-shell Unix-socket supervisor with `zshexit` cleanup, `:tui` lease handoff, detached `:approve`/`:watch`, OS notifications, and `<50 ms` warm turns.
+- Wire live `:steer`, `:queue`, `:pause`, `:hub`/`:subagents` (`Ctrl-T` steer, `Ctrl-X` cancel), `:jobs`, `:tan`, and 4-tab Operations Center.
+- Ship modular `extensions/next-hooks/` (`todo-continuation`, `compaction-todo-preserver`, `write-existing-file-guard`, `comment-checker`, `rules-injector`) + Tier 2 `terminal_scrollback` tool and pipe fallback (`cmd 2>&1 | : fix`).
+
+### Phase `Next M2` — Ultrawork, Ralph/Goal Loops & Boulder Plan → Execute (`v2-next`)
+- Ship IntentGate (`:ulw`, opt-in `ulw`/`think` keyword detector) and single `:stop` (`:stop-continuation`) kill switch.
+- Upgrade `:goal` with `--bg`, `--loop` / `:ralph` (`--promise`, `--max`), and independent verification gates (`code-reviewer` + `qa-executor` + `gate-reviewer`) with ledger logging under `.omp-zsh/ledger.jsonl`.
+- Ship `:ulw-plan` (adaptive interview → `plan-consultant` gap analysis → `.omp-zsh/plans/<slug>.md` → `plan-reviewer` loop) and `:ulw-execute` (`.omp-zsh/boulder.json` cross-session resume, `.omp-zsh/notepads/<slug>/` wisdom accumulation, `--worktree` / `--make-pr` / `--ship`).
+
+### Phase `Next M3` — Semantic Categories, Fallback Routing & Workflows (`v2-next`)
+- Ship `~/.omp-zsh/next.jsonc` schema for intent profiles (`:profile`), semantic delegation categories (`ultrabrain`, `deep-low`/`deep-high`, `architect`, `visual`, `quick`, `writing`), and automatic `429`/`5xx` runtime fallback chains.
+- Ship rich custom command loader (`.omp/commands/*.md` frontmatter `agent`/`model`/`subagent: true`, `$1..$N`, opt-in `` !`cmd` ``) and specialized workflows (`:refactor`, `:deslop`, `:init-deep`, `:research`).
+
+### Phase `Next M4` — Team Mode, `tmux` Panes, Kibitzer & Predictive ZLE (`v2-next`)
+- Ship opt-in Team Mode (`:team`, 12 `team_*` tools, shared mailbox & task board, per-member worktrees, optional `tmux`/`cmux` live panes) and `:hyperplan`.
+- Ship Kibitzer read-only memory-recall sidecar backed by `.omp-zsh/notepads/` and session history.
+- Ship `POSTDISPLAY` ghost-text word autocomplete (`predict_word`), next-prompt suggestion cache, and 2-tier intent detection over warm `omp-zshd`.
+
+---
+
+## 7. References
+
+- OpenCode CLI & TUI: <https://opencode.ai/docs/cli>, <https://opencode.ai/docs/cli/tui>
+- OpenCode Commands, Agents, Tools, Snapshots & Keybinds: <https://opencode.ai/docs/commands>, <https://opencode.ai/docs/agents>, <https://opencode.ai/docs/tools>, <https://opencode.ai/docs/snapshots>, <https://opencode.ai/docs/cli/keybinds>
+- Oh My OpenAgent (`oh-my-opencode` → `oh-my-openagent`) Documentation: <https://ohmyopenagent.com/docs>
+- Oh My OpenCode Orchestration Guide & Built-in Commands: <https://github.com/code-yeongyu/oh-my-opencode>

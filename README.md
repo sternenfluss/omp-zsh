@@ -16,6 +16,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - [**Context & Session Handling**](docs/context.md) — shell-scoped sessions, TUI handoff, Tier 1 command context, `:compact`/`:clear`/`:btw` semantics
 - [**Configuration & Customization**](docs/configuration.md) — install methods, Starship setup, persistent default models, env vars, syntax-highlighting styles
 - [**Architecture**](docs/architecture.md) — component layout, ZLE/RPC flows, and test suites
+- [**Next Plan (`v2-next`)**](docs/next-plan.md) — dual-branch `v1.x` / `v2-next` roadmap, remaining backlog, and OpenCode / Oh My OpenAgent (`omo`) porting design
 
 ## Prerequisites
 - **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45)
@@ -28,11 +29,11 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 1.0.0`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 1.0.1`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 1.0.0)
+omp-zsh update            # update in place (--check, --version 1.0.1)
 omp-zsh uninstall         # clean removal
 ```
 

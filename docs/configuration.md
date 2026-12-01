@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.0
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.1
 # or switch an existing installation:
-omp-zsh update --version 1.0.0
+omp-zsh update --version 1.0.1
 ```
-Environment variables `OMP_ZSH_VERSION=1.0.0` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=1.0.1` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v1.0.0
+bun add -g github:sternenfluss/omp-zsh#v1.0.1
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.0"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.0"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.1"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.1"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v1.0.0"
+  # tag = "v1.0.1"
   ```
 - **Local development checkout:**
   ```sh
@@ -160,6 +160,9 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_AGENT_BADGE` | auto | Optional glyph displayed next to `OMP_ZSH_AGENT` in Starship (auto-derived from agent frontmatter `badge:` or built-in defaults) |
 | `OMP_ZSH_AGENT_CYCLE_KEY` | `^[a` (`Alt-A`) | ZLE keybinding to cycle primary agents (`build → plan → ask → <custom>`); set to `""` to disable |
 | `OMP_ZSH_PASTE_IMAGE_KEY` | `^[v` (`Alt-V`) | ZLE keybinding to paste clipboard images/screenshots/files inline as `@path` (`Ctrl-V` also triggers on `:` lines); set to `""` to disable |
+| `OMP_ZSH_NEWLINE_KEY` | unset | Optional extra ZLE keybinding to insert a newline (`Shift+Enter`, `Ctrl+Enter`, `Alt+Enter`, `Ctrl+J`, and trailing `\` + `Enter` are bound by default) |
+| `OMP_ZSH_PASTE_COLLAPSE_LINES` | `6` | Collapse non-path pastes on `:` lines with at least this many lines into `[Paste #N, +M lines]` (`0` disables line threshold) |
+| `OMP_ZSH_PASTE_COLLAPSE_CHARS` | `400` | Collapse non-path pastes on `:` lines exceeding this many characters into `[Paste #N, K chars]` (`0` disables char threshold) |
 | `NO_COLOR` | unset | Disable ANSI color escapes in `omp-starship-model` |
 
 ### Execution & Approvals
@@ -205,4 +208,5 @@ When `zsh-syntax-highlighting` is installed, `omp-zsh` wraps `_zsh_highlight_hig
 | `omp-arg` | `none` | General command arguments |
 | `omp-prompt` | `none` | Natural-language prompt body |
 | `omp-file-ref` | `fg=cyan,underline` | `@file` mentions inside prompts |
+| `omp-paste-ref` | `fg=magenta,bold` | Collapsed `[Paste #N, +M lines]` / `[Paste #N, K chars]` markers inside prompts |
 | `omp-inline-code` | `fg=yellow` | Matched `` `inline code` `` spans inside prompts |
