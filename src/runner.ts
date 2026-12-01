@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
@@ -43,6 +44,7 @@ export interface CliArgs {
   prewalkInto?: string;
   planYolo: boolean;
   planYoloInto?: string;
+  promptFile?: string;
   prompt: string;
 }
 
@@ -104,6 +106,8 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (arg === "--plan-yolo-into" && i + 1 < argv.length) {
       result.planYolo = true;
       result.planYoloInto = argv[++i];
+    } else if (arg === "--prompt-file" && i + 1 < argv.length) {
+      result.promptFile = argv[++i];
     } else {
       positional.push(arg);
     }
@@ -286,10 +290,19 @@ async function run(): Promise<number> {
     return 0;
   }
 
+  if (args.promptFile && !args.prompt) {
+    try {
+      args.prompt = readFileSync(args.promptFile, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`${RED}Failed to read prompt file: ${msg}${RESET}\n`);
+      return 1;
+    }
+  }
+
   if (!args.prompt.trim()) {
     return 0;
   }
-
   const ompCmd = buildRunnerOmpCmd(args, process.env);
 
   const isStdoutTTY = Boolean(process.stdout.isTTY);
@@ -304,7 +317,14 @@ async function run(): Promise<number> {
   let capturedSessionFile: string | undefined;
   let capturedModel: string | undefined;
   let emittedText = false;
+  let lastStdoutEndedWithNewline = true;
   let printedError = false;
+  const writeStdout = (text: string) => {
+    if (!text) return;
+    process.stdout.write(text);
+    emittedText = true;
+    lastStdoutEndedWithNewline = text.endsWith("\n");
+  };
   let thinkingLineBuf = "";
   let inThinkingStream = false;
   let interrupted = false;
@@ -482,8 +502,7 @@ async function run(): Promise<number> {
         if (!printedError && typeof obj.error === "string" && obj.error) {
           const flushed = renderer.flush();
           if (flushed) {
-            process.stdout.write(flushed);
-            emittedText = true;
+            writeStdout(flushed);
           }
           process.stderr.write(`${RED}${obj.error}${RESET}\n`);
           printedError = true;
@@ -516,9 +535,8 @@ async function run(): Promise<number> {
       if (text) {
         spinner.stop();
         const flushed = renderer.flush();
-        if (flushed) process.stdout.write(flushed);
-        process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
-        emittedText = true;
+        if (flushed) writeStdout(flushed);
+        writeStdout(text.endsWith("\n") ? text : `${text}\n`);
       }
       return;
     }
@@ -552,8 +570,7 @@ async function run(): Promise<number> {
         spinner.stop();
         const flushed = renderer.flush();
         if (flushed) {
-          process.stdout.write(flushed);
-          emittedText = true;
+          writeStdout(flushed);
         }
         try {
           const resp = await handleExtensionUiRequest(req, { signal: ctrl.signal });
@@ -587,7 +604,7 @@ async function run(): Promise<number> {
         if (type === "message_end" && msg.stopReason === "error" && typeof msg.errorMessage === "string") {
           spinner.stop();
           const flushed = renderer.flush();
-          if (flushed) process.stdout.write(flushed);
+          if (flushed) writeStdout(flushed);
           process.stderr.write(`${RED}${msg.errorMessage}${RESET}\n`);
           printedError = true;
         }
@@ -648,8 +665,7 @@ async function run(): Promise<number> {
         spinner.stop();
         const chunk = renderer.push(ev.delta);
         if (chunk) {
-          process.stdout.write(chunk);
-          emittedText = true;
+          writeStdout(chunk);
         }
       }
       return;
@@ -661,8 +677,7 @@ async function run(): Promise<number> {
       const flushed = renderer.flush();
       if (flushed) {
         spinner.stop();
-        process.stdout.write(flushed);
-        emittedText = true;
+        writeStdout(flushed);
       }
       spinner.stop();
       if (isStderrTTY) {
@@ -736,10 +751,11 @@ async function run(): Promise<number> {
 
   const tail = renderer.flush();
   if (tail) {
-    process.stdout.write(tail);
-    emittedText = true;
+    writeStdout(tail);
   }
-
+  if (emittedText && !lastStdoutEndedWithNewline) {
+    process.stdout.write("\n");
+  }
   const exitCode = await proc.exited;
   await stderrPromise;
   persistState();
