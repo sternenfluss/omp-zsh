@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
-import { RpcFrameDecoder } from "./rpc-ui.ts";
+import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
 import { discoverSessionFamily, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 import {
   buildUnifiedTreeModel,
@@ -2503,7 +2503,7 @@ async function execSlashPrompt(
       if (!promptId || !frame.id || frame.id === promptId) {
         doneDeferred.resolve({
           status: typeof frame.status === "string" ? frame.status : "completed",
-          error: typeof frame.error === "string" ? frame.error : undefined,
+          error: extractPromptResultError(frame.error),
         });
       }
     }

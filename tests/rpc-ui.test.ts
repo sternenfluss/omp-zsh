@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import {
   RpcFrameDecoder,
   extractPromptImages,
+  extractPromptResultError,
   handleExtensionUiRequest,
   isFireAndForgetUiMethod,
   type RpcExtensionUIRequest,
@@ -200,5 +201,32 @@ describe("handleExtensionUiRequest", () => {
         { stderr, tty: null },
       ),
     ).toBeNull();
+
+    // notify uses notifyType in omp v19+ (and falls back to level)
+    errText = "";
+    expect(
+      await handleExtensionUiRequest(
+        { type: "extension_ui_request", id: "n2", method: "notify", notifyType: "warning", message: "cost warning" },
+        { stderr, tty: null },
+      ),
+    ).toBeNull();
+    expect(errText).toContain("cost warning");
+
+    errText = "";
+    expect(
+      await handleExtensionUiRequest(
+        { type: "extension_ui_request", id: "n3", method: "notify", notifyType: "info", message: "quiet info" },
+        { stderr, tty: null },
+      ),
+    ).toBeNull();
+    expect(errText).toBe("");
+
+    // extractPromptResultError supports RpcPromptError objects and legacy strings
+    expect(extractPromptResultError({ message: "Cost cap reached", code: "cost_cap", retryable: false })).toBe(
+      "Cost cap reached",
+    );
+    expect(extractPromptResultError("plain failure")).toBe("plain failure");
+    expect(extractPromptResultError({ message: "   " })).toBeUndefined();
+    expect(extractPromptResultError(undefined)).toBeUndefined();
   });
 });

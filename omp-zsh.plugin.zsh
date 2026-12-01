@@ -1128,7 +1128,7 @@ _omp_zsh_run_plan() {
   fi
 
   local -a plan_args=(
-    --tools "read,grep,glob,find,web_search,lsp,todo"
+    --tools "read,grep,glob,web_search,lsp,todo"
     --append-system-prompt "Planning mode (read-only): inspect the codebase thoroughly and produce a concrete, concise implementation plan (affected files, exact interfaces/invariants, edge cases, and verification steps). Do NOT edit files or run mutating commands; stop after presenting the plan for approval."
   )
   if [[ -n "$plan_model" && "$plan_model" != "$prev_model" ]]; then
@@ -1933,7 +1933,7 @@ _omp_zsh_dispatch() {
           _omp_zsh_open_tui ""
           return $?
         fi
-        _omp_zsh_dim "/vibe requires a persistent director process + TUI (no RPC hooks in omp v19.3.0 yet). Run ':tui' (or ':vibe tui') then '/vibe'."
+        _omp_zsh_dim "/vibe requires a persistent director process + TUI (no RPC hooks in omp yet). Run ':tui' (or ':vibe tui') then '/vibe'."
         return 0
         ;;
       tan)
@@ -2236,7 +2236,7 @@ _omp_zsh_dispatch() {
           return $?
         fi
         _omp_zsh_run_prompt --no-agent -- "$arg" \
-          --tools "read,grep,glob,find,web_search,lsp" \
+          --tools "read,grep,glob,web_search,lsp" \
           --append-system-prompt "Read-only Q&A mode: inspect code and docs to answer thoroughly without modifying files or executing mutating commands."
         return $?
         ;;

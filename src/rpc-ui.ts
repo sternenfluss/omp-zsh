@@ -200,6 +200,7 @@ export interface RpcExtensionUIRequest {
   timeout?: number;
   targetId?: string;
   level?: string;
+  notifyType?: "info" | "warning" | "error";
   url?: string;
   launchUrl?: string;
   instructions?: string;
@@ -212,6 +213,25 @@ export type RpcExtensionUIResponse =
 
 export function isFireAndForgetUiMethod(method: string): boolean {
   return FIRE_AND_FORGET_UI_METHODS[method] === true;
+}
+
+/**
+ * Extracts a displayable error message from a `prompt_result` frame's `error`
+ * field, which is an `RpcPromptError` object (`{ message, ... }`) in omp v19+
+ * or a plain string in older/custom emitters.
+ */
+export function extractPromptResultError(err: unknown): string | undefined {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed || undefined;
+  }
+  if (err && typeof err === "object") {
+    const msg = (err as Record<string, unknown>).message;
+    if (typeof msg === "string" && msg.trim()) {
+      return msg.trim();
+    }
+  }
+  return undefined;
 }
 
 export interface TtyChannel {
@@ -798,7 +818,8 @@ export async function handleExtensionUiRequest(
   const stderr = opts.stderr ?? process.stderr;
 
   if (req.method === "notify") {
-    if ((req.level === "error" || req.level === "warning") && req.message) {
+    const severity = req.notifyType || req.level;
+    if ((severity === "error" || severity === "warning") && req.message) {
       stderr.write(`${DIM}${req.message}${RESET}\n`);
     }
     return null;

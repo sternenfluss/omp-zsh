@@ -6,6 +6,7 @@ import { splitModelSpec } from "./models.ts";
 import {
   RpcFrameDecoder,
   extractPromptImages,
+  extractPromptResultError,
   handleExtensionUiRequest,
   isFireAndForgetUiMethod,
   type RpcExtensionUIRequest,
@@ -499,12 +500,13 @@ async function run(): Promise<number> {
       spinner.stop();
       if (obj.status === "error") {
         promptExitCode = 1;
-        if (!printedError && typeof obj.error === "string" && obj.error) {
+        const errMsg = extractPromptResultError(obj.error);
+        if (!printedError && errMsg) {
           const flushed = renderer.flush();
           if (flushed) {
             writeStdout(flushed);
           }
-          process.stderr.write(`${RED}${obj.error}${RESET}\n`);
+          process.stderr.write(`${RED}${errMsg}${RESET}\n`);
           printedError = true;
         }
       } else if (obj.status === "aborted") {
