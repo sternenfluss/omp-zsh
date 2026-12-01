@@ -35,8 +35,8 @@ omp-zsh — Zsh inline ':' integration and Starship indicator for Oh My Pi (omp)
 
 Usage:
   omp-zsh init                  Print Zsh snippet for `eval "$(omp-zsh init)"`
-  omp-zsh install [--version <ver>] [options]  Install or switch omp-zsh version
-  omp-zsh update [--check] [--version <ver>]   Update installed omp-zsh in place
+  omp-zsh install [--next] [--side-by-side] [--version <ver>] [options]
+  omp-zsh update [--check] [--next|--stable|--version <ver|latest>|--ref <ref>]
   omp-zsh uninstall [options]   Remove omp-zsh hooks and installed files
   omp-zsh starship              Print Starship [custom.omp] configuration block
   omp-zsh doctor                Check required and optional dependencies
@@ -85,7 +85,13 @@ check_cmd() {
 
 cmd_doctor() {
   missing=0
-  printf 'omp-zsh %s (%s)\n' "$(get_version)" "$ROOT_DIR"
+  git_meta=""
+  if [ -e "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    g_branch=$(git -C "$ROOT_DIR" symbolic-ref --short -q HEAD 2>/dev/null || printf 'detached')
+    g_sha=$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)
+    [ -n "$g_sha" ] && git_meta=" [${g_branch} @ ${g_sha}]"
+  fi
+  printf 'omp-zsh %s%s (%s)\n' "$(get_version)" "$git_meta" "$ROOT_DIR"
   printf '\nRequired:\n'
   check_cmd "zsh" "zsh" 1 "install Zsh" || missing=1
   check_cmd "bun" "bun" 1 "install Bun (https://bun.sh)" || missing=1
@@ -95,6 +101,7 @@ cmd_doctor() {
   printf '\nOptional:\n'
   check_cmd "bat" "bat" 0 "enables syntax-highlighted code blocks in replies"
   check_cmd "starship" "starship" 0 "enables live [omp: model] prompt indicator"
+  check_cmd "tmux" "tmux" 0 "enables docked live todo & mini-composer HUD pane (v2-next)"
   printf '\nFiles:\n'
   if [ -f "$ROOT_DIR/omp-zsh.plugin.zsh" ]; then
     printf '  [ok]   plugin     %s\n' "$ROOT_DIR/omp-zsh.plugin.zsh"
@@ -121,6 +128,12 @@ cmd_doctor() {
     printf '  [miss] pickers    %s\n' "$ROOT_DIR/src/omp-pickers.ts"
     missing=1
   fi
+  if [ -f "$ROOT_DIR/src/daemon/server.ts" ]; then
+    printf '  [ok]   daemon     %s\n' "$ROOT_DIR/src/daemon/server.ts"
+  fi
+  if [ -f "$ROOT_DIR/src/hud/hud.ts" ]; then
+    printf '  [ok]   hud        %s\n' "$ROOT_DIR/src/hud/hud.ts"
+  fi
 
   agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}"
   if [ -d "$agent_dir" ]; then
@@ -141,18 +154,26 @@ Usage:
 
 Options:
   --check                 Check if an update is available without modifying files
-  -v, --version <ver>     Switch/update to a specific version tag (e.g. 1.0.3 or v1.0.3)
+  --next                  Switch/update to the v2-next development branch
+  --stable, --mainline    Switch/update to the master mainline branch
+  -v, --version <ver>     Switch/update to a specific version tag (e.g. 1.0.3, v1.0.3, or latest)
   --ref <ref>             Switch/update to a specific git branch, tag, or commit SHA
   --repo <url>            Override git repository URL
   -h, --help              Show this help
 EOF
 }
 
+resolve_latest_tag() {
+  git ls-remote --tags --sort=-v:refname "$1" 'refs/tags/v[0-9]*' 2>/dev/null \
+    | awk '!/\^\{\}$/ { sub(/^refs\/tags\//, "", $2); print $2; exit }'
+}
+
 git_fetch_ref() {
   repo_dir="$1"
   remote="$2"
   ref="$3"
-  git -C "$repo_dir" fetch --depth 1 "$remote" "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
+  git -C "$repo_dir" fetch --depth 1 "$remote" "refs/heads/${ref}:refs/remotes/${remote}/${ref}" 2>/dev/null \
+    || git -C "$repo_dir" fetch --depth 1 "$remote" "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
     || git -C "$repo_dir" fetch --depth 1 "$remote" "$ref" 2>/dev/null
 }
 
@@ -166,6 +187,9 @@ refresh_exec_perms() {
     "$ROOT_DIR/src/suggest.ts" \
     "$ROOT_DIR/src/local-cmd.ts" \
     "$ROOT_DIR/src/omp-pickers.ts" \
+    "$ROOT_DIR/src/daemon/server.ts" \
+    "$ROOT_DIR/src/daemon/client.ts" \
+    "$ROOT_DIR/src/hud/hud.ts" \
     "$ROOT_DIR/install.sh" \
     "$ROOT_DIR/uninstall.sh"; do
     if [ -f "$f" ]; then
@@ -185,6 +209,16 @@ cmd_update() {
     case "$1" in
       --check)
         check_only=1
+        shift
+        ;;
+      --next)
+        target_ref_raw="v2-next"
+        target_version=""
+        shift
+        ;;
+      --stable|--mainline)
+        target_ref_raw="master"
+        target_version=""
         shift
         ;;
       -v|--version)
@@ -239,8 +273,12 @@ cmd_update() {
 
   target_ref=""
   alt_ref=""
+  want_latest_tag=0
   if [ -n "$target_version" ]; then
     case "$target_version" in
+      latest)
+        want_latest_tag=1
+        ;;
       [0-9]*)
         target_ref="v${target_version}"
         alt_ref="$target_version"
@@ -252,7 +290,6 @@ cmd_update() {
   elif [ -n "$target_ref_raw" ]; then
     target_ref="$target_ref_raw"
   fi
-
   old_ver=$(get_version)
 
   # 1. Git checkout (install.sh default, OMZ, Zinit/Zap/Sheldon, or --link dev checkout)
@@ -262,7 +299,7 @@ cmd_update() {
       exit 1
     fi
 
-    if [ "$check_only" -eq 0 ] && [ -n "$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null)" ]; then
+    if [ "$check_only" -eq 0 ] && [ -n "$(git -C "$ROOT_DIR" -c core.fileMode=false status --porcelain 2>/dev/null)" ]; then
       printf 'omp-zsh update: refusing to update dirty working tree at %s (commit or stash changes first).\n' "$ROOT_DIR" >&2
       exit 1
     fi
@@ -270,6 +307,18 @@ cmd_update() {
     remote="$repo_url"
     if [ "$explicit_repo" -eq 0 ] && git -C "$ROOT_DIR" remote get-url origin >/dev/null 2>&1; then
       remote="origin"
+    fi
+
+    if [ "$want_latest_tag" -eq 1 ]; then
+      remote_url="$remote"
+      if [ "$remote" = "origin" ]; then
+        remote_url=$(git -C "$ROOT_DIR" remote get-url origin)
+      fi
+      target_ref=$(resolve_latest_tag "$remote_url")
+      if [ -z "$target_ref" ]; then
+        printf 'omp-zsh update: could not resolve latest release tag from %s\n' "$remote_url" >&2
+        exit 1
+      fi
     fi
 
     old_full=$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || true)
@@ -304,7 +353,14 @@ cmd_update() {
     new_ver=$(git -C "$ROOT_DIR" show FETCH_HEAD:package.json 2>/dev/null | awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }')
     [ -n "$new_ver" ] || new_ver="$old_ver"
 
-    if [ "$old_full" = "$new_full" ]; then
+    need_branch_switch=0
+    if [ -n "$target_ref" ] && [ "$remote" = "origin" ] \
+      && git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/${target_ref}" \
+      && [ "$cur_branch" != "$target_ref" ]; then
+      need_branch_switch=1
+    fi
+
+    if [ "$old_full" = "$new_full" ] && [ "$need_branch_switch" -eq 0 ]; then
       printf 'omp-zsh is already up to date (%s @ %s).\n' "$old_ver" "$old_sha"
       return 0
     fi
@@ -315,7 +371,14 @@ cmd_update() {
       return 0
     fi
 
-    if [ -n "$target_ref" ] || [ -z "$cur_branch" ]; then
+    if [ -n "$target_ref" ]; then
+      if [ "$remote" = "origin" ] && git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/${target_ref}"; then
+        git -C "$ROOT_DIR" checkout -q -B "$target_ref" "refs/remotes/origin/${target_ref}"
+        git -C "$ROOT_DIR" branch --set-upstream-to="origin/${target_ref}" "$target_ref" >/dev/null 2>&1 || true
+      else
+        git -C "$ROOT_DIR" checkout -q --detach FETCH_HEAD
+      fi
+    elif [ -z "$cur_branch" ]; then
       git -C "$ROOT_DIR" checkout -q --detach FETCH_HEAD
     elif [ "$is_shallow" = "true" ] && [ "$ahead_count" = "0" ]; then
       git -C "$ROOT_DIR" reset -q --hard FETCH_HEAD
@@ -339,6 +402,9 @@ cmd_update() {
   # 2. Bun global package install
   case "$ROOT_DIR" in
     */.bun/install/global/*)
+      if [ "$want_latest_tag" -eq 1 ]; then
+        target_ref=$(resolve_latest_tag "$repo_url")
+      fi
       pkg_spec="github:sternenfluss/omp-zsh"
       [ -n "$target_ref" ] && pkg_spec="${pkg_spec}#${target_ref}"
       if [ "$check_only" -eq 1 ]; then
@@ -363,9 +429,16 @@ cmd_update() {
     exit 1
   fi
 
+  if [ "$want_latest_tag" -eq 1 ]; then
+    target_ref=$(resolve_latest_tag "$repo_url")
+    if [ -z "$target_ref" ]; then
+      printf 'omp-zsh update: could not resolve latest release tag from %s\n' "$repo_url" >&2
+      exit 1
+    fi
+  fi
+
   if [ "$check_only" -eq 1 ]; then
     query_ref="${target_ref:-HEAD}"
-    remote_line=$(git ls-remote "$repo_url" "$query_ref" 2>/dev/null | head -n 1 || true)
     if [ -z "$remote_line" ] && [ -n "$alt_ref" ]; then
       remote_line=$(git ls-remote "$repo_url" "$alt_ref" 2>/dev/null | head -n 1 || true)
     fi
@@ -426,7 +499,10 @@ fi
 
 case "$cmd" in
   init)
-    printf 'source %s\n' "$(sh_single_quote "$ROOT_DIR/omp-zsh.plugin.zsh")"
+    quoted_bin=$(sh_single_quote "$ROOT_DIR/bin")
+    quoted_plugin=$(sh_single_quote "$ROOT_DIR/omp-zsh.plugin.zsh")
+    printf 'path=(%s "${(@)path:#%s}")\n' "$quoted_bin" "$quoted_bin"
+    printf 'source %s\n' "$quoted_plugin"
     ;;
   path)
     printf '%s\n' "$ROOT_DIR"
@@ -444,6 +520,10 @@ case "$cmd" in
     cmd_update "$@"
     ;;
   uninstall)
+    invoked_name=$(basename -- "$0")
+    if [ "$invoked_name" = "omp-zsh-next" ]; then
+      exec sh "$ROOT_DIR/uninstall.sh" --side-by-side --dir "$ROOT_DIR" "$@"
+    fi
     exec sh "$ROOT_DIR/uninstall.sh" "$@"
     ;;
   version|-v|--version)

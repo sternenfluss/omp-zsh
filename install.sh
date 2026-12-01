@@ -11,10 +11,12 @@ STARSHIP_CFG="${STARSHIP_CONFIG:-$HOME/.config/starship.toml}"
 
 MODE_LINK=0
 MODE_OMZ=0
+MODE_SIDE_BY_SIDE=0
 EDIT_ZSHRC=1
 EDIT_BIN=1
 EDIT_STARSHIP="auto" # auto | yes | no
-
+EXPLICIT_ZSHRC=0
+EXPLICIT_STARSHIP=0
 MARKER_START="# >>> omp-zsh >>>"
 MARKER_END="# <<< omp-zsh <<<"
 
@@ -26,14 +28,20 @@ Usage:
   ./install.sh [options]
   curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh
   curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.3
+  curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/v2-next/install.sh | sh -s -- --next --side-by-side
 
 Options:
-  -v, --version <ver>     Install a specific version tag (e.g. 1.0.3 or v1.0.3)
+  -v, --version <ver>     Install a specific version tag (e.g. 1.0.3, v1.0.3, or latest)
+  --next                  Install from the v2-next development branch
+  --stable, --mainline    Install from the master mainline branch
+  --side-by-side          Install alongside mainline without touching ~/.local/share/omp-zsh,
+                          ~/.local/bin/omp-zsh, .zshrc, or starship.toml (implies --next unless
+                          --ref/--version/--link is set; symlinks omp-zsh-next in --bin-dir)
   --dir <path>            Installation directory
-                          (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh)
+                          (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh, or omp-zsh-next with --side-by-side)
   --link                  Use the local checkout in-place instead of copying/cloning
   --omz                   Install as an Oh My Zsh custom plugin
-  --bin-dir <path>        Symlink omp-zsh & omp-starship-model here (default: ~/.local/bin)
+  --bin-dir <path>        Symlink binaries here (default: ~/.local/bin)
   --no-bin                Skip creating symlinks in --bin-dir
   --zshrc <path>          Zsh config file to update (default: ${ZDOTDIR:-~}/.zshrc)
   --no-zshrc              Do not modify .zshrc
@@ -115,6 +123,20 @@ while [ $# -gt 0 ]; do
       MODE_OMZ=1
       shift
       ;;
+    --next)
+      REPO_REF="v2-next"
+      REPO_VERSION=""
+      shift
+      ;;
+    --stable|--mainline)
+      REPO_REF="master"
+      REPO_VERSION=""
+      shift
+      ;;
+    --side-by-side|--isolated)
+      MODE_SIDE_BY_SIDE=1
+      shift
+      ;;
     --bin-dir)
       [ $# -ge 2 ] || { printf 'Missing value for --bin-dir\n' >&2; exit 1; }
       BIN_DIR="$2"
@@ -127,14 +149,17 @@ while [ $# -gt 0 ]; do
     --zshrc)
       [ $# -ge 2 ] || { printf 'Missing value for --zshrc\n' >&2; exit 1; }
       ZSHRC="$2"
+      EXPLICIT_ZSHRC=1
       shift 2
       ;;
     --no-zshrc)
       EDIT_ZSHRC=0
+      EXPLICIT_ZSHRC=1
       shift
       ;;
     --starship)
       EDIT_STARSHIP="yes"
+      EXPLICIT_STARSHIP=1
       shift
       ;;
     --starship-config)
@@ -144,6 +169,7 @@ while [ $# -gt 0 ]; do
       ;;
     --no-starship)
       EDIT_STARSHIP="no"
+      EXPLICIT_STARSHIP=1
       shift
       ;;
     --repo)
@@ -181,6 +207,14 @@ if [ -n "${0:-}" ] && [ -f "$0" ]; then
   fi
 fi
 
+if [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+  if [ "$MODE_LINK" -eq 0 ] && [ -z "$REPO_REF" ] && [ -z "$REPO_VERSION" ]; then
+    REPO_REF="v2-next"
+  fi
+  [ "$EXPLICIT_ZSHRC" -eq 0 ] && EDIT_ZSHRC=0
+  [ "$EXPLICIT_STARSHIP" -eq 0 ] && EDIT_STARSHIP="no"
+fi
+
 if [ -z "$INSTALL_DIR" ]; then
   if [ "$MODE_LINK" -eq 1 ]; then
     if [ -z "$LOCAL_CHECKOUT" ]; then
@@ -188,6 +222,8 @@ if [ -z "$INSTALL_DIR" ]; then
       exit 1
     fi
     INSTALL_DIR="$LOCAL_CHECKOUT"
+  elif [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+    INSTALL_DIR="${OMP_ZSH_NEXT_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/omp-zsh-next}"
   elif [ "$MODE_OMZ" -eq 1 ]; then
     INSTALL_DIR="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   else
@@ -195,10 +231,26 @@ if [ -z "$INSTALL_DIR" ]; then
   fi
 fi
 
+resolve_latest_tag() {
+  git ls-remote --tags --sort=-v:refname "$1" 'refs/tags/v[0-9]*' 2>/dev/null \
+    | awk '!/\^\{\}$/ { sub(/^refs\/tags\//, "", $2); print $2; exit }'
+}
+
 TARGET_REF=""
 ALT_REF=""
 if [ -n "$REPO_VERSION" ]; then
   case "$REPO_VERSION" in
+    latest)
+      if ! command -v git >/dev/null 2>&1; then
+        printf 'Error: git is required to resolve --version latest.\n' >&2
+        exit 1
+      fi
+      TARGET_REF=$(resolve_latest_tag "$REPO_URL")
+      if [ -z "$TARGET_REF" ]; then
+        printf 'Error: Could not resolve latest release tag from %s\n' "$REPO_URL" >&2
+        exit 1
+      fi
+      ;;
     [0-9]*)
       TARGET_REF="v${REPO_VERSION}"
       ALT_REF="$REPO_VERSION"
@@ -212,15 +264,27 @@ elif [ -n "$REPO_REF" ]; then
 fi
 
 if [ "$MODE_LINK" -eq 1 ] && [ -n "$TARGET_REF" ]; then
-  printf 'Error: --link cannot be combined with --version or --ref.\n' >&2
+  printf 'Error: --link cannot be combined with --version, --ref, --next, or --stable.\n' >&2
   exit 1
 fi
 
 git_fetch_ref() {
   repo_dir="$1"
   ref="$2"
-  git -C "$repo_dir" fetch --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
+  git -C "$repo_dir" fetch --depth 1 origin "refs/heads/${ref}:refs/remotes/origin/${ref}" 2>/dev/null \
+    || git -C "$repo_dir" fetch --depth 1 origin "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
     || git -C "$repo_dir" fetch --depth 1 origin "$ref" 2>/dev/null
+}
+
+git_checkout_fetched_ref() {
+  repo_dir="$1"
+  ref="$2"
+  if git -C "$repo_dir" show-ref --verify --quiet "refs/remotes/origin/${ref}"; then
+    git -C "$repo_dir" checkout -q -B "$ref" "refs/remotes/origin/${ref}"
+    git -C "$repo_dir" branch --set-upstream-to="origin/${ref}" "$ref" >/dev/null 2>&1 || true
+  else
+    git -C "$repo_dir" checkout -q --detach FETCH_HEAD
+  fi
 }
 
 git_clone_ref() {
@@ -287,9 +351,9 @@ else
     if [ -n "$TARGET_REF" ]; then
       printf '  Switching checkout in %s -> %s\n' "$INSTALL_DIR" "$TARGET_REF"
       if git_fetch_ref "$INSTALL_DIR" "$TARGET_REF"; then
-        git -C "$INSTALL_DIR" checkout -q --detach FETCH_HEAD
+        git_checkout_fetched_ref "$INSTALL_DIR" "$TARGET_REF"
       elif [ -n "$ALT_REF" ] && git_fetch_ref "$INSTALL_DIR" "$ALT_REF"; then
-        git -C "$INSTALL_DIR" checkout -q --detach FETCH_HEAD
+        git_checkout_fetched_ref "$INSTALL_DIR" "$ALT_REF"
       else
         printf 'Error: Could not fetch version/ref "%s" from %s\n' "${REPO_VERSION:-$TARGET_REF}" "$REPO_URL" >&2
         exit 1
@@ -329,13 +393,21 @@ chmod +x \
   "$INSTALL_DIR/src/suggest.ts"
 [ -f "$INSTALL_DIR/src/local-cmd.ts" ] && chmod +x "$INSTALL_DIR/src/local-cmd.ts"
 [ -f "$INSTALL_DIR/src/omp-pickers.ts" ] && chmod +x "$INSTALL_DIR/src/omp-pickers.ts"
+[ -f "$INSTALL_DIR/src/daemon/server.ts" ] && chmod +x "$INSTALL_DIR/src/daemon/server.ts"
+[ -f "$INSTALL_DIR/src/daemon/client.ts" ] && chmod +x "$INSTALL_DIR/src/daemon/client.ts"
+[ -f "$INSTALL_DIR/src/hud/hud.ts" ] && chmod +x "$INSTALL_DIR/src/hud/hud.ts"
 [ -f "$INSTALL_DIR/uninstall.sh" ] && chmod +x "$INSTALL_DIR/uninstall.sh"
 
 if [ "$EDIT_BIN" -eq 1 ]; then
   mkdir -p "$BIN_DIR"
-  ln -sf "$INSTALL_DIR/bin/omp-zsh" "$BIN_DIR/omp-zsh"
-  ln -sf "$INSTALL_DIR/bin/omp-starship-model" "$BIN_DIR/omp-starship-model"
-  printf '  Linked binaries in %s\n' "$BIN_DIR"
+  if [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+    ln -sf "$INSTALL_DIR/bin/omp-zsh" "$BIN_DIR/omp-zsh-next"
+    printf '  Linked side-by-side CLI %s/omp-zsh-next (mainline omp-zsh untouched)\n' "$BIN_DIR"
+  else
+    ln -sf "$INSTALL_DIR/bin/omp-zsh" "$BIN_DIR/omp-zsh"
+    ln -sf "$INSTALL_DIR/bin/omp-starship-model" "$BIN_DIR/omp-starship-model"
+    printf '  Linked binaries in %s\n' "$BIN_DIR"
+  fi
 fi
 
 if [ "$EDIT_ZSHRC" -eq 1 ]; then
@@ -390,4 +462,14 @@ fi
 printf '\nDependency check:\n'
 "$INSTALL_DIR/bin/omp-zsh" doctor || true
 
-printf '\nDone! Reload your shell with:\n  exec zsh\n'
+if [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+  printf '\nSide-by-side next installation ready (mainline omp-zsh untouched):\n'
+  printf '  Try in this shell only:\n'
+  printf '    eval "$(omp-zsh-next init)" && export OMP_ZSH_DAEMON=1\n'
+  printf '  Update next channel:\n'
+  printf '    omp-zsh-next update\n'
+  printf '  Remove side-by-side install:\n'
+  printf '    omp-zsh-next uninstall\n'
+else
+  printf '\nDone! Reload your shell with:\n  exec zsh\n'
+fi

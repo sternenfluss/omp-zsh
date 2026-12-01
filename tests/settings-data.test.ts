@@ -288,13 +288,18 @@ describe("shell preferences", () => {
     const { result } = await scenario("return (await settings.loadSettings(cwd)).filter(e => e.shell);", {
       env: { OMP_ZSH_SHOW_THINKING: "1", OMP_ZSH_TERM_MAX_COMMANDS: "8", OMP_ZSH_PROMPT_BADGE: "custom" },
     });
-    expect(result).toHaveLength(17);
+    expect(result).toHaveLength(22);
     expect(result.every((entry: SettingEntry) => entry.tab === "omp-zsh" && entry.key.startsWith("OMP_ZSH_"))).toBe(true);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_SHOW_THINKING")).toMatchObject({ value: true, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TERM_MAX_COMMANDS")).toMatchObject({ value: 8, defaultValue: 5 });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_PROMPT_BADGE")).toMatchObject({ value: "custom", defaultValue: "π" });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_PROMPT_TODO_GOAL").value).toBe(true);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_OSC133").choices).toEqual(["auto", "on", "off"]);
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_DAEMON")).toMatchObject({ value: false, defaultValue: false });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_EXEC_MODE")).toMatchObject({ value: "hybrid", choices: ["hybrid", "split", "inline"] });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TMUX_TODO")).toMatchObject({ value: "auto", choices: ["auto", "always", "off"] });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TMUX_TODO_AUTOCLOSE")).toMatchObject({ value: "done", choices: ["done", "idle", "never"] });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_HUD_POSITION")).toMatchObject({ value: "auto", choices: ["auto", "right", "bottom"] });
   });
 
   test("normalizes booleans and integers, validates limits, and resets by unsetting", async () => {

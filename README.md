@@ -17,6 +17,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - [**Configuration & Customization**](docs/configuration.md) — install methods, Starship setup, persistent default models, env vars, syntax-highlighting styles
 - [**Architecture**](docs/architecture.md) — component layout, ZLE/RPC flows, and test suites
 - [**Next Plan (`v2-next`)**](docs/next-plan.md) — dual-branch `v1.x` / `v2-next` roadmap, remaining backlog, and OpenCode / Oh My OpenAgent (`omo`) porting design
+- [**`v2-next` Features Guide**](docs/next.md) — `omp-zshd` daemon, docked `tmux` live todo HUD, mid-turn steering/queue, side-by-side `next` install & architecture
 
 ## Prerequisites
 - **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45)
@@ -29,11 +30,11 @@ exec zsh
 ```
 This installs to `~/.local/share/omp-zsh`, symlinks `omp-zsh` and `omp-starship-model` into `~/.local/bin`, updates `~/.zshrc`, and adds `[custom.omp]` + `[custom.omp_todo]` to `~/.config/starship.toml` if present.
 
-Other install methods (pinned `--version 1.0.3`, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md).
+Other install methods (pinned `--version 1.0.3`, **`v2-next` side-by-side or in-place upgrade**, Bun global package, Oh My Zsh, Zinit, Zap, Sheldon, `--link` dev checkout) and Starship setup live in [docs/configuration.md](docs/configuration.md) and [docs/next.md](docs/next.md).
 
 ```sh
 omp-zsh doctor            # verify dependencies & files
-omp-zsh update            # update in place (--check, --version 1.0.3)
+omp-zsh update            # update in place (--check, --version 1.0.3|latest, --next, --stable)
 omp-zsh uninstall         # clean removal
 ```
 
@@ -54,6 +55,7 @@ omp-zsh uninstall         # clean removal
 | `:copy` (`:y`) / `:local` / `:browse` (`:url`, `:open`) / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser, dump Markdown, export HTML, or share |
 | `:tools` / `:mcp` / `:ssh` / `:plugins` (`:pl`) / `:skills` (`:sk`) / `:status` (`:ex`) | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`/`:ex`) |
 | `:login` / `:logout` / `:usage` / `:stats` / `:commit` (`:gc`) / `:undo` (`:u`) / `:tui` (`:+`) / `:info` (`:i`) | Manage provider auth, view usage/stats, generate commits, rollback, open `:tui [prompt]` (`:+[prompt]`), or inspect shell state (`:info`/`:i`) |
+| `:steer` (`:st`) / `:queue` (`:q`) / `:watch` (`:w`) / `:approve` (`:ap`) / `:hud` / `:daemon` | *(`v2-next`, `OMP_ZSH_DAEMON=1`)* Steer/queue mid-turn, `Alt-B` detach & `:watch`, answer parked approvals, dock `tmux` live todo HUD (`Alt-I`), and manage `omp-zshd` |
 
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 

@@ -162,6 +162,11 @@ const SHELL_SETTINGS: ShellDefinition[] = [
   { name: "TERM_BUFFER_SIZE", type: "number", defaultValue: 20, minimum: 1, description: "Number of recent terminal commands retained (integer, at least 1)." },
   { name: "TEST_CMD", type: "string", defaultValue: "", description: "Override the auto-detected :test command; empty uses project detection." },
   { name: "LINT_CMD", type: "string", defaultValue: "", description: "Override the auto-detected :lint command; empty uses project detection." },
+  { name: "DAEMON", type: "boolean", defaultValue: false, description: "Enable per-shell omp-zshd persistent RPC supervisor for live todos, mid-turn steering, and warm turns." },
+  { name: "EXEC_MODE", type: "enum", defaultValue: "hybrid", choices: ["hybrid", "split", "inline"], description: "Turn execution mode under omp-zshd: hybrid (main scrollback + tmux HUD), split (immediate prompt + HUD stream), or inline." },
+  { name: "TMUX_TODO", type: "enum", defaultValue: "auto", choices: ["auto", "always", "off"], description: "When to auto-open the docked tmux HUD pane: auto (on todos or >1.5s turn), always, or off." },
+  { name: "TMUX_TODO_AUTOCLOSE", type: "enum", defaultValue: "done", choices: ["done", "idle", "never"], description: "When to autoclose the tmux HUD pane: done (when no open todos remain), idle, or never." },
+  { name: "HUD_POSITION", type: "enum", defaultValue: "auto", choices: ["auto", "right", "bottom"], description: "Dock position for the tmux HUD pane: auto (right if >=130 cols else bottom), right, or bottom." },
 ];
 const shellChanges = new Map<string, string | null>();
 

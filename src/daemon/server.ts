@@ -1,0 +1,1347 @@
+#!/usr/bin/env bun
+import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { fileURLToPath } from "node:url";
+import { splitModelSpec } from "../models.ts";
+import {
+  RpcFrameDecoder,
+  extractPromptResultError,
+  isFireAndForgetUiMethod,
+  type RpcExtensionUIRequest,
+} from "../rpc-ui.ts";
+import { extractSessionIdFromFile, findSessionFile, readSessionModel } from "../session.ts";
+import { ENV_TERM_COMMANDS } from "../term-context.ts";
+import {
+  computeSpawnSignature,
+  encodeFrame,
+  ensureDaemonDir,
+  formatStatusFile,
+  getDaemonSocketPath,
+  getDaemonStatusPath,
+  type DaemonClientRequest,
+  type DaemonServerFrame,
+  type OmpSpawnOptions,
+} from "./protocol.ts";
+import { DaemonStateStore } from "./state.ts";
+import { UiBroker } from "./ui-broker.ts";
+
+interface ConnectedClient {
+  id: string;
+  socket: Socket;
+  subscribed: boolean;
+  role?: "attach" | "hud" | "watch" | "approve";
+  buffer: string;
+}
+
+interface PendingRpcCall {
+  resolve: (frame: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface DaemonOptions {
+  shellPid: number;
+  cwd?: string;
+  socketPath?: string;
+  statusPath?: string;
+  reapIntervalMs?: number;
+  ompBin?: string;
+  env?: Record<string, string | undefined>;
+}
+
+export function buildDaemonOmpCmd(
+  opts: OmpSpawnOptions,
+  env: Record<string, string | undefined> = process.env,
+  ompBin?: string,
+): string[] {
+  const bin = ompBin || env.OMP_ZSH_OMP_BIN?.trim() || "omp";
+  const cmd = [bin, "--mode", "rpc"];
+  if (opts.sessionId) {
+    cmd.push("--resume", opts.sessionId);
+  }
+  let emittedThinking = false;
+  if (opts.model) {
+    const { model, thinking } = splitModelSpec(opts.model);
+    if (model) cmd.push("--model", model);
+    if (thinking) {
+      cmd.push("--thinking", thinking);
+      emittedThinking = true;
+    }
+  }
+  if (!emittedThinking && opts.thinking?.trim()) {
+    cmd.push("--thinking", opts.thinking.trim());
+  }
+  if (opts.allowHome || env.OMP_ZSH_ALLOW_HOME === "1") {
+    cmd.push("--allow-home");
+  }
+  const approvalMode = opts.approvalMode || env.OMP_ZSH_APPROVAL_MODE?.trim();
+  if (approvalMode) {
+    cmd.push("--approval-mode", approvalMode);
+  }
+  const serviceTier = opts.serviceTier || env.OMP_ZSH_SERVICE_TIER?.trim();
+  if (serviceTier) {
+    cmd.push("--service-tier", serviceTier);
+  }
+  for (const dir of opts.addDirs || []) {
+    if (dir.trim()) cmd.push("--add-dir", dir);
+  }
+  if (opts.tools) {
+    cmd.push("--tools", opts.tools);
+  }
+  if (opts.skills) {
+    cmd.push("--skills", opts.skills);
+  }
+  if (opts.systemPrompt) {
+    cmd.push("--system-prompt", opts.systemPrompt);
+  } else if (opts.appendSystemPrompt) {
+    cmd.push("--append-system-prompt", opts.appendSystemPrompt);
+  }
+  if (opts.advisor) {
+    cmd.push("--advisor");
+  }
+  if (opts.prewalkInto?.trim()) {
+    cmd.push("--prewalk-into", opts.prewalkInto.trim());
+  } else if (opts.prewalk) {
+    cmd.push("--prewalk");
+  }
+  if (opts.planYolo) {
+    cmd.push("--plan-yolo");
+    if (opts.planYoloInto?.trim()) {
+      cmd.push("--plan-yolo-into", opts.planYoloInto.trim());
+    }
+  }
+  if (opts.termContextEnv?.[ENV_TERM_COMMANDS] || env[ENV_TERM_COMMANDS]) {
+    const extPath = fileURLToPath(new URL("../term-context-ext.ts", import.meta.url));
+    cmd.push("-e", extPath);
+  }
+  return cmd;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+export class OmpZshDaemon {
+  private readonly shellPid: number;
+  private readonly socketPath: string;
+  private readonly statusPath: string;
+  private readonly reapIntervalMs: number;
+  private readonly ompBin?: string;
+  private readonly env: Record<string, string | undefined>;
+
+  readonly state: DaemonStateStore;
+  readonly uiBroker = new UiBroker();
+
+  private server: Server | null = null;
+  private readonly clients = new Map<string, ConnectedClient>();
+  private clientSeq = 0;
+  private rpcSeq = 0;
+
+  private ompProc: ReturnType<typeof Bun.spawn> | null = null;
+  private ompStdinClosed = false;
+  private ompReady = false;
+  private ompReadyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+  private currentSpawnSig = "";
+  private currentSpawnSessionId: string | undefined;
+  private currentSpawnModel: string | undefined;
+  private currentSpawnThinking: string | undefined;
+  private currentSpawnTier: string | undefined;
+  private ompDecoder = new RpcFrameDecoder();
+  private readonly pendingRpcCalls = new Map<string, PendingRpcCall>();
+
+  private activePromptId: string | undefined;
+  private promptResultSeen = false;
+  private leaseHeldByTui = false;
+  private shuttingDown = false;
+  private reapTimer: ReturnType<typeof setInterval> | undefined;
+  private stateBroadcastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(opts: DaemonOptions) {
+    this.shellPid = opts.shellPid;
+    this.env = opts.env || process.env;
+    ensureDaemonDir(this.env);
+    this.socketPath = opts.socketPath || getDaemonSocketPath(this.shellPid, this.env);
+    this.statusPath = opts.statusPath || getDaemonStatusPath(this.shellPid, this.env);
+    this.reapIntervalMs = opts.reapIntervalMs ?? 5000;
+    this.ompBin = opts.ompBin;
+    this.state = new DaemonStateStore({
+      daemonPid: process.pid,
+      shellPid: this.shellPid,
+      cwd: opts.cwd || process.cwd(),
+    });
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
+  }
+
+  getStatusPath(): string {
+    return this.statusPath;
+  }
+
+  async start(): Promise<void> {
+    if (existsSync(this.socketPath)) {
+      try {
+        rmSync(this.socketPath, { force: true });
+      } catch {
+        // ignore stale unlink errors
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const srv = createServer((socket) => this.handleConnection(socket));
+      srv.on("error", reject);
+      srv.listen(this.socketPath, () => {
+        this.server = srv;
+        try {
+          chmodSync(this.socketPath, 0o600);
+        } catch {
+          // ignore on filesystems without chmod support
+        }
+        resolve();
+      });
+    });
+
+    this.writeStatusFile();
+
+    if (this.reapIntervalMs > 0) {
+      this.reapTimer = setInterval(() => {
+        if (!isProcessAlive(this.shellPid)) {
+          void this.shutdown("parent_shell_exited");
+        }
+      }, this.reapIntervalMs);
+      this.reapTimer.unref?.();
+    }
+  }
+
+  async shutdown(reason = "requested"): Promise<void> {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+
+    if (this.reapTimer) {
+      clearInterval(this.reapTimer);
+      this.reapTimer = undefined;
+    }
+    if (this.stateBroadcastTimer) {
+      clearTimeout(this.stateBroadcastTimer);
+      this.stateBroadcastTimer = undefined;
+    }
+
+    this.broadcast({ type: "daemon_shutdown", reason });
+
+    for (const client of this.clients.values()) {
+      try {
+        client.socket.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.clients.clear();
+
+    await this.stopOmpChild();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+
+    try {
+      rmSync(this.socketPath, { force: true });
+    } catch {
+      // ignore
+    }
+    try {
+      rmSync(this.statusPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  writeStatusFile(): void {
+    if (this.shuttingDown) return;
+    const tmp = `${this.statusPath}.tmp.${process.pid}`;
+    try {
+      writeFileSync(tmp, formatStatusFile(this.state.getSnapshot()), { mode: 0o600 });
+      renameSync(tmp, this.statusPath);
+    } catch {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private sendToClient(client: ConnectedClient, frame: DaemonServerFrame): void {
+    if (client.socket.destroyed) return;
+    try {
+      client.socket.write(encodeFrame(frame));
+    } catch {
+      // ignore broken pipe; close handler cleans up
+    }
+  }
+
+  private broadcast(frame: DaemonServerFrame, predicate?: (c: ConnectedClient) => boolean): void {
+    const encoded = encodeFrame(frame);
+    for (const client of this.clients.values()) {
+      if (!client.subscribed || client.socket.destroyed) continue;
+      if (predicate && !predicate(client)) continue;
+      try {
+        client.socket.write(encoded);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private scheduleStateBroadcast(immediate = false): void {
+    if (immediate) {
+      if (this.stateBroadcastTimer) {
+        clearTimeout(this.stateBroadcastTimer);
+        this.stateBroadcastTimer = undefined;
+      }
+      this.broadcast({ type: "state_update", snapshot: this.state.getSnapshot() });
+      return;
+    }
+    if (this.stateBroadcastTimer) return;
+    this.stateBroadcastTimer = setTimeout(() => {
+      this.stateBroadcastTimer = undefined;
+      this.broadcast({ type: "state_update", snapshot: this.state.getSnapshot() });
+    }, 50);
+  }
+
+  private handleConnection(socket: Socket): void {
+    const client: ConnectedClient = {
+      id: `c-${++this.clientSeq}`,
+      socket,
+      subscribed: false,
+      buffer: "",
+    };
+    this.clients.set(client.id, client);
+
+    socket.on("data", (chunk) => {
+      client.buffer += chunk.toString("utf8");
+      while (true) {
+        const nl = client.buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = client.buffer.slice(0, nl).trim();
+        client.buffer = client.buffer.slice(nl + 1);
+        if (!line) continue;
+        let parsed: DaemonClientRequest;
+        try {
+          parsed = JSON.parse(line) as DaemonClientRequest;
+        } catch {
+          continue;
+        }
+        void this.handleClientRequest(client, parsed);
+      }
+    });
+
+    const onDisconnect = () => {
+      this.clients.delete(client.id);
+      const released = this.uiBroker.releaseAllForClient(client.id);
+      if (released.length > 0) {
+        this.state.setPendingApprovals(this.uiBroker.listSummaries());
+        this.writeStatusFile();
+        for (const req of released) {
+          this.broadcast({
+            type: "ui_request_parked",
+            request: req,
+            pendingCount: this.uiBroker.getPendingCount(),
+          });
+        }
+        this.scheduleStateBroadcast(true);
+      }
+    };
+
+    socket.on("close", onDisconnect);
+    socket.on("error", onDisconnect);
+  }
+
+  private async handleClientRequest(client: ConnectedClient, req: DaemonClientRequest): Promise<void> {
+    const replyOk = (data?: Record<string, unknown>) =>
+      this.sendToClient(client, { type: "response", reqId: req.reqId, ok: true, data });
+    const replyErr = (error: string, code?: string) =>
+      this.sendToClient(client, { type: "response", reqId: req.reqId, ok: false, error, code });
+
+    try {
+      switch (req.type) {
+        case "ping": {
+          replyOk({ daemonPid: process.pid, shellPid: this.shellPid, status: this.state.getSnapshot().status });
+          return;
+        }
+
+        case "get_snapshot": {
+          replyOk({ snapshot: this.state.getSnapshot() });
+          return;
+        }
+
+        case "subscribe": {
+          client.subscribed = true;
+          client.role = req.role;
+          replyOk({ clientId: client.id, snapshot: this.state.getSnapshot() });
+          this.sendToClient(client, { type: "snapshot", snapshot: this.state.getSnapshot() });
+          if (req.replay) {
+            for (const ev of this.state.getReplayEvents()) {
+              this.sendToClient(client, { type: "rpc_event", event: ev, replay: true });
+            }
+          }
+          for (const pending of this.uiBroker.listRequests()) {
+            this.sendToClient(client, {
+              type: "ui_request_parked",
+              request: pending,
+              pendingCount: this.uiBroker.getPendingCount(),
+            });
+          }
+          return;
+        }
+
+        case "unsubscribe": {
+          client.subscribed = false;
+          replyOk();
+          return;
+        }
+
+        case "set_hud_pane": {
+          this.state.setHudPaneId(req.paneId);
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({ hudPaneId: req.paneId || null });
+          return;
+        }
+
+        case "sync_session": {
+          if (this.state.getSnapshot().status === "running") {
+            replyErr("Cannot sync session while a turn is running.", "busy");
+            return;
+          }
+          const prevId = this.state.getSnapshot().sessionId;
+          if (!req.sessionId) {
+            await this.stopOmpChild();
+            this.state.resetForNewSession(req.cwd);
+          } else if (req.sessionId !== prevId) {
+            await this.stopOmpChild();
+            this.state.resetForNewSession(req.cwd);
+            this.state.setSessionMeta({
+              sessionId: req.sessionId,
+              sessionFile: req.sessionFile,
+              model: req.model,
+              cwd: req.cwd,
+            });
+          } else {
+            this.state.setSessionMeta({
+              sessionFile: req.sessionFile,
+              model: req.model,
+              cwd: req.cwd,
+            });
+          }
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({ snapshot: this.state.getSnapshot() });
+          return;
+        }
+
+        case "release_lease": {
+          if (this.state.getSnapshot().status === "running" && !req.force) {
+            replyErr("A turn is still running in omp-zshd. Run :abort or wait for it to finish before opening :tui.", "busy");
+            return;
+          }
+          if (this.state.getSnapshot().status === "running" && req.force) {
+            this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
+          }
+          await this.stopOmpChild();
+          this.leaseHeldByTui = true;
+          this.state.setStatus("tui_lease");
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({ released: true });
+          return;
+        }
+
+        case "acquire_lease": {
+          this.leaseHeldByTui = false;
+          const prevId = this.state.getSnapshot().sessionId;
+          if (req.sessionId && req.sessionId !== prevId) {
+            this.state.resetForNewSession(req.cwd);
+          }
+          this.state.setSessionMeta({
+            sessionId: req.sessionId,
+            sessionFile: req.sessionFile,
+            model: req.model,
+            cwd: req.cwd,
+          });
+          this.state.setStatus("idle");
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({ acquired: true, snapshot: this.state.getSnapshot() });
+          return;
+        }
+
+        case "submit": {
+          if (this.leaseHeldByTui) {
+            replyErr("Session lease is currently held by :tui.", "tui_lease");
+            return;
+          }
+          if (this.state.getSnapshot().status === "running") {
+            replyErr("A turn is already running. Use steer or follow_up.", "busy");
+            return;
+          }
+          const spawnOpts: OmpSpawnOptions = {
+            cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
+            ...req.spawn,
+          };
+          await this.ensureOmpChild(spawnOpts);
+          const promptId = this.nextRpcId("prompt");
+          this.activePromptId = promptId;
+          this.promptResultSeen = false;
+          this.state.clearReplayForNewTurn();
+          this.state.setStatus("running", promptId);
+          this.writeStatusFile();
+          const turnStartedAt = this.state.getSnapshot().turnStartedAt || Date.now();
+          this.broadcast({ type: "turn_started", promptId, turnStartedAt });
+          this.scheduleStateBroadcast(true);
+
+          const cmd: Record<string, unknown> = {
+            id: promptId,
+            type: "prompt",
+            message: req.prompt,
+          };
+          if (req.images && req.images.length > 0) {
+            cmd.images = req.images;
+          }
+          const resp = await this.sendRpcAndWait(cmd, 15000);
+          if (resp.success === false) {
+            const msg = typeof resp.error === "string" && resp.error ? resp.error : "Prompt failed";
+            this.finishTurn(promptId, "error", msg, true);
+            replyErr(msg);
+            return;
+          }
+          const data = resp.data as Record<string, unknown> | undefined;
+          if (data && data.agentInvoked === false) {
+            this.finishTurn(promptId, "completed", undefined, true);
+          }
+          replyOk({ promptId, agentInvoked: data?.agentInvoked !== false });
+          return;
+        }
+
+        case "steer": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process to steer.", "not_running");
+            return;
+          }
+          const cmd: Record<string, unknown> = {
+            id: this.nextRpcId("steer"),
+            type: "steer",
+            message: req.message,
+          };
+          if (req.images && req.images.length > 0) cmd.images = req.images;
+          const resp = await this.sendRpcAndWait(cmd, 10000);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "Steer failed");
+            return;
+          }
+          void this.refreshStateFromOmp();
+          replyOk({ steered: true });
+          return;
+        }
+
+        case "follow_up": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process to queue follow-up.", "not_running");
+            return;
+          }
+          const cmd: Record<string, unknown> = {
+            id: this.nextRpcId("followup"),
+            type: "follow_up",
+            message: req.message,
+          };
+          if (req.images && req.images.length > 0) cmd.images = req.images;
+          const resp = await this.sendRpcAndWait(cmd, 10000);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "Follow-up failed");
+            return;
+          }
+          void this.refreshStateFromOmp();
+          replyOk({ queued: true });
+          return;
+        }
+
+        case "remove_queued_message": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const resp = await this.sendRpcAndWait(
+            {
+              id: this.nextRpcId("rmq"),
+              type: "remove_queued_message",
+              message: req.message,
+              queue: req.queue,
+            },
+            10000,
+          );
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "Remove queued message failed");
+            return;
+          }
+          void this.refreshStateFromOmp();
+          replyOk((resp.data as Record<string, unknown>) || { removed: true });
+          return;
+        }
+
+        case "promote_queued_message": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const resp = await this.sendRpcAndWait(
+            {
+              id: this.nextRpcId("promq"),
+              type: "promote_queued_message",
+              message: req.message,
+            },
+            10000,
+          );
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "Promote queued message failed");
+            return;
+          }
+          void this.refreshStateFromOmp();
+          replyOk((resp.data as Record<string, unknown>) || { promoted: true });
+          return;
+        }
+
+        case "abort": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyOk({ aborted: false });
+            return;
+          }
+          this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
+          replyOk({ aborted: true });
+          return;
+        }
+
+        case "abort_and_prompt": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const promptId = this.nextRpcId("prompt");
+          this.activePromptId = promptId;
+          this.promptResultSeen = false;
+          this.state.setStatus("running", promptId);
+          this.writeStatusFile();
+          const cmd: Record<string, unknown> = {
+            id: promptId,
+            type: "abort_and_prompt",
+            message: req.message,
+          };
+          if (req.images && req.images.length > 0) cmd.images = req.images;
+          const resp = await this.sendRpcAndWait(cmd, 15000);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "abort_and_prompt failed");
+            return;
+          }
+          replyOk({ promptId });
+          return;
+        }
+
+        case "btw": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            if (this.leaseHeldByTui) {
+              replyErr("Session lease is held by :tui.", "tui_lease");
+              return;
+            }
+            const snap = this.state.getSnapshot();
+            await this.ensureOmpChild({
+              cwd: snap.cwd,
+              sessionId: snap.sessionId,
+              model: snap.model,
+            });
+          }
+          const cmd: Record<string, unknown> = {
+            id: this.nextRpcId("btw"),
+            type: "btw",
+            question: req.question,
+          };
+          if (req.recordId) cmd.recordId = req.recordId;
+          const resp = await this.sendRpcAndWait(cmd, 15000);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "btw failed");
+            return;
+          }
+          replyOk((resp.data as Record<string, unknown>) || {});
+          return;
+        }
+
+        case "btw_cancel": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyOk({ cancelled: false });
+            return;
+          }
+          const cmd: Record<string, unknown> = {
+            id: this.nextRpcId("btw-cancel"),
+            type: "btw_cancel",
+          };
+          if (req.recordId) cmd.recordId = req.recordId;
+          const resp = await this.sendRpcAndWait(cmd, 10000);
+          replyOk((resp.data as Record<string, unknown>) || { cancelled: true });
+          return;
+        }
+
+        case "set_todos": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const resp = await this.sendRpcAndWait(
+            { id: this.nextRpcId("todos"), type: "set_todos", phases: req.phases },
+            10000,
+          );
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "set_todos failed");
+            return;
+          }
+          replyOk((resp.data as Record<string, unknown>) || {});
+          return;
+        }
+
+        case "get_subagents": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyOk({ subagents: this.state.getSnapshot().subagents });
+            return;
+          }
+          const resp = await this.sendRpcAndWait({ id: this.nextRpcId("sub"), type: "get_subagents" }, 10000);
+          if (resp.success === false) {
+            replyOk({ subagents: this.state.getSnapshot().subagents });
+            return;
+          }
+          replyOk((resp.data as Record<string, unknown>) || { subagents: [] });
+          return;
+        }
+
+        case "steer_subagent": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const resp = await this.sendRpcAndWait(
+            {
+              id: this.nextRpcId("steer-sub"),
+              type: "steer_subagent",
+              subagentId: req.subagentId,
+              message: req.message,
+            },
+            10000,
+          );
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "steer_subagent failed");
+            return;
+          }
+          replyOk({ steered: true });
+          return;
+        }
+
+        case "cancel_subagent": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const resp = await this.sendRpcAndWait(
+            {
+              id: this.nextRpcId("cancel-sub"),
+              type: "cancel_subagent",
+              subagentId: req.subagentId,
+            },
+            10000,
+          );
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "cancel_subagent failed");
+            return;
+          }
+          replyOk((resp.data as Record<string, unknown>) || { cancelled: true });
+          return;
+        }
+
+        case "ui_list": {
+          replyOk({
+            requests: this.uiBroker.listRequests(),
+            summaries: this.uiBroker.listSummaries(),
+          });
+          return;
+        }
+
+        case "ui_claim": {
+          const claim = this.uiBroker.claim(req.requestId, client.id);
+          if (!claim.granted) {
+            replyOk({ granted: false, reason: claim.reason, claimedByClientId: claim.claimedByClientId });
+            return;
+          }
+          this.state.setPendingApprovals(this.uiBroker.listSummaries());
+          this.broadcast({
+            type: "ui_request_claimed",
+            requestId: req.requestId,
+            claimedByClientId: client.id,
+          });
+          this.scheduleStateBroadcast(true);
+          replyOk({ granted: true, request: claim.request });
+          return;
+        }
+
+        case "ui_release": {
+          const released = this.uiBroker.release(req.requestId, client.id);
+          if (released) {
+            this.state.setPendingApprovals(this.uiBroker.listSummaries());
+            this.broadcast({
+              type: "ui_request_parked",
+              request: released,
+              pendingCount: this.uiBroker.getPendingCount(),
+            });
+            this.scheduleStateBroadcast(true);
+          }
+          replyOk({ released: Boolean(released) });
+          return;
+        }
+
+        case "ui_response": {
+          const resolved = this.uiBroker.resolve(req.requestId, client.id, req.response);
+          if (!resolved.ok) {
+            replyErr(resolved.reason);
+            return;
+          }
+          this.sendOmpFrame(resolved.response as unknown as Record<string, unknown>);
+          this.state.setPendingApprovals(this.uiBroker.listSummaries());
+          this.writeStatusFile();
+          this.broadcast({
+            type: "ui_request_resolved",
+            requestId: req.requestId,
+            pendingCount: this.uiBroker.getPendingCount(),
+          });
+          this.scheduleStateBroadcast(true);
+          replyOk({ resolved: true });
+          return;
+        }
+
+        case "shutdown": {
+          replyOk({ shuttingDown: true });
+          setTimeout(() => {
+            void this.shutdown("client_requested");
+          }, 10);
+          return;
+        }
+      }
+    } catch (err) {
+      replyErr(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private nextRpcId(prefix: string): string {
+    return `${prefix}-${++this.rpcSeq}`;
+  }
+
+  private sendOmpFrame(frame: Record<string, unknown>): void {
+    if (!this.ompProc || this.ompStdinClosed) return;
+    try {
+      const stdin = this.ompProc.stdin;
+      if (stdin && typeof stdin !== "number") {
+        stdin.write(`${JSON.stringify(frame)}\n`);
+      }
+    } catch {
+      this.ompStdinClosed = true;
+    }
+  }
+
+  private sendRpcAndWait(frame: Record<string, unknown>, timeoutMs = 15000): Promise<Record<string, unknown>> {
+    const id = typeof frame.id === "string" && frame.id ? frame.id : this.nextRpcId("rpc");
+    frame.id = id;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcCalls.delete(id);
+        reject(new Error(`RPC timeout waiting for response to ${String(frame.type)}`));
+      }, timeoutMs);
+      this.pendingRpcCalls.set(id, { resolve, reject, timer });
+      this.sendOmpFrame(frame);
+    });
+  }
+
+  private async ensureOmpChild(opts: OmpSpawnOptions): Promise<void> {
+    const nextSig = computeSpawnSignature(opts);
+    const requestedSession = opts.sessionId || undefined;
+    const activeSession = this.state.getSnapshot().sessionId || this.currentSpawnSessionId;
+
+    const needsRestart =
+      !this.ompProc ||
+      this.ompStdinClosed ||
+      nextSig !== this.currentSpawnSig ||
+      Boolean(opts.termContextEnv?.[ENV_TERM_COMMANDS]) ||
+      (requestedSession !== undefined && activeSession !== undefined && requestedSession !== activeSession) ||
+      (requestedSession === undefined && activeSession !== undefined && this.currentSpawnSessionId !== undefined && opts.sessionId === "");
+
+    if (needsRestart) {
+      await this.stopOmpChild();
+      await this.spawnOmpChild(opts, nextSig);
+      return;
+    }
+
+    // Warm resident reuse: apply dynamic model / thinking / tier changes over RPC
+    if (opts.model && opts.model !== this.currentSpawnModel) {
+      const { model, thinking } = splitModelSpec(opts.model);
+      if (model) {
+        const slashIdx = model.indexOf("/");
+        if (slashIdx > 0) {
+          const provider = model.slice(0, slashIdx);
+          const modelId = model.slice(slashIdx + 1);
+          const payload: Record<string, unknown> = {
+            id: this.nextRpcId("set-model"),
+            type: "set_model",
+            provider,
+            modelId,
+          };
+          if (thinking) payload.thinkingLevel = thinking;
+          await this.sendRpcAndWait(payload, 10000).catch(() => {});
+          this.currentSpawnModel = opts.model;
+          if (thinking) this.currentSpawnThinking = thinking;
+        }
+      }
+    }
+    if (opts.thinking && opts.thinking !== this.currentSpawnThinking) {
+      await this.sendRpcAndWait(
+        { id: this.nextRpcId("set-thinking"), type: "set_thinking_level", level: opts.thinking },
+        10000,
+      ).catch(() => {});
+      this.currentSpawnThinking = opts.thinking;
+    }
+    const desiredTier = opts.serviceTier || "";
+    if (desiredTier !== (this.currentSpawnTier || "")) {
+      const wantFast = desiredTier === "priority" || desiredTier === "fast" || desiredTier === "ultrafast";
+      const wantSlow = desiredTier === "flex" || desiredTier === "slow";
+      await this.sendRpcAndWait({ id: this.nextRpcId("fast"), type: "set_fast_mode", enabled: wantFast }, 5000).catch(() => {});
+      await this.sendRpcAndWait({ id: this.nextRpcId("slow"), type: "set_slow_mode", enabled: wantSlow }, 5000).catch(() => {});
+      this.currentSpawnTier = desiredTier;
+    }
+  }
+
+  private async spawnOmpChild(opts: OmpSpawnOptions, spawnSig: string): Promise<void> {
+    const cmd = buildDaemonOmpCmd(opts, this.env, this.ompBin);
+    const childEnv: Record<string, string | undefined> = {
+      ...this.env,
+      ...(opts.termContextEnv || {}),
+    };
+    this.ompDecoder = new RpcFrameDecoder();
+    this.ompStdinClosed = false;
+    this.ompReady = false;
+    this.ompReadyWaiters = [];
+    this.currentSpawnSig = spawnSig;
+    this.currentSpawnSessionId = opts.sessionId;
+    this.currentSpawnModel = opts.model;
+    this.currentSpawnThinking = opts.thinking;
+    this.currentSpawnTier = opts.serviceTier;
+    if (opts.cwd) {
+      this.state.setSessionMeta({ cwd: opts.cwd });
+    }
+
+    const proc = Bun.spawn(cmd, {
+      cwd: opts.cwd || this.state.getSnapshot().cwd,
+      env: childEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    this.ompProc = proc;
+
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error("Timed out waiting for omp --mode rpc ready frame"));
+      }, 20000);
+      this.ompReadyWaiters.push({
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+    });
+
+    void this.pumpOmpStdout(proc);
+    void this.pumpOmpStderr(proc);
+    void proc.exited.then((code) => {
+      if (this.ompProc !== proc) return;
+      this.handleOmpExit(code);
+    });
+
+    await readyPromise;
+    // Drain initial get_state before returning so a cold `state-init` response
+    // can never race with `submit` transitioning status to `running`.
+    await this.sendRpcAndWait({ id: this.nextRpcId("state-init"), type: "get_state" }, 2000).catch(() => {});
+  }
+
+  private async stopOmpChild(): Promise<void> {
+    const proc = this.ompProc;
+    if (!proc) return;
+    this.ompProc = null;
+    this.ompReady = false;
+
+    for (const [id, pending] of this.pendingRpcCalls) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("omp RPC process stopped"));
+      this.pendingRpcCalls.delete(id);
+    }
+    const cancelledIds = this.uiBroker.clearAll();
+    if (cancelledIds.length > 0) {
+      this.state.setPendingApprovals([]);
+      for (const reqId of cancelledIds) {
+        this.broadcast({ type: "ui_request_cancelled", requestId: reqId, pendingCount: 0 });
+      }
+    }
+
+    if (!this.ompStdinClosed) {
+      this.ompStdinClosed = true;
+      try {
+        const stdin = proc.stdin;
+        if (stdin && typeof stdin !== "number") {
+          stdin.end();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const exitedCleanly = await Promise.race([
+      proc.exited.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
+    ]);
+
+    if (!exitedCleanly) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
+      ]);
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private handleOmpExit(exitCode: number): void {
+    this.ompProc = null;
+    this.ompStdinClosed = true;
+    this.ompReady = false;
+
+    for (const waiter of this.ompReadyWaiters) {
+      waiter.reject(new Error(`omp --mode rpc exited before ready (code ${exitCode})`));
+    }
+    this.ompReadyWaiters = [];
+
+    for (const [id, pending] of this.pendingRpcCalls) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`omp --mode rpc exited (code ${exitCode})`));
+      this.pendingRpcCalls.delete(id);
+    }
+
+    const cancelledIds = this.uiBroker.clearAll();
+    if (cancelledIds.length > 0) {
+      this.state.setPendingApprovals([]);
+      for (const reqId of cancelledIds) {
+        this.broadcast({ type: "ui_request_cancelled", requestId: reqId, pendingCount: 0 });
+      }
+    }
+
+    if (this.state.getSnapshot().status === "running") {
+      this.finishTurn(
+        this.activePromptId,
+        exitCode === 0 ? "completed" : "error",
+        exitCode === 0 ? undefined : `omp exited unexpectedly (code ${exitCode})`,
+        true,
+      );
+    }
+  }
+
+  private async pumpOmpStderr(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
+    const stderr = proc.stderr;
+    if (!stderr || typeof stderr === "number") return;
+    const reader = stderr.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const text = dec.decode(value, { stream: true }).trim();
+        if (text && this.ompProc === proc) {
+          this.state.applyRpcFrame({
+            type: "extension_ui_request",
+            method: "notify",
+            notifyType: "error",
+            message: text.slice(0, 240),
+          });
+          this.scheduleStateBroadcast();
+        }
+      }
+    } catch {
+      // ignore closed stream
+    }
+  }
+
+  private async pumpOmpStdout(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
+    const stdout = proc.stdout;
+    if (!stdout || typeof stdout === "number") return;
+    const reader = stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        while (true) {
+          const nl = buf.indexOf("\n");
+          if (nl === -1) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line || !line.startsWith("{")) continue;
+          this.processOmpLine(line);
+        }
+      }
+      if (buf.trim().startsWith("{")) {
+        this.processOmpLine(buf.trim());
+      }
+    } catch {
+      // ignore stream read error on exit
+    }
+  }
+
+  private processOmpLine(line: string): void {
+    let raw: Record<string, unknown>;
+    try {
+      raw = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    let frame: Record<string, unknown> | null;
+    try {
+      frame = this.ompDecoder.push(raw);
+    } catch {
+      return;
+    }
+    if (!frame) return;
+    this.handleOmpFrame(frame);
+  }
+
+  private async refreshStateFromOmp(): Promise<void> {
+    if (!this.ompProc || this.ompStdinClosed || !this.ompReady) return;
+    try {
+      await this.sendRpcAndWait({ id: this.nextRpcId("state"), type: "get_state" }, 5000);
+    } catch {
+      // ignore transient state refresh timeout
+    }
+  }
+
+  private finishTurn(
+    promptId: string | undefined,
+    status: "completed" | "aborted" | "error",
+    error: string | undefined,
+    sessionSettled: boolean,
+  ): void {
+    const snap = this.state.getSnapshot();
+    let sessionId = snap.sessionId;
+    let sessionFile = snap.sessionFile;
+    if (!sessionFile && sessionId) {
+      sessionFile = findSessionFile(sessionId) || undefined;
+    }
+    if (!sessionId && sessionFile) {
+      sessionId = extractSessionIdFromFile(sessionFile) || undefined;
+    }
+    const model = snap.model || (sessionFile ? readSessionModel(sessionFile) || undefined : undefined);
+    this.state.setSessionMeta({ sessionId, sessionFile, model });
+    if (sessionSettled && !this.leaseHeldByTui) {
+      this.state.setStatus("idle");
+      this.activePromptId = undefined;
+    }
+    this.writeStatusFile();
+    this.broadcast({
+      type: "turn_ended",
+      promptId,
+      status,
+      error,
+      sessionSettled,
+      sessionId,
+      sessionFile,
+      model,
+    });
+    this.scheduleStateBroadcast(true);
+  }
+
+  private handleOmpFrame(frame: Record<string, unknown>): void {
+    const type = frame.type;
+
+    if (type === "ready") {
+      this.ompReady = true;
+      const supported = Array.isArray(frame.supportedProtocolVersions) ? frame.supportedProtocolVersions : [];
+      if (supported.includes(2)) {
+        this.sendOmpFrame({ id: this.nextRpcId("proto"), type: "negotiate_protocol", protocolVersion: 2 });
+      }
+      // Enable live subagent progress updates immediately on ready;
+      // `spawnOmpChild` awaits initial `get_state` right after ready resolves.
+      this.sendOmpFrame({ id: this.nextRpcId("sub-sub"), type: "set_subagent_subscription", level: "progress" });
+      const waiters = this.ompReadyWaiters;
+      this.ompReadyWaiters = [];
+      for (const w of waiters) w.resolve();
+      return;
+    }
+
+    if (type === "response" && typeof frame.id === "string") {
+      const pending = this.pendingRpcCalls.get(frame.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingRpcCalls.delete(frame.id);
+        pending.resolve(frame);
+      }
+    }
+
+    // Intercept interactive extension_ui_request into UiBroker
+    if (type === "extension_ui_request") {
+      const req = frame as unknown as RpcExtensionUIRequest;
+      if (req.method === "cancel") {
+        if (typeof req.targetId === "string" && this.uiBroker.cancel(req.targetId)) {
+          this.state.setPendingApprovals(this.uiBroker.listSummaries());
+          this.writeStatusFile();
+          this.broadcast({
+            type: "ui_request_cancelled",
+            requestId: req.targetId,
+            pendingCount: this.uiBroker.getPendingCount(),
+          });
+          this.scheduleStateBroadcast(true);
+        }
+        return;
+      }
+
+      if (isFireAndForgetUiMethod(req.method)) {
+        this.state.applyRpcFrame(frame);
+        this.broadcast({ type: "rpc_event", event: frame });
+        this.scheduleStateBroadcast();
+        return;
+      }
+
+      this.uiBroker.park(req);
+      this.state.setPendingApprovals(this.uiBroker.listSummaries());
+      this.writeStatusFile();
+      this.broadcast({
+        type: "ui_request_parked",
+        request: req,
+        pendingCount: this.uiBroker.getPendingCount(),
+      });
+      this.scheduleStateBroadcast(true);
+      return;
+    }
+
+    const projection = this.state.applyRpcFrame(frame);
+
+    // Record streamable frames in replay buffer for late-attaching :watch / HUD clients
+    if (
+      type === "message_start" ||
+      type === "message_update" ||
+      type === "message_end" ||
+      type === "tool_execution_start" ||
+      type === "tool_execution_end" ||
+      type === "command_output" ||
+      type === "btw_delta" ||
+      type === "btw_record"
+    ) {
+      this.state.pushReplayEvent(frame);
+    }
+
+    // Broadcast raw RPC event to subscribed clients (attach, watch, hud)
+    if (type !== "response") {
+      this.broadcast({ type: "rpc_event", event: frame });
+    }
+
+    if (type === "prompt_result") {
+      const promptId = typeof frame.id === "string" ? frame.id : this.activePromptId;
+      if (!this.activePromptId || !promptId || promptId === this.activePromptId) {
+        this.promptResultSeen = true;
+        const status: "completed" | "aborted" | "error" =
+          frame.status === "aborted" ? "aborted" : frame.status === "error" ? "error" : "completed";
+        const errMsg = status === "error" ? extractPromptResultError(frame.error) : undefined;
+        const settled = frame.sessionSettled !== false;
+        void this.refreshStateFromOmp().finally(() => {
+          this.finishTurn(promptId, status, errMsg, settled);
+        });
+      }
+      return;
+    }
+
+    if (type === "session_settled") {
+      if (this.promptResultSeen || this.state.getSnapshot().status === "running") {
+        void this.refreshStateFromOmp().finally(() => {
+          this.finishTurn(this.activePromptId, "completed", undefined, true);
+        });
+      }
+      return;
+    }
+
+    if (projection.statusFileDirty) {
+      this.writeStatusFile();
+    }
+    if (projection.changed) {
+      this.scheduleStateBroadcast(projection.todosChanged || projection.statusFileDirty);
+    }
+  }
+}
+
+function parseServerCliArgs(argv: string[]): DaemonOptions {
+  let shellPid = process.ppid;
+  let cwd = process.cwd();
+  let socketPath: string | undefined;
+  let statusPath: string | undefined;
+  let reapIntervalMs = 5000;
+  let ompBin: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--shell-pid" && i + 1 < argv.length) {
+      shellPid = Number.parseInt(argv[++i], 10);
+    } else if (a === "--cwd" && i + 1 < argv.length) {
+      cwd = argv[++i];
+    } else if (a === "--socket" && i + 1 < argv.length) {
+      socketPath = argv[++i];
+    } else if (a === "--status" && i + 1 < argv.length) {
+      statusPath = argv[++i];
+    } else if (a === "--reap-ms" && i + 1 < argv.length) {
+      reapIntervalMs = Number.parseInt(argv[++i], 10);
+    } else if (a === "--omp-bin" && i + 1 < argv.length) {
+      ompBin = argv[++i];
+    }
+  }
+
+  return { shellPid, cwd, socketPath, statusPath, reapIntervalMs, ompBin };
+}
+
+if (import.meta.main) {
+  const opts = parseServerCliArgs(process.argv.slice(2));
+  const daemon = new OmpZshDaemon(opts);
+  await daemon.start();
+
+  const onSignal = () => {
+    void daemon.shutdown("signal").finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+  process.on("SIGHUP", onSignal);
+}

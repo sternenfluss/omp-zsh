@@ -7,9 +7,9 @@
 | File | Runtime | Responsibility |
 |---|---|---|
 | `omp-zsh.plugin.zsh` | Zsh | ZLE `accept-line` & `Tab` completion widgets, `zsh-vi-mode` hook, OSC 133 markers, `preexec`/`precmd` hooks, command dispatcher, `omp()` TUI wrapper, shell state env management, custom `zsh-syntax-highlighting` painter |
-| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo+goal ticker, `--goal` standalone goal badge, `--goal-info` `:info` summary, `--plain` active model helper) with `v5:<mtime>:<size>` cache |
-| `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update`, `uninstall`, `starship`, `doctor`, `path`, `version`) |
-| `src/runner.ts` | Bun / TS | Inline prompt runner over `omp --mode rpc` (protocol v1/v2), `--tools`/`--skills`/`--system-prompt`/`--append-system-prompt`/`--thinking`/`--advisor`/`--prewalk`/`--plan-yolo` forwarding, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
+| `bin/omp-starship-model` | POSIX `sh` + `awk` | ~1–2 ms Starship prompt indicator (`--todo` top-line todo+goal ticker, `--goal` standalone goal badge, `--goal-info` `:info` summary, `--plain` active model helper) with `v6:<inode>:<mtime>:<size>` incremental O(delta) cache, TUI-parity `model_usage` + subagent cost accounting, and optional ~0.2 ms `omp-zshd` `.status` badge read (`⟳`, `⚠ approve`, live todos) |
+| `bin/omp-zsh` | POSIX `sh` | Management CLI (`init`, `install`, `update` with `--next`/`--stable`/`--version latest`, `uninstall` including side-by-side `omp-zsh-next`, `starship`, `doctor`, `path`, `version`) |
+| `src/runner.ts` | Bun / TS | Stateless inline prompt runner over `omp --mode rpc` (protocol v1/v2), `--tools`/`--skills`/`--system-prompt`/`--append-system-prompt`/`--thinking`/`--advisor`/`--prewalk`/`--plan-yolo` forwarding, `:retry`, status spinner, streaming Markdown rendering, tool trace output, `SIGINT` abort handling, session state handoff |
 | `src/agents.ts` | Bun / TS | Stateless agent registry & Phase-2 control plane: `.omp/agents/*.md` + `~/.omp/agent/agents/*.md` + plugin/bundled discovery, frontmatter parser (native `omp` + `mode`/`prompt-mode`/`badge`), flag compiler, `config.yml` `task.agent*` overrides, `:agent`/`:agents` `fzf` switchers, `:ps` `fzf` monitor, and persisted `:hub` subagent transcript browser |
 | `src/git.ts` | Bun / TS | Fast inline `:diff` (`turn`/`staged`/`stat`), `:gs` with last-turn markers, `:stash`, `:gb`, `:commit-preview`/`:cp` message generator, and reversible `:undo` (`commit`/`turn`/`file`/`redo`) |
 | `src/goal.ts` | Bun / TS | Foreground autonomous `:goal` loop over `omp --mode rpc` (`--config` overlay enabling `goal.continuationModes: ["rpc"]`), `status`/`resume`/`pause`/`drop`, `--budget`, turn banners, `/dev/tty` approvals, and clean `Ctrl-C` pause |
@@ -27,6 +27,9 @@
 | `src/term-context.ts` | Bun / TS | Tier 1 shell command parsing, secret scrubbing, noise filtering, repo scoping, TTL/cap enforcement, `<shell_activity>` XML formatting, ack file writer |
 | `src/term-context-ext.ts` | Bun / TS (`omp -e`) | Bundled `omp` extension: injects Tier 1 shell context on `before_agent_start`, commits ack on `agent_start`, and records main-session exit state on `session_shutdown` |
 | `src/markdown.ts` | Bun / TS | Streaming terminal Markdown renderer with box-drawn aligned Unicode tables, OSC-8 hyperlinks, task lists, nested bullets/blockquotes, ANSI-safe wrapping, and `bat`-backed fenced code highlighting |
+| `src/daemon/protocol.ts`, `state.ts`, `ui-broker.ts`, `server.ts`, `client.ts` | Bun / TS (`v2-next`) | Per-shell Unix-socket supervisor (`omp-zshd`), resident `omp --mode rpc` lease & `:tui` handoff, live todo/queue/subagent state projection, single-owner `UiBroker`, atomic `.status` file, CSI-u/`modifyOtherKeys` mid-turn attach client, right-aligned streaming status bar, and daemon CLI subcommands |
+| `src/tmux/layout.ts` | Bun / TS (`v2-next`) | Adaptive non-focus-stealing `tmux` HUD dock pane manager (`split-window -d`, right vs bottom width threshold, `@omp_zsh_hud_shell` reuse, `auto`/`always`/`off` open and `done`/`idle`/`never` autoclose policies) |
+| `src/hud/render.ts`, `hud.ts` | Bun / TS (`v2-next`) | Pure ANSI viewport renderer and interactive alternate-screen live todo HUD + bottom mini-composer (`[steer]`/`[queue]`/`[btw]`, approval banner, subagent glow, queue management) |
 
 ---
 ## Execution Flows
@@ -66,6 +69,8 @@ bun test
 Test suites live under `tests/`:
 - `tests/agents.test.ts` — agent frontmatter parsing & reserved-name guard, discovery precedence, runner flag compilation, `config.yml` `task.agent*` overrides, `omp ps --json` parsing, persisted `:hub` discovery, Starship agent badge, and Zsh `:agent` / `:<agent>` / highlighting dispatch
 - `tests/aliases.test.ts` — Layer 2–4 command aliases, `BUILTIN_META_COMMANDS` parity, highlighter recognition, normalized dispatch, and rejection of `:changemodel`/`:e`/`:/`
+- `tests/daemon-hud.test.ts` — `omp-zshd` protocol/status round-trip, `DaemonStateStore` todo/subagent/queue projection & stale `get_state` race guard, single-owner `UiBroker`, adaptive `tmux` split/auto-open/autoclose policies, HUD viewport rendering, CSI-u/`modifyOtherKeys` `parseMidTurnKey`, right-aligned `formatStatusBarLine`, end-to-end warm daemon reuse/steering/approvals/lease handoff, and Zsh opt-in dispatch
+- `tests/install.test.ts` — `install.sh`, `bin/omp-zsh`, and `uninstall.sh` flows: `--next --side-by-side` isolation (leaving mainline, `.zshrc`, and `starship.toml` untouched), `omp-zsh-next init` `PATH` precedence & `uninstall`, and in-place `omp-zsh update --next` / `--stable` / `--version latest` switching against local git remotes
 - `tests/git.test.ts` — pre-turn `write-tree` snapshots, `:diff turn`, `:gs`, `:commit-preview` arg/message formatting, reversible `:undo` (`commit`/`turn`/`redo`)
 - `tests/goal.test.ts` — `:goal` arg/budget parsing, status/banner formatting, mock-RPC multi-turn completion & `Ctrl-C` pause lifecycle, single-symbol shortcuts, `:/` removal, and `: /<cmd>` prompt passthrough
 - `tests/markdown.test.ts` — streaming Markdown, box tables, wrapping, OSC-8 links & code block formatting

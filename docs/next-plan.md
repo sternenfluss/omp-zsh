@@ -278,15 +278,15 @@ flowchart TB
 - Wire live `:steer`, `:queue`, `:pause`, `:hub`/`:subagents` (`Ctrl-T` steer, `Ctrl-X` cancel), `:jobs`, `:tan`, and 4-tab Operations Center.
 - Ship modular `extensions/next-hooks/` (`todo-continuation`, `compaction-todo-preserver`, `write-existing-file-guard`, `comment-checker`, `rules-injector`) + Tier 2 `terminal_scrollback` tool and pipe fallback (`cmd 2>&1 | : fix`).
 
-### Pending Design Decisions (`Next M1` — Live Todo HUD & Mid-Turn Commandline)
-Design agreed conceptually (`omp-zshd` per-shell Unix socket control plane + `tmux` presentation dock + inline non-`tmux` fallback, single-owner `ui_claim` for parked `extension_ui_request`s, `Alt-B` detach / `Alt-I` input focus avoiding `Ctrl-B` tmux prefix & `Ctrl-S` PTY `IXON`). Confirm these three defaults before implementing:
+### Confirmed Design & Implementation (`Next M1` — Live Todo HUD & Mid-Turn Commandline)
+Implemented on `v2-next` in isolated modules (`src/daemon/`, `src/hud/`, `src/tmux/`):
 
-1. **Default execution mode in `tmux` (`OMP_ZSH_EXEC_MODE`):**
-   - `hybrid` *(recommended default)*: main Zsh pane keeps linear conversation scrollback + docked `tmux` HUD/mini-composer pane + `Alt-B` instant detach to free Zsh prompt (`: ` auto-steers, `:+ ` queues, `:watch` re-attaches).
-   - `split`: dedicated persistent `tmux` agent+todo pane while main Zsh pane stays immediately free after every submit (`<50 ms`).
-   - `inline`: non-`tmux` fallback (inline todo transitions + enriched spinner + `Alt-I` inline steer prompt + `Alt-B` detach).
-2. **Target branch:** Start implementation on a new `v2-next` branch (keeping `master` / `hotfix` on `v1.x`) per §1.
-3. **HUD auto-open trigger (`OMP_ZSH_TMUX_TODO`):** `auto` (open lazily when todos exist or turn exceeds ~1.5 s) vs `always` (dock immediately on turn start), and autoclose policy (`OMP_ZSH_TMUX_TODO_AUTOCLOSE=done|idle|never`).
+1. **Default execution mode in `tmux` (`OMP_ZSH_EXEC_MODE=hybrid`):**
+   - `hybrid` *(default in `tmux`)*: main Zsh pane keeps linear conversation scrollback + docked non-focus-stealing `tmux` HUD/mini-composer pane + `Alt-B` instant detach to free Zsh prompt (`: <msg>` auto-steers, `:queue`/`:q <msg>` queues follow-up, `:watch`/`:w` re-attaches, `:abort`/`:stop` aborts) + `Alt-I` focuses the HUD pane.
+   - `split`: dedicated `tmux` HUD+stream pane (`hud.ts --stream`) while main Zsh pane stays immediately free after submit.
+   - `inline` *(automatic outside `tmux`)*: inline todo progress transitions + enriched spinner + `Alt-I` inline steer prompt (`+` queue, `;` btw) + `Alt-B` detach.
+2. **Target branch:** `v2-next` (opt-in via `OMP_ZSH_DAEMON=1`, `OMP_ZSH_NEXT=1`, or `:daemon start` / `:hud open`; plain shells keep zero background processes).
+3. **HUD auto-open & autoclose (`OMP_ZSH_TMUX_TODO=auto`, `OMP_ZSH_TMUX_TODO_AUTOCLOSE=done`):** Opens lazily when todos appear, subagents start, approvals park, or a turn exceeds `1500 ms` (`always` / `off` also supported); stays open while open todos, approvals, or unsent composer drafts exist (`done` | `idle` | `never`).
 
 ### Phase `Next M2` — Ultrawork, Ralph/Goal Loops & Boulder Plan → Execute (`v2-next`)
 - Ship IntentGate (`:ulw`, opt-in `ulw`/`think` keyword detector) and single `:stop` (`:stop-continuation`) kill switch.

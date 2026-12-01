@@ -1,0 +1,752 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  computeSpawnSignature,
+  formatStatusFile,
+  getDaemonSocketPath,
+  getDaemonStatusPath,
+  parseStatusFile,
+  type DaemonSnapshot,
+} from "../src/daemon/protocol.ts";
+import {
+  DaemonStateStore,
+  selectCollapsedTodos,
+  todoMatchesAnyDescription,
+} from "../src/daemon/state.ts";
+import { UiBroker } from "../src/daemon/ui-broker.ts";
+import { OmpZshDaemon } from "../src/daemon/server.ts";
+import { DaemonConnection, formatStatusBarLine, parseMidTurnKey, resolveExecMode } from "../src/daemon/client.ts";
+import {
+  chooseHudSplit,
+  shouldAutocloseHud,
+  shouldAutoOpenHud,
+} from "../src/tmux/layout.ts";
+import { renderHudLines } from "../src/hud/render.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const STARSHIP_SCRIPT = join(REPO_ROOT, "bin", "omp-starship-model");
+const PLUGIN_FILE = join(REPO_ROOT, "omp-zsh.plugin.zsh");
+
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+function createMockOmpBin(dir: string): { binPath: string; spawnCountPath: string } {
+  const spawnCountPath = join(dir, "spawn-count.txt");
+  const binPath = join(dir, "mock-omp.mjs");
+  const script = `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const countFile = ${JSON.stringify(spawnCountPath)};
+appendFileSync(countFile, "spawn\\n");
+
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let sessionId = "sess-mock-1234";
+let todoPhases = [];
+let steering = [];
+let followUp = [];
+let pendingPromptTimer = null;
+let pendingUiId = null;
+let activePromptId = null;
+
+emit({
+  type: "ready",
+  protocolVersion: 1,
+  supportedProtocolVersions: [1, 2],
+  maxFrameBytes: 1048576,
+  maxReassembledFrameBytes: 67108864,
+});
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let cmd;
+  try { cmd = JSON.parse(trimmed); } catch { return; }
+
+  if (cmd.type === "negotiate_protocol") {
+    emit({ id: cmd.id, type: "response", command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } });
+    return;
+  }
+  if (cmd.type === "set_subagent_subscription") {
+    emit({ id: cmd.id, type: "response", command: "set_subagent_subscription", success: true, data: { level: cmd.level } });
+    return;
+  }
+  if (cmd.type === "get_state") {
+    emit({
+      id: cmd.id,
+      type: "response",
+      command: "get_state",
+      success: true,
+      data: {
+        sessionId,
+        model: { provider: "openai", id: "gpt-5" },
+        thinkingLevel: "high",
+        isStreaming: Boolean(activePromptId),
+        isSettled: !activePromptId,
+        todoPhases,
+        queuedMessages: { steering, followUp, liveSteered: 0 },
+        goal: null,
+      },
+    });
+    return;
+  }
+  if (cmd.type === "prompt") {
+    activePromptId = cmd.id;
+    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+
+    if (cmd.message === "trigger-approval") {
+      pendingUiId = "ui-req-1";
+      emit({
+        type: "extension_ui_request",
+        id: pendingUiId,
+        method: "confirm",
+        title: "Run git push?",
+        message: "Confirm push to origin",
+      });
+      return;
+    }
+
+    if (cmd.message === "slow-turn") {
+      todoPhases = [{
+        name: "Build",
+        tasks: [
+          { content: "Scan repo", status: "in_progress" },
+          { content: "Apply patch", status: "pending" },
+        ],
+      }];
+      emit({
+        type: "tool_execution_end",
+        toolName: "todo",
+        isError: false,
+        result: { details: { op: "init", phases: todoPhases, storage: "session" } },
+      });
+      emit({
+        type: "subagent_lifecycle",
+        subagentId: "sub-1",
+        agent: "scout",
+        description: "Apply patch",
+        status: "running",
+      });
+      pendingPromptTimer = setTimeout(() => {
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Slow turn finished" } });
+        const pid = activePromptId;
+        activePromptId = null;
+        emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "completed", sessionSettled: true });
+      }, 2500);
+      return;
+    }
+
+    todoPhases = [{
+      name: "Work",
+      tasks: [
+        { content: "Step one", status: "completed" },
+        { content: "Step two", status: "in_progress" },
+      ],
+    }];
+    emit({
+      type: "tool_execution_end",
+      toolName: "todo",
+      isError: false,
+      result: {
+        details: {
+          op: "done",
+          phases: todoPhases,
+          storage: "session",
+          completedTasks: [{ phase: "Work", content: "Step one" }],
+        },
+      },
+    });
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_start" } });
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Echo: " + cmd.message } });
+    const pid = activePromptId;
+    activePromptId = null;
+    emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "completed", sessionSettled: true });
+    return;
+  }
+  if (cmd.type === "steer") {
+    steering = [...steering, cmd.message];
+    emit({ id: cmd.id, type: "response", command: "steer", success: true });
+    emit({ type: "queue_update", steering, followUp, liveSteered: 1 });
+    return;
+  }
+  if (cmd.type === "follow_up") {
+    followUp = [...followUp, cmd.message];
+    emit({ id: cmd.id, type: "response", command: "follow_up", success: true });
+    emit({ type: "queue_update", steering, followUp, liveSteered: steering.length > 0 ? 1 : 0 });
+    return;
+  }
+  if (cmd.type === "abort") {
+    if (pendingPromptTimer) {
+      clearTimeout(pendingPromptTimer);
+      pendingPromptTimer = null;
+    }
+    emit({ id: cmd.id, type: "response", command: "abort", success: true });
+    if (activePromptId) {
+      const pid = activePromptId;
+      activePromptId = null;
+      emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "aborted", sessionSettled: true });
+    }
+    return;
+  }
+  if (cmd.type === "btw") {
+    emit({ id: cmd.id, type: "response", command: "btw", success: true, data: { record: { id: "btw-1", status: "started", turns: [{ question: cmd.question, answer: "" }] } } });
+    emit({ type: "btw_delta", recordId: "btw-1", delta: "Side answer to: " + cmd.question });
+    emit({ type: "btw_record", record: { id: "btw-1", status: "complete", turns: [{ question: cmd.question, answer: "Side answer to: " + cmd.question }] } });
+    return;
+  }
+  if (cmd.type === "extension_ui_response") {
+    if (cmd.id === pendingUiId) {
+      pendingUiId = null;
+      const ans = cmd.confirmed ? "APPROVED" : "DENIED";
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Result: " + ans } });
+      const pid = activePromptId;
+      activePromptId = null;
+      emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "completed", sessionSettled: true });
+    }
+    return;
+  }
+});
+`;
+  writeFileSync(binPath, script, "utf8");
+  chmodSync(binPath, 0o755);
+  return { binPath, spawnCountPath };
+}
+
+describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rendering", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  test("protocol status file round-trips cleanly and spawn signature distinguishes structural flags", () => {
+    const snap: DaemonSnapshot = {
+      daemonPid: 4242,
+      shellPid: 4200,
+      status: "running",
+      sessionId: "sess-abc",
+      sessionFile: "/tmp/s.jsonl",
+      model: "openai/gpt-5",
+      thinking: "high",
+      cwd: "/repo",
+      activityLabel: "Working...",
+      activityItalic: false,
+      todoPhases: [],
+      todoDone: 2,
+      todoTotal: 5,
+      todoActive: "Fix parser\nwith newline",
+      queuedMessages: { steering: ["hurry"], followUp: ["then test", "then commit"], liveSteered: 1 },
+      subagents: [{ id: "s1", index: 0, agent: "scout", status: "running", lastUpdate: Date.now() }],
+      pendingApprovals: [{ id: "u1", method: "confirm", title: "Allow?", parkedAt: Date.now() }],
+      recentActivity: [],
+      hudPaneId: "%19",
+      streamTail: [],
+      updatedAt: 1733066400123,
+    };
+
+    const text = formatStatusFile(snap);
+    const parsed = parseStatusFile(text);
+    expect(parsed.daemon_pid).toBe("4242");
+    expect(parsed.shell_pid).toBe("4200");
+    expect(parsed.status).toBe("running");
+    expect(parsed.todo_done).toBe("2");
+    expect(parsed.todo_total).toBe("5");
+    expect(parsed.todo_active).toBe("Fix parser with newline");
+    expect(parsed.queue_steering).toBe("1");
+    expect(parsed.queue_followup).toBe("2");
+    expect(parsed.subagents_running).toBe("1");
+    expect(parsed.pending_approvals).toBe("1");
+    expect(parsed.hud_pane).toBe("%19");
+
+    const sigA = computeSpawnSignature({ cwd: "/a", addDirs: ["/y", "/x"], tools: "read,grep" });
+    const sigB = computeSpawnSignature({ cwd: "/a", addDirs: ["/x", "/y"], tools: "read,grep" });
+    const sigC = computeSpawnSignature({ cwd: "/a", addDirs: ["/x", "/y"], tools: "read" });
+    expect(sigA).toBe(sigB);
+    expect(sigA).not.toBe(sigC);
+  });
+
+  test("todoMatchesAnyDescription & selectCollapsedTodos mirror upstream walking viewport rules", () => {
+    expect(todoMatchesAnyDescription("Refactor auth middleware", ["auth middleware"])).toBe(true);
+    expect(todoMatchesAnyDescription("Run tests", ["test"])).toBe(false); // < 6 char overlap rejected
+    expect(todoMatchesAnyDescription("Sonnet #2: bug scan", ["Sonnet #2"])).toBe(true);
+
+    const tasks = [
+      { content: "Task 1", status: "completed" as const },
+      { content: "Task 2", status: "completed" as const },
+      { content: "Task 3", status: "in_progress" as const },
+      { content: "Task 4", status: "pending" as const },
+      { content: "Task 5", status: "pending" as const },
+      { content: "Task 6", status: "pending" as const },
+      { content: "Task 7", status: "pending" as const },
+    ];
+    const sel = selectCollapsedTodos(tasks, () => false, 3);
+    // 1 closed lead (Task 2) + 3 open (Task 3, Task 4, Task 5) + summary for remaining 2
+    expect(sel.items.map((t) => t.content)).toEqual(["Task 2", "Task 3", "Task 4", "Task 5"]);
+    expect(sel.summary).toBe("… 2 more todos");
+  });
+
+  test("UiBroker enforces single-owner claim and auto-releases on client disconnect", () => {
+    const broker = new UiBroker();
+    broker.park({ type: "extension_ui_request", id: "req-1", method: "confirm", title: "Run rm?" });
+
+    const c1 = broker.claim("req-1", "client-1");
+    expect(c1.granted).toBe(true);
+
+    const c2 = broker.claim("req-1", "client-2");
+    expect(c2.granted).toBe(false);
+    if (!c2.granted) expect(c2.reason).toBe("already_claimed");
+
+    // Client-2 cannot resolve client-1's claim
+    const badRes = broker.resolve("req-1", "client-2", {
+      type: "extension_ui_response",
+      id: "req-1",
+      confirmed: true,
+    });
+    expect(badRes.ok).toBe(false);
+
+    // Client-1 disconnects -> request returns to parked pool -> client-2 claims and resolves
+    const released = broker.releaseAllForClient("client-1");
+    expect(released).toHaveLength(1);
+    expect(released[0].id).toBe("req-1");
+
+    const c2Retry = broker.claim("req-1", "client-2");
+    expect(c2Retry.granted).toBe(true);
+    const okRes = broker.resolve("req-1", "client-2", {
+      type: "extension_ui_response",
+      id: "req-1",
+      confirmed: true,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(broker.getPendingCount()).toBe(0);
+  });
+
+  test("tmux layout planner chooses adaptive split, auto-open, and autoclose policies accurately", () => {
+    const wide = chooseHudSplit(160, 45, "auto");
+    expect(wide.direction).toBe("right");
+    expect(wide.splitFlag).toBe("-h");
+    expect(wide.sizeCells).toBe(48);
+
+    const narrow = chooseHudSplit(100, 36, "auto");
+    expect(narrow.direction).toBe("bottom");
+    expect(narrow.splitFlag).toBe("-v");
+    expect(narrow.sizeCells).toBe(10);
+
+    const store = new DaemonStateStore({ daemonPid: 1, shellPid: 2, cwd: "/repo" });
+    store.setStatus("running", "p1");
+    // Auto-open: doesn't trigger at 200ms with no todos, triggers at 1600ms or as soon as todos appear
+    expect(shouldAutoOpenHud("auto", store.getSnapshot(), 200, 1500)).toBe(false);
+    expect(shouldAutoOpenHud("auto", store.getSnapshot(), 1600, 1500)).toBe(true);
+    expect(shouldAutoOpenHud("always", store.getSnapshot(), 0, 1500)).toBe(true);
+    expect(shouldAutoOpenHud("off", store.getSnapshot(), 5000, 1500)).toBe(false);
+
+    store.applyRpcFrame({
+      type: "tool_execution_end",
+      toolName: "todo",
+      isError: false,
+      result: {
+        details: {
+          phases: [{ name: "P1", tasks: [{ content: "Do X", status: "in_progress" }] }],
+        },
+      },
+    });
+    expect(shouldAutoOpenHud("auto", store.getSnapshot(), 50, 1500)).toBe(true);
+
+    // Autoclose: stays open when idle if open todos exist under `done`, closes under `idle`, never under `never`
+    store.setStatus("idle");
+    expect(shouldAutocloseHud("done", store.getSnapshot(), false)).toBe(false);
+    expect(shouldAutocloseHud("idle", store.getSnapshot(), false)).toBe(true);
+    expect(shouldAutocloseHud("idle", store.getSnapshot(), true)).toBe(false); // draft protects against close
+    expect(shouldAutocloseHud("never", store.getSnapshot(), false)).toBe(false);
+
+    // Complete all todos -> `done` now allows autoclose
+    store.applyRpcFrame({
+      type: "tool_execution_end",
+      toolName: "todo",
+      isError: false,
+      result: {
+        details: {
+          phases: [{ name: "P1", tasks: [{ content: "Do X", status: "completed" }] }],
+        },
+      },
+    });
+    expect(shouldAutocloseHud("done", store.getSnapshot(), false)).toBe(true);
+
+    expect(resolveExecMode(undefined, { TMUX: "/tmp/t", TMUX_PANE: "%1" })).toBe("hybrid");
+    expect(resolveExecMode(undefined, {})).toBe("inline");
+    expect(resolveExecMode("split", { TMUX: "/tmp/t", TMUX_PANE: "%1" })).toBe("split");
+    expect(resolveExecMode("split", {})).toBe("inline");
+  });
+
+  test("HUD renderer lays out todos, subagent glow, approvals, queue chips, and pinned composer within viewport", () => {
+    const store = new DaemonStateStore({ daemonPid: 10, shellPid: 9, cwd: "/repo" });
+    store.setStatus("running", "p1");
+    store.setSessionMeta({ model: "openai/gpt-5", thinking: "high" });
+    store.applyRpcFrame({
+      type: "tool_execution_end",
+      toolName: "todo",
+      isError: false,
+      result: {
+        details: {
+          phases: [
+            {
+              name: "Build",
+              tasks: [
+                { content: "Parse schema", status: "completed" },
+                { content: "Implement daemon", status: "in_progress" },
+                { content: "Verify tmux layout", status: "pending" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    store.applyRpcFrame({
+      type: "subagent_lifecycle",
+      subagentId: "sub-1",
+      agent: "scout",
+      description: "Verify tmux layout",
+      status: "running",
+    });
+    store.applyRpcFrame({
+      type: "queue_update",
+      steering: ["focus on tests"],
+      followUp: ["update docs"],
+      liveSteered: 1,
+    });
+    store.setPendingApprovals([{ id: "u1", method: "confirm", title: "Run tests?", parkedAt: Date.now() }]);
+
+    const lines = renderHudLines({
+      snapshot: store.getSnapshot(),
+      width: 44,
+      height: 18,
+      spinnerFrame: 2,
+      composerMode: "steer",
+      composerText: "ship it",
+      composerCursor: 7,
+      expandedTodos: false,
+      streamMode: false,
+    });
+
+    expect(lines).toHaveLength(18);
+    const plain = lines.map(stripAnsi).join("\n");
+    expect(plain).toContain("Running");
+    expect(plain).toContain("☐ 1/3");
+    expect(plain).toContain("⚠ APPROVAL (1)");
+    expect(plain).toContain("Implement daemon");
+    expect(plain).toContain("Verify tmux layout ⚡");
+    expect(plain).toContain("Queue");
+    expect(plain).toContain("focus on tests");
+    expect(plain).toContain("[steer] > ship it");
+  });
+
+  test("OmpZshDaemon end-to-end: warm resident reuse, mid-turn steer/queue/btw/abort, approval claim, lease handoff & Starship badges", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-daemon-test-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath, spawnCountPath } = createMockOmpBin(dir);
+
+    const env = { ...process.env, OMP_ZSH_DAEMON_DIR: dir };
+    const shellPid = process.pid;
+    const socketPath = getDaemonSocketPath(shellPid, env);
+    const statusPath = getDaemonStatusPath(shellPid, env);
+
+    const daemon = new OmpZshDaemon({
+      shellPid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      reapIntervalMs: 0,
+      ompBin: binPath,
+      env,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("test_done"));
+
+    const connA = await DaemonConnection.connect(socketPath);
+    const connB = await DaemonConnection.connect(socketPath);
+    cleanups.push(() => {
+      connA.close();
+      connB.close();
+    });
+
+    const waitForFrame = (
+      predicate: (frame: Record<string, unknown>) => boolean,
+      timeoutMs = 5000,
+    ): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          unsub();
+          reject(new Error("Timed out waiting for expected daemon frame"));
+        }, timeoutMs);
+        const unsub = connA.onFrame((f) => {
+          const rec = f as unknown as Record<string, unknown>;
+          if (predicate(rec)) {
+            clearTimeout(timer);
+            unsub();
+            resolve(rec);
+          }
+        });
+      });
+
+    await connA.request({ type: "subscribe", role: "attach" });
+
+    // 1. First turn spawns resident mock omp and updates live todos
+    const waitEnd1 = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const sub1 = await connA.request({ type: "submit", prompt: "hello one", spawn: { cwd: dir } });
+    expect(sub1.ok).toBe(true);
+    const end1 = await waitEnd1;
+    expect(end1.status).toBe("completed");
+    expect(end1.sessionId).toBe("sess-mock-1234");
+
+    // 2. Second turn reuses warm resident omp (spawn count stays 1!)
+    const waitEnd2 = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const sub2 = await connA.request({ type: "submit", prompt: "hello two", spawn: { cwd: dir } });
+    expect(sub2.ok).toBe(true);
+    await waitEnd2;
+    const spawnLines = readFileSync(spawnCountPath, "utf8").trim().split("\n");
+    expect(spawnLines).toHaveLength(1);
+
+    // 3. Slow turn: test mid-turn steer, follow_up, btw, Starship running badge, lease busy refusal, and abort
+    const waitSlowEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const waitSubagentLive = waitForFrame((f) => {
+      if (f.type !== "state_update") return false;
+      const snap = f.snapshot as DaemonSnapshot | undefined;
+      return Boolean(snap && snap.todoTotal === 2 && snap.subagents.some((s) => s.status === "running"));
+    });
+    const subSlow = await connA.request({ type: "submit", prompt: "slow-turn", spawn: { cwd: dir } });
+    expect(subSlow.ok).toBe(true);
+    await waitSubagentLive;
+
+    // Verify Starship reads daemon `.status` file and surfaces `⟳ ⚡1` + live `☐ 0/2`
+    const starshipRunning = spawnSync("sh", [STARSHIP_SCRIPT, "--todo"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        OMP_ZSH_DAEMON_STATUS_FILE: statusPath,
+        OMP_ZSH_SESSION_ID: "sess-mock-1234",
+      },
+    });
+    expect(starshipRunning.status).toBe(0);
+    expect(starshipRunning.stdout.trim()).toContain("⟳ ⚡1");
+    expect(starshipRunning.stdout.trim()).toContain("☐ 0/2");
+
+    // Lease release must refuse while turn is running
+    const busyLease = await connB.request({ type: "release_lease" });
+    expect(busyLease.ok).toBe(false);
+
+    // Mid-turn steer + follow_up + btw from second client
+    const waitBtwDone = waitForFrame((f) => {
+      if (f.type !== "state_update") return false;
+      const snap = f.snapshot as DaemonSnapshot | undefined;
+      return Boolean(snap?.btw?.status === "complete");
+    });
+    const stRes = await connB.request({ type: "steer", message: "focus on edge cases" });
+    expect(stRes.ok).toBe(true);
+    const qRes = await connB.request({ type: "follow_up", message: "summarize results" });
+    expect(qRes.ok).toBe(true);
+    const btwRes = await connB.request({ type: "btw", question: "what port?" });
+    expect(btwRes.ok).toBe(true);
+    await waitBtwDone;
+
+    const midSnap = (await connB.request({ type: "get_snapshot" })).data?.snapshot as DaemonSnapshot;
+    expect(midSnap.queuedMessages.steering).toContain("focus on edge cases");
+    expect(midSnap.queuedMessages.followUp).toContain("summarize results");
+    expect(midSnap.btw?.answer).toContain("Side answer to: what port?");
+
+    // Abort active slow turn cleanly
+    await connB.request({ type: "abort" });
+    const slowEnd = await waitSlowEnd;
+    expect(slowEnd.status).toBe("aborted");
+
+    // 4. Parked approval single-owner ui_claim + Starship `⚠ approve` badge + resolution
+    const waitApprovalEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const waitApprovalParked = waitForFrame((f) => f.type === "ui_request_parked");
+    await connA.request({ type: "submit", prompt: "trigger-approval", spawn: { cwd: dir } });
+    await waitApprovalParked;
+    const starshipApprove = spawnSync("sh", [STARSHIP_SCRIPT, "--todo"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        OMP_ZSH_DAEMON_STATUS_FILE: statusPath,
+        OMP_ZSH_SESSION_ID: "sess-mock-1234",
+      },
+    });
+    expect(starshipApprove.stdout.trim()).toContain("⚠ approve");
+
+    const claim1 = await connA.request({ type: "ui_claim", requestId: "ui-req-1" });
+    expect(claim1.ok).toBe(true);
+    expect(claim1.data?.granted).toBe(true);
+
+    const claim2 = await connB.request({ type: "ui_claim", requestId: "ui-req-1" });
+    expect(claim2.ok).toBe(true);
+    expect(claim2.data?.granted).toBe(false);
+
+    const respOk = await connA.request({
+      type: "ui_response",
+      requestId: "ui-req-1",
+      response: { type: "extension_ui_response", id: "ui-req-1", confirmed: true },
+    });
+    expect(respOk.ok).toBe(true);
+    const appEnd = await waitApprovalEnd;
+    expect(appEnd.status).toBe("completed");
+
+    // 5. `:tui` lease handoff succeeds when idle and restores on acquire_lease
+    const rel = await connB.request({ type: "release_lease" });
+    expect(rel.ok).toBe(true);
+    const tuiSnap = (await connB.request({ type: "get_snapshot" })).data?.snapshot as DaemonSnapshot;
+    expect(tuiSnap.status).toBe("tui_lease");
+
+    const acq = await connB.request({ type: "acquire_lease", sessionId: "sess-tui-99", cwd: dir });
+    expect(acq.ok).toBe(true);
+    const postSnap = (await connB.request({ type: "get_snapshot" })).data?.snapshot as DaemonSnapshot;
+    expect(postSnap.status).toBe("idle");
+    expect(postSnap.sessionId).toBe("sess-tui-99");
+
+    // Shutdown cleans up socket and status file
+    await daemon.shutdown("test_end");
+    expect(existsSync(socketPath)).toBe(false);
+    expect(existsSync(statusPath)).toBe(false);
+  });
+
+  test("Zsh plugin recognizes new M1 commands in highlighter and routes daemon mode only when opted in", () => {
+    const zshScript = `
+source ${JSON.stringify(PLUGIN_FILE)}
+typeset -ga CALLS=()
+bun() {
+  CALLS+=("$*")
+  return 0
+}
+# Default stateless mode (OMP_ZSH_DAEMON unset) still routes to runner.ts
+OMP_ZSH_DAEMON=""
+OMP_ZSH_NEXT=""
+_omp_zsh_run_prompt --no-term-context -- "hello stateless"
+# Opt-in daemon mode routes to daemon/client.ts submit
+OMP_ZSH_DAEMON=1
+_omp_zsh_run_prompt --no-term-context -- "hello daemon"
+_omp_zsh_dispatch ":steer tighten tests"
+_omp_zsh_dispatch ":q check docs"
+_omp_zsh_dispatch ":abort"
+_omp_zsh_dispatch ":hud open"
+_omp_zsh_dispatch ":daemon status"
+for c in "\${CALLS[@]}"; do
+  print -r -- "$c"
+done
+`;
+    const res = spawnSync("zsh", ["-c", zshScript], {
+      encoding: "utf8",
+      env: { ...process.env, OMP_ZSH_DAEMON: "", OMP_ZSH_NEXT: "" },
+    });
+    expect(res.status).toBe(0);
+    const lines = res.stdout.trim().split("\n");
+    expect(lines[0]).toContain("/src/runner.ts");
+    expect(lines[1]).toContain("/src/daemon/client.ts submit");
+    expect(lines[2]).toContain("/src/daemon/client.ts steer");
+    expect(lines[3]).toContain("/src/daemon/client.ts queue");
+    expect(lines[4]).toContain("/src/daemon/client.ts abort");
+    expect(lines[5]).toContain("/src/daemon/client.ts hud");
+    expect(lines[6]).toContain("/src/daemon/client.ts status");
+  });
+
+  test("stale get_state response with isStreaming:false never clobbers an active running turn", () => {
+    const store = new DaemonStateStore({ daemonPid: 100, shellPid: 99, cwd: "/repo" });
+    store.setStatus("running", "prompt-1");
+
+    // Stale state-init get_state arrives after submit marked status=running
+    store.applyRpcFrame({
+      type: "response",
+      command: "get_state",
+      success: true,
+      data: {
+        sessionId: "sess-1",
+        isStreaming: false,
+        isSettled: true,
+        todoPhases: [{ name: "Done", tasks: [{ content: "Old task", status: "completed" }] }],
+      },
+    });
+
+    const snap = store.getSnapshot();
+    expect(snap.status).toBe("running");
+    expect(snap.activePromptId).toBe("prompt-1");
+    expect(snap.sessionId).toBe("sess-1");
+    expect(snap.todoDone).toBe(1);
+    expect(snap.todoTotal).toBe(1);
+
+    // Only turn completion (prompt_result / session_settled) clears running -> idle
+    store.applyRpcFrame({ type: "prompt_result", id: "prompt-1", status: "completed", sessionSettled: true });
+    expect(store.getSnapshot().status).toBe("idle");
+  });
+
+  test("parseMidTurnKey handles legacy Meta, CSI-u (Kitty), and modifyOtherKeys while ignoring Ctrl-B/Ctrl-S/releases", () => {
+    // Legacy ESC + key
+    expect(parseMidTurnKey("\x1bb")).toBe("detach");
+    expect(parseMidTurnKey("\x1bB")).toBe("detach");
+    expect(parseMidTurnKey("\x1bi")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1bI")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x03")).toBe("interrupt");
+
+    // CSI-u (Kitty keyboard protocol)
+    expect(parseMidTurnKey("\x1b[98;3u")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[66;3u")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[98;4u")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[98:66;3:1u")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[105;3u")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1b[73;3u")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1b[105;4u")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1b[99;5u")).toBe("interrupt");
+
+    // xterm modifyOtherKeys
+    expect(parseMidTurnKey("\x1b[27;3;98~")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[27;3;66~")).toBe("detach");
+    expect(parseMidTurnKey("\x1b[27;3;105~")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1b[27;3;73~")).toBe("focus_hud");
+    expect(parseMidTurnKey("\x1b[27;5;99~")).toBe("interrupt");
+
+    // Ignored: key releases (:3u), Ctrl-B (tmux prefix), Ctrl-S (XOFF), focus/arrow CSI
+    expect(parseMidTurnKey("\x1b[98;3:3u")).toBeNull();
+    expect(parseMidTurnKey("\x1b[105;3:3u")).toBeNull();
+    expect(parseMidTurnKey("\x02")).toBeNull();
+    expect(parseMidTurnKey("\x1b[98;5u")).toBeNull();
+    expect(parseMidTurnKey("\x13")).toBeNull();
+    expect(parseMidTurnKey("\x1b[115;5u")).toBeNull();
+    expect(parseMidTurnKey("\x1b[I")).toBeNull();
+    expect(parseMidTurnKey("\x1b[A")).toBeNull();
+  });
+
+  test("formatStatusBarLine right-aligns todo and shortcut reminder to terminal right edge without wrapping", () => {
+    const line = formatStatusBarLine({
+      cols: 100,
+      frameChar: "⠋",
+      label: "Running bash: bun test",
+      todoBadge: "☐ 2/5 Fix race",
+      hint: "Alt-B detach · Alt-I HUD",
+    });
+    const plain = stripAnsi(line).replace(/^\r/, "");
+    expect(plain.length).toBe(99); // cols - 1 exact right edge
+    expect(plain.startsWith("⠋ Running bash: bun test")).toBe(true);
+    expect(plain.endsWith("☐ 2/5 Fix race · Alt-B detach · Alt-I HUD")).toBe(true);
+    // Verify genuine whitespace gap pushing reminder to the right edge
+    expect(plain).toContain("bun test          ");
+
+    // Narrow viewport must still fit within cols - 1 without wrapping
+    const narrow = formatStatusBarLine({
+      cols: 44,
+      frameChar: "⠙",
+      label: "Working on a very long operation label here",
+      todoBadge: "☐ 1/3",
+      hint: "Alt-B detach · Alt-I HUD",
+    });
+    const narrowPlain = stripAnsi(narrow).replace(/^\r/, "");
+    expect(narrowPlain.length).toBeLessThanOrEqual(43);
+    expect(narrowPlain).toContain("☐ 1/3");
+    expect(narrowPlain).toContain("Alt-B · Alt-I");
+  });
+});

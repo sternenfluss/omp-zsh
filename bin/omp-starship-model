@@ -690,6 +690,60 @@ EOF
     fi
   fi
 fi
+# Fast O(1) read of optional omp-zshd per-shell status file (~0.2ms, zero forks).
+# Plain shells without a running daemon pay a single stat check.
+daemon_status=""
+daemon_pending_approvals=0
+daemon_subagents_running=0
+daemon_status_file="${OMP_ZSH_DAEMON_STATUS_FILE:-}"
+if [ -z "$daemon_status_file" ] && [ -n "${OMP_ZSH_OWNER_PID:-}" ]; then
+  if [ -n "${OMP_ZSH_DAEMON_DIR:-}" ]; then
+    daemon_status_file="${OMP_ZSH_DAEMON_DIR}/shell-${OMP_ZSH_OWNER_PID}.status"
+  elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    daemon_status_file="${XDG_RUNTIME_DIR}/omp-zsh/shell-${OMP_ZSH_OWNER_PID}.status"
+  else
+    daemon_status_file="${TMPDIR:-/tmp}/omp-zsh-$(id -u)/shell-${OMP_ZSH_OWNER_PID}.status"
+  fi
+fi
+if [ -n "$daemon_status_file" ] && [ -f "$daemon_status_file" ]; then
+  d_pid=""
+  d_st=""
+  d_tdone=""
+  d_ttot=""
+  d_app="0"
+  d_subs="0"
+  while IFS='=' read -r d_k d_v; do
+    case "$d_k" in
+      daemon_pid) d_pid="$d_v" ;;
+      status) d_st="$d_v" ;;
+      todo_done) d_tdone="$d_v" ;;
+      todo_total) d_ttot="$d_v" ;;
+      pending_approvals) d_app="$d_v" ;;
+      subagents_running) d_subs="$d_v" ;;
+    esac
+  done < "$daemon_status_file"
+  if [ -n "$d_pid" ] && kill -0 "$d_pid" 2>/dev/null; then
+    daemon_status="$d_st"
+    case "$d_app" in ''|*[!0-9]*) d_app=0 ;; esac
+    case "$d_subs" in ''|*[!0-9]*) d_subs=0 ;; esac
+    daemon_pending_approvals="$d_app"
+    daemon_subagents_running="$d_subs"
+    if [ "$d_st" = "running" ]; then
+      in_session=1
+      case "$d_ttot" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$d_ttot" -gt 0 ]; then
+            case "$d_tdone" in ''|*[!0-9]*) d_tdone=0 ;; esac
+            sess_todo_done="$d_tdone"
+            sess_todo_total="$d_ttot"
+          fi
+          ;;
+      esac
+    fi
+  fi
+fi
+
 
 use_color=1
 [ -n "${NO_COLOR:-}" ] && use_color=0
@@ -755,15 +809,35 @@ if [ "$PLAIN" -eq 0 ] && [ "$in_session" -eq 1 ] && [ -n "$sess_goal_status" ]; 
     goal_indicator="${goal_icon} ${goal_label}"
   fi
 fi
+daemon_badge=""
+if [ "$PLAIN" -eq 0 ]; then
+  if [ "$daemon_pending_approvals" -gt 0 ]; then
+    if [ "$use_color" -eq 1 ]; then
+      daemon_badge=$(printf '\033[1;31m⚠ approve\033[0m')
+    else
+      daemon_badge="⚠ approve"
+    fi
+  elif [ "$daemon_status" = "running" ]; then
+    run_txt="⟳"
+    [ "$daemon_subagents_running" -gt 0 ] && run_txt="⟳ ⚡${daemon_subagents_running}"
+    if [ "$use_color" -eq 1 ]; then
+      daemon_badge=$(printf '\033[1;36m%s\033[0m' "$run_txt")
+    else
+      daemon_badge="$run_txt"
+    fi
+  fi
+fi
 if [ "$TODO" -eq 1 ]; then
   todo_goal=""
   [ "${OMP_ZSH_PROMPT_TODO_GOAL:-1}" != "0" ] && todo_goal="$goal_indicator"
-  if [ -n "$todo_indicator" ] || [ -n "$todo_goal" ]; then
+  if [ -n "$todo_indicator" ] || [ -n "$todo_goal" ] || [ -n "$daemon_badge" ]; then
     all_muted=1
     [ -n "$todo_indicator" ] && [ "$todo_done_all" -eq 0 ] && all_muted=0
     [ -n "$todo_goal" ] && [ "$goal_complete" -eq 0 ] && all_muted=0
+    [ -n "$daemon_badge" ] && all_muted=0
     if [ "$use_color" -eq 0 ]; then
       printf '%s' "$badge"
+      [ -n "$daemon_badge" ] && printf ' %s' "$daemon_badge"
       [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
       [ -n "$todo_goal" ] && printf ' %s' "$todo_goal"
       printf '\n'
@@ -774,6 +848,7 @@ if [ "$TODO" -eq 1 ]; then
       printf '\033[0m\n'
     else
       printf '\033[1;38;5;171m%s\033[0m' "$badge"
+      [ -n "$daemon_badge" ] && printf ' %s' "$daemon_badge"
       [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
       [ -n "$todo_goal" ] && printf ' %s' "$todo_goal"
       printf '\n'
@@ -1038,6 +1113,7 @@ if [ "$use_color" -eq 0 ]; then
   [ -n "$tier_glyph" ] && printf ' %s' "$tier_glyph"
   [ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
   [ "${OMP_ZSH_PROMPT_GOAL:-0}" = "1" ] && [ -n "$goal_indicator" ] && printf ' %s' "$goal_indicator"
+  [ -n "$daemon_badge" ] && printf ' %s' "$daemon_badge"
   printf '\n'
   exit 0
 fi
@@ -1082,4 +1158,5 @@ fi
 [ -n "$tier_glyph" ] && printf " ${tier_color}%s\033[0m" "$tier_glyph"
 [ "${OMP_ZSH_PROMPT_TODO:-0}" = "1" ] && [ -n "$todo_indicator" ] && printf ' %s' "$todo_indicator"
 [ "${OMP_ZSH_PROMPT_GOAL:-0}" = "1" ] && [ -n "$goal_indicator" ] && printf ' %s' "$goal_indicator"
+[ -n "$daemon_badge" ] && printf ' %s' "$daemon_badge"
 printf '\n'

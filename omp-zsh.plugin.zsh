@@ -89,7 +89,79 @@ _omp_zsh_reset_session() {
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_BTW_ID=""
   OMP_ZSH_PLAN_RETURN_MODEL=""
+  _omp_zsh_daemon_sync_session_if_running
   (( ! quiet )) && _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
+}
+
+_omp_zsh_daemon_dir() {
+  if [[ -n "${OMP_ZSH_DAEMON_DIR:-}" ]]; then
+    print -r -- "$OMP_ZSH_DAEMON_DIR"
+  elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    print -r -- "${XDG_RUNTIME_DIR}/omp-zsh"
+  else
+    print -r -- "${TMPDIR:-/tmp}/omp-zsh-${UID}"
+  fi
+}
+
+_omp_zsh_daemon_socket_path() {
+  print -r -- "$(_omp_zsh_daemon_dir)/shell-$$.sock"
+}
+
+_omp_zsh_daemon_status_path() {
+  print -r -- "$(_omp_zsh_daemon_dir)/shell-$$.status"
+}
+
+_omp_zsh_daemon_is_running() {
+  local sock="$(_omp_zsh_daemon_socket_path)"
+  [[ -S "$sock" ]] || return 1
+  local st_file="$(_omp_zsh_daemon_status_path)"
+  if [[ -f "$st_file" ]]; then
+    local line dpid=""
+    while IFS= read -r line; do
+      case "$line" in
+        daemon_pid=*) dpid="${line#daemon_pid=}"; break ;;
+      esac
+    done < "$st_file"
+    if [[ -n "$dpid" ]]; then
+      kill -0 "$dpid" 2>/dev/null && return 0
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_omp_zsh_daemon_is_turn_running() {
+  local st_file="$(_omp_zsh_daemon_status_path)"
+  [[ -f "$st_file" ]] || return 1
+  local line dpid="" st=""
+  while IFS= read -r line; do
+    case "$line" in
+      daemon_pid=*) dpid="${line#daemon_pid=}" ;;
+      status=*) st="${line#status=}" ;;
+    esac
+  done < "$st_file"
+  [[ "$st" == "running" && -n "$dpid" ]] && kill -0 "$dpid" 2>/dev/null
+}
+
+_omp_zsh_daemon_enabled() {
+  [[ "${OMP_ZSH_DAEMON:-}" == "0" ]] && return 1
+  [[ "${OMP_ZSH_DAEMON:-}" == "1" || "${OMP_ZSH_NEXT:-}" == "1" ]] && return 0
+  _omp_zsh_daemon_is_running
+}
+
+_omp_zsh_daemon_sync_session_if_running() {
+  _omp_zsh_daemon_is_running || return 0
+  bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" sync-session \
+    --shell-pid "$$" \
+    --session "${OMP_ZSH_SESSION_ID:-}" \
+    --session-file "${OMP_ZSH_SESSION_FILE:-}" \
+    --model "${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-}}" \
+    --cwd "$PWD" >/dev/null 2>&1 || true
+}
+
+_omp_zsh_daemon_zshexit() {
+  _omp_zsh_daemon_is_running || return 0
+  bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" stop --shell-pid "$$" --quiet >/dev/null 2>&1 || true
 }
 
 _omp_zsh_print_help() {
@@ -178,6 +250,13 @@ _omp_zsh_print_help() {
     ":gb [name|-c name]"              "Git branch list / switch (distinct from :branch rewind)"
     ":wt [list|add|clear]"            "Manage Git & ovnfs worktrees (omp worktree)"
     ":tui [prompt]"                   "Open current shell session in full interactive omp TUI (alias: :+[prompt])"
+    ":steer <msg>"                    "Steer an active omp-zshd turn mid-flight (alias: :st; ': <msg>' also auto-steers)"
+    ":queue <msg>"                    "Queue a follow-up message after the active turn finishes (aliases: :q, :follow-up)"
+    ":abort"                          "Abort the active omp-zshd turn (alias: :stop)"
+    ":watch"                          "Re-attach to a detached/background omp-zshd turn (Alt-B detaches again; alias: :w)"
+    ":approve"                        "Claim and answer parked tool approvals from omp-zshd (alias: :ap)"
+    ":hud [open|close|toggle|focus]"  "Manage docked tmux live todo & mini-composer HUD pane (Alt-I focuses)"
+    ":daemon [status|start|stop]"     "Manage per-shell omp-zshd persistent RPC supervisor (opt-in: OMP_ZSH_DAEMON=1)"
     ":ctx [clear|on|off]"             "Inspect pending shell command context, clear buffer, or toggle capture"
     ":login [provider|q]"             "Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
     ":logout [provider]"              "Log out of an LLM provider"
@@ -558,6 +637,13 @@ _omp_zsh_is_omp_subcommand() {
 _omp_zsh_run_omp_interactive() {
   local was_tui="$1"
   shift
+  local had_daemon=0
+  if _omp_zsh_daemon_is_running; then
+    had_daemon=1
+    if ! bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" release-lease --shell-pid "$$"; then
+      return 1
+    fi
+  fi
   local -a paths=("${(@f)$(_omp_zsh_breadcrumb_paths)}")
   local -A before_sigs=()
   local p sig
@@ -610,6 +696,14 @@ _omp_zsh_run_omp_interactive() {
   fi
   if [[ -n "${OMP_ZSH_SESSION_FILE:-}" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
     "${_OMP_ZSH_DIR}/bin/omp-starship-model" >/dev/null 2>&1 || true
+  fi
+  if (( had_daemon )); then
+    bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" acquire-lease \
+      --shell-pid "$$" \
+      --session "${OMP_ZSH_SESSION_ID:-}" \
+      --session-file "${OMP_ZSH_SESSION_FILE:-}" \
+      --model "${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-}}" \
+      --cwd "$PWD" >/dev/null 2>&1 || true
   fi
   return $rc
 }
@@ -893,6 +987,7 @@ _omp_zsh_apply_session_state() {
       else
         _omp_zsh_dim "Attached to ${short_id} (${OMP_ZSH_MODEL:-default})${note}"
       fi
+      _omp_zsh_daemon_sync_session_if_running
       ;;
     fork)
       _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
@@ -903,6 +998,7 @@ _omp_zsh_apply_session_state() {
       else
         _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default})"
       fi
+      _omp_zsh_daemon_sync_session_if_running
       ;;
     branch_fork)
       _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
@@ -912,6 +1008,7 @@ _omp_zsh_apply_session_state() {
       if [[ -n "$OMP_ZSH_PREFILL" && -o interactive ]]; then
         print -z -- "$OMP_ZSH_PREFILL"
       fi
+      _omp_zsh_daemon_sync_session_if_running
       ;;
     tree_nav)
       export OMP_ZSH_BTW_ID=""
@@ -1251,6 +1348,8 @@ _omp_zsh_run_prompt() {
   fi
 
   local ack_file="" rc
+  local use_daemon=0
+  _omp_zsh_daemon_enabled && use_daemon=1
   if (( ! skip_term_ctx )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
     ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || ack_file=""
     local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
@@ -1262,11 +1361,21 @@ _omp_zsh_run_prompt() {
     local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
     local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
     local -x _OMP_ZSH_TERM_ACK_FILE="$ack_file"
-    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
-    rc=$?
+    if (( use_daemon )); then
+      bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" submit --shell-pid "$$" --cwd "$PWD" "${runner_args[@]}"
+      rc=$?
+    else
+      bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+      rc=$?
+    fi
   else
-    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
-    rc=$?
+    if (( use_daemon )); then
+      bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" submit --shell-pid "$$" --cwd "$PWD" "${runner_args[@]}"
+      rc=$?
+    else
+      bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+      rc=$?
+    fi
   fi
 
   if [[ -s "$state_file" ]]; then
@@ -1638,6 +1747,10 @@ _omp_zsh_dispatch() {
         ;;
       btw|';')
         _omp_zsh_prune_stale_session || true
+        if [[ -n "$arg" && "$arg" != (list|ls|show|view|use|select|new|+|\@*|-*) ]] && _omp_zsh_daemon_is_turn_running; then
+          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" btw --shell-pid "$$" -- "$arg"
+          return $?
+        fi
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
           _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
           return 1
@@ -1920,6 +2033,11 @@ _omp_zsh_dispatch() {
         fi
         ;;
       hub|subagents)
+        if [[ -n "$arg" ]] && _omp_zsh_daemon_is_running; then
+          local -a sub_parts=("${(Q)${(z)arg}[@]}")
+          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" subagents --shell-pid "$$" -- "${sub_parts[@]}"
+          return $?
+        fi
         _omp_zsh_prune_stale_session || true
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-hub.XXXXXX") || return 1
         bun "${_OMP_ZSH_DIR}/src/agents.ts" hub --session-file "${OMP_ZSH_SESSION_FILE:-}" --cwd "$PWD" --state-file "$state_file"
@@ -2831,6 +2949,62 @@ _omp_zsh_dispatch() {
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fresh --session "$OMP_ZSH_SESSION_ID"
         return $?
         ;;
+      steer|st)
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" steer --shell-pid "$$" -- "$arg"
+        return $?
+        ;;
+      queue|q|follow-up)
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" queue --shell-pid "$$" -- "$arg"
+        return $?
+        ;;
+      abort|stop)
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" abort --shell-pid "$$"
+        return $?
+        ;;
+      watch|w)
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" watch --shell-pid "$$" --state-file "$state_file"
+        rc=$?
+        if [[ -s "$state_file" ]]; then
+          source "$state_file"
+          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+        fi
+        rm -f "$state_file"
+        return $rc
+        ;;
+      approve|ap)
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" approve --shell-pid "$$"
+        return $?
+        ;;
+      hud)
+        local -a hud_parts=()
+        [[ -n "$arg" ]] && hud_parts=("${(Q)${(z)arg}[@]}")
+        bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" hud --shell-pid "$$" -- "${hud_parts[@]}"
+        return $?
+        ;;
+      daemon)
+        local d_sub="${arg%%[[:space:]]*}"
+        [[ -z "$d_sub" ]] && d_sub="status"
+        case "$d_sub" in
+          restart)
+            bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" stop --shell-pid "$$" --quiet || true
+            bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" start --shell-pid "$$" --cwd "$PWD"
+            return $?
+            ;;
+          start|ensure|stop|status)
+            local -a d_extra=()
+            local d_rest="${arg#"$d_sub"}"
+            d_rest="${d_rest#"${d_rest%%[![:space:]]*}"}"
+            [[ -n "$d_rest" ]] && d_extra=("${(Q)${(z)d_rest}[@]}")
+            bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" "$d_sub" --shell-pid "$$" --cwd "$PWD" "${d_extra[@]}"
+            return $?
+            ;;
+          *)
+            _omp_zsh_err "Usage: :daemon [status|start|stop|restart]"
+            return 1
+            ;;
+        esac
+        ;;
       help|h)
         _omp_zsh_print_help
         return 0
@@ -2980,6 +3154,7 @@ _omp_zsh_exec_pending() {
 preexec_functions=("${(@)preexec_functions:#_omp_zsh_term_preexec}" _omp_zsh_term_preexec)
 precmd_functions=(_omp_zsh_precmd "${(@)precmd_functions:#_omp_zsh_precmd}")
 zshaddhistory_functions=(_omp_zsh_zshaddhistory "${(@)zshaddhistory_functions:#_omp_zsh_zshaddhistory}")
+zshexit_functions=(_omp_zsh_daemon_zshexit "${(@)zshexit_functions:#_omp_zsh_daemon_zshexit}")
 
 _omp_zsh_store_paste_text() {
   emulate -L zsh
@@ -3153,6 +3328,13 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'gb\tGit branch list / switch (distinct from :branch rewind)'
   print -r -- $'wt\tManage Git & ovnfs worktrees (omp worktree)'
   print -r -- $'tui\tOpen current shell session in full omp TUI with optional prompt (alias: :+[prompt])'
+  print -r -- $'steer\tSteer an active omp-zshd turn mid-flight (alias: :st)'
+  print -r -- $'queue\tQueue a follow-up message after the active turn finishes (aliases: :q, :follow-up)'
+  print -r -- $'abort\tAbort the active omp-zshd turn (alias: :stop)'
+  print -r -- $'watch\tRe-attach to a detached/background omp-zshd turn (alias: :w)'
+  print -r -- $'approve\tClaim and answer parked tool approvals from omp-zshd (alias: :ap)'
+  print -r -- $'hud\tManage docked tmux live todo & mini-composer HUD pane (open|close|toggle|focus|status)'
+  print -r -- $'daemon\tManage per-shell omp-zshd persistent RPC supervisor (status|start|stop|restart)'
   print -r -- $'ctx\tInspect pending shell context, clear, or toggle capture'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
   print -r -- $'login\tInteractive fzf provider login picker (Enter: log in, Ctrl-X: log out)'
@@ -3545,6 +3727,18 @@ _omp_zsh_bracketed_paste() {
   _omp_zsh_insert_pasted_text "$pasted"
 }
 
+_omp_zsh_focus_hud_widget() {
+  if [[ -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]]; then
+    bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" hud --shell-pid "$$" -- focus >/dev/null 2>&1 || true
+  elif _omp_zsh_daemon_is_turn_running; then
+    zle reset-prompt
+    zle -M "omp-zshd turn running — type ': <msg>' to steer, ':q <msg>' to queue, or ':watch' to attach"
+  else
+    zle reset-prompt
+    zle -M "HUD pane requires tmux (set OMP_ZSH_DAEMON=1 for inline steering)"
+  fi
+}
+
 _omp_zsh_bind_widgets() {
   [[ -o interactive && -o zle ]] || return 0
   if [[ -z "${_OMP_ZSH_ORIG_TAB_WIDGET:-}" ]]; then
@@ -3591,6 +3785,7 @@ _omp_zsh_bind_widgets() {
   zle -N _omp_zsh_newline_widget
   zle -N _omp_zsh_ctrl_j_widget
   zle -N bracketed-paste _omp_zsh_bracketed_paste
+  zle -N _omp_zsh_focus_hud_widget
   bindkey '^I' _omp_zsh_complete_widget
   bindkey '^V' _omp_zsh_ctrl_v_widget
   bindkey '^J' _omp_zsh_ctrl_j_widget
@@ -3612,6 +3807,16 @@ _omp_zsh_bind_widgets() {
   if [[ -n "$_omp_paste_key" ]]; then
     bindkey "$_omp_paste_key" _omp_zsh_paste_image_widget
   fi
+  local _omp_hud_key="${OMP_ZSH_HUD_FOCUS_KEY-^[i}"
+  if [[ -n "$_omp_hud_key" ]]; then
+    bindkey "$_omp_hud_key" _omp_zsh_focus_hud_widget
+    if [[ "$_omp_hud_key" == "^[i" ]]; then
+      bindkey $'\e[105;3u' _omp_zsh_focus_hud_widget
+      bindkey $'\e[73;3u' _omp_zsh_focus_hud_widget
+      bindkey $'\e[27;3;105~' _omp_zsh_focus_hud_widget
+      bindkey $'\e[27;3;73~' _omp_zsh_focus_hud_widget
+    fi
+  fi
   local -a _omp_keymaps=("${(f)$(bindkey -l 2>/dev/null)}")
   if (( ${_omp_keymaps[(Ie)viins]} )); then
     bindkey -M viins '^I' _omp_zsh_complete_widget
@@ -3632,6 +3837,15 @@ _omp_zsh_bind_widgets() {
     fi
     if [[ -n "$_omp_paste_key" ]]; then
       bindkey -M viins "$_omp_paste_key" _omp_zsh_paste_image_widget
+    fi
+    if [[ -n "$_omp_hud_key" ]]; then
+      bindkey -M viins "$_omp_hud_key" _omp_zsh_focus_hud_widget
+      if [[ "$_omp_hud_key" == "^[i" ]]; then
+        bindkey -M viins $'\e[105;3u' _omp_zsh_focus_hud_widget
+        bindkey -M viins $'\e[73;3u' _omp_zsh_focus_hud_widget
+        bindkey -M viins $'\e[27;3;105~' _omp_zsh_focus_hud_widget
+        bindkey -M viins $'\e[27;3;73~' _omp_zsh_focus_hud_widget
+      fi
     fi
   fi
 }
@@ -3789,7 +4003,7 @@ _omp_zsh_highlight_paint() {
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
-        new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|branch|rewind|rw|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste)
+        new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|branch|rewind|rw|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|watch|w|approve|ap|hud|daemon)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -3804,7 +4018,7 @@ _omp_zsh_highlight_paint() {
     fi
 
     case "$norm_cmd" in
-      new|reset|n|ask|sage|plan|p|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|ar|paste|skill:?*)
+      new|reset|n|ask|sage|plan|p|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|ar|paste|steer|st|queue|q|follow-up|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -4001,6 +4215,18 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == "hud" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (open|close|toggle|focus|status) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == "daemon" ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (status|start|stop|restart) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi

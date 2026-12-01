@@ -235,8 +235,28 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:status [list\|filter]` *(aliases `:extensions`, `:ex`)* | Interactive `fzf` Extension Control Center overview of discovered extensions, plugins, MCP servers, skills, commands, rules, hooks, tools, and context files (`Enter`: inspect, `Ctrl-E`: open in `$EDITOR`; live toggling stays in `:tui /status`) |
 | `:help` *(alias `:h`)* | Print inline command summary |
 
-## ZLE Tab Completion & Terminal Markers
 
+---
+
+## Live Daemon, Mid-Turn Steering & HUD (`v2-next`)
+
+*Requires `OMP_ZSH_DAEMON=1` (or `OMP_ZSH_NEXT=1`, `:daemon start`, or `:hud open`). See [docs/next.md](next.md) for modes, `tmux` HUD keybindings, and architecture.*
+
+| Command | Action |
+|---|---|
+| `: <prompt>` *(while running)* | Automatically steers the active `omp-zshd` turn instead of starting a competing process |
+| `:steer <msg>` *(alias `:st`)* | Steer the active turn mid-flight (supports `@image` attachments) |
+| `:queue <msg>` *(aliases `:q`, `:follow-up`)* | Queue a follow-up message to run once the active turn finishes |
+| `:abort` *(alias `:stop`)* | Cooperatively abort the active `omp-zshd` turn |
+| `:watch` *(alias `:w`)* | Re-attach to a detached or `split`-mode running turn with event replay (`Alt-B` detaches again) |
+| `:approve` *(alias `:ap`)* | Claim and respond to parked tool approval prompts (`extension_ui_request`) |
+| `:hud [open\|close\|toggle\|focus\|status]` | Open, close, toggle, focus (`Alt-I`), or inspect the docked `tmux` live todo & mini-composer HUD pane |
+| `:daemon [status\|start\|stop\|restart]` | Inspect or control the per-shell `omp-zshd` supervisor |
+| `:hub list\|steer <id> <msg>\|cancel <id>` | Inspect, steer, or cancel live subagents when `omp-zshd` is running |
+
+Mid-turn shortcuts during streaming: **`Alt-B`** detaches cleanly to a free Zsh prompt, **`Alt-I`** focuses the `tmux` HUD pane (or opens an inline `steer>` prompt outside `tmux`), and **`Ctrl-C`** aborts (press twice to detach immediately). Legacy Meta, CSI-u (Kitty), and `modifyOtherKeys` sequences are all supported; `Ctrl-B` (`tmux` prefix) and `Ctrl-S` (`IXON`) are never intercepted.
+
+## ZLE Tab Completion & Terminal Markers
 - **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands, discovered primary/all agents, and custom `.omp/commands/*.md` slash commands.
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.
 - **Multiline editing on `:` lines:** Press **`Shift+Enter`** (CSI-u / `modifyOtherKeys`), **`Alt+Enter`** (`Option+Enter`), **`Ctrl+Enter`**, **`Ctrl+J`**, or end a line with **`\` + `Enter`** to insert a newline inside ZLE's single multiline buffer (Up/Down navigate lines freely; plain `Enter` submits the full prompt; `:edit` opens `$VISUAL`/`$EDITOR`).
@@ -251,10 +271,10 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 | Command | Action |
 |---|---|
-| `omp-zsh init` | Print Zsh snippet for `eval "$(omp-zsh init)"` |
-| `omp-zsh install [--version <ver>] [opts]` | Install or switch `omp-zsh` version |
-| `omp-zsh update [--check] [--version <ver>] [--ref <ref>]` | Update installation in place (git, Bun global, or copy install) |
-| `omp-zsh uninstall [opts]` | Remove hooks, symlinks, and installed files |
+| `omp-zsh init` | Print Zsh snippet (`path` prepend + `source`) for `eval "$(omp-zsh init)"` |
+| `omp-zsh install [--next] [--side-by-side] [--version <ver\|latest>] [opts]` | Install, install side-by-side (`omp-zsh-next`), or switch `omp-zsh` version/channel |
+| `omp-zsh update [--check] [--next\|--stable\|--version <ver\|latest>\|--ref <ref>]` | Update in place or switch between `master`, `v2-next`, and release tags |
+| `omp-zsh uninstall [--side-by-side] [opts]` | Remove hooks, symlinks, and installed files (`omp-zsh-next uninstall` removes only the side-by-side install) |
 | `omp-zsh starship` | Print the `[custom.omp]` Starship configuration block |
 | `omp-zsh doctor` | Verify required and optional dependencies and files |
 | `omp-zsh path` | Print resolved installation directory |

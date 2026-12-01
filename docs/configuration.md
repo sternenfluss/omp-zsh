@@ -23,10 +23,31 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 ### Pinned release version
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.3
-# or switch an existing installation:
+# or switch an existing installation (also supports --version latest):
 omp-zsh update --version 1.0.3
 ```
 Environment variables `OMP_ZSH_VERSION=1.0.3` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+
+### `v2-next` channel (side-by-side or in-place upgrade)
+
+Install `v2-next` **side-by-side** without touching your existing `master` / `v1.x` installation (`~/.local/share/omp-zsh`, `~/.local/bin/omp-zsh`, `~/.zshrc`, and `starship.toml` all remain untouched):
+```sh
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/v2-next/install.sh | sh -s -- --next --side-by-side
+# Activate in the current shell only:
+eval "$(omp-zsh-next init)" && export OMP_ZSH_DAEMON=1
+# Update or remove the side-by-side install independently:
+omp-zsh-next update
+omp-zsh-next uninstall
+```
+
+Or **upgrade an existing mainline install** in place to `v2-next` (and switch back anytime):
+```sh
+omp-zsh update --ref v2-next      # works from any existing v1.x install
+omp-zsh update --next             # shorthand once on v2-next
+omp-zsh update --stable           # return to master mainline
+omp-zsh update --version latest   # pin to highest vX.Y.Z release tag
+```
+See [docs/next.md](next.md) for full `v2-next` usage, keybindings, and architecture.
 
 ### Bun global package
 ```sh
@@ -61,9 +82,12 @@ eval "$(omp-zsh init)"
 
 ### Update & Uninstall
 ```sh
-omp-zsh update            # update in place (git, Bun global, or copy install)
-omp-zsh update --check    # check without modifying files
-omp-zsh uninstall         # remove hooks, symlinks, and installed files
+omp-zsh update                  # update in place (git, Bun global, or copy install)
+omp-zsh update --check          # check without modifying files
+omp-zsh update --next           # switch/update to v2-next
+omp-zsh update --stable         # switch/update to master mainline
+omp-zsh update --version latest # switch to highest vX.Y.Z tag
+omp-zsh uninstall               # remove hooks, symlinks, and installed files
 ```
 
 ---
@@ -182,6 +206,18 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_TERM_MAX_COMMANDS` | `5` | Max recent commands injected per turn |
 | `OMP_ZSH_TERM_TTL_SECONDS` | `900` | Drop commands older than this many seconds (`0` disables TTL) |
 | `OMP_ZSH_TERM_BUFFER_SIZE` | `20` | In-memory shell ring buffer capacity across repos |
+
+### Persistent Daemon & Live HUD (`v2-next`)
+| Variable | Default | Description |
+|---|---|---|
+| `OMP_ZSH_DAEMON` | `0` (`1` when `OMP_ZSH_NEXT=1`) | Set to `1` to enable per-shell `omp-zshd` persistent RPC supervisor (live todos, mid-turn steering/queue, warm turns, `:tui` lease handoff) |
+| `OMP_ZSH_EXEC_MODE` | `hybrid` (in `tmux`), `inline` (else) | Execution mode under `omp-zshd`: `hybrid` (main scrollback + docked `tmux` HUD), `split` (immediate Zsh prompt + streaming HUD pane), or `inline` |
+| `OMP_ZSH_TMUX_TODO` | `auto` | When to auto-open the docked `tmux` HUD pane: `auto` (on todos, subagents, approvals, or turn >1.5 s), `always`, or `off` |
+| `OMP_ZSH_TMUX_TODO_AUTOCLOSE` | `done` | When to autoclose the `tmux` HUD pane: `done` (after idle with no open todos/approvals/draft), `idle`, or `never` |
+| `OMP_ZSH_TMUX_AUTO_DELAY_MS` | `1500` | Milliseconds before `OMP_ZSH_TMUX_TODO=auto` opens the HUD pane for a running turn without todos |
+| `OMP_ZSH_HUD_POSITION` | `auto` | Dock split direction: `auto` (right when window width ≥ 130 cols, else bottom), `right`, or `bottom` |
+| `OMP_ZSH_HUD_SIZE` | auto | Override HUD pane width (right) or height (bottom) in terminal cells |
+| `OMP_ZSH_HUD_FOCUS_KEY` | `^[i` (`Alt-I`) | ZLE keybinding to focus/open the `tmux` HUD pane (also works mid-turn as HUD focus / inline steer); set to `""` to disable |
 
 ---
 

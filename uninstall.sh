@@ -6,8 +6,8 @@ BIN_DIR="${OMP_ZSH_BIN_DIR:-$HOME/.local/bin}"
 ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
 STARSHIP_CFG="${STARSHIP_CONFIG:-$HOME/.config/starship.toml}"
 MODE_OMZ=0
+MODE_SIDE_BY_SIDE=0
 KEEP_FILES=0
-
 MARKER_START="# >>> omp-zsh >>>"
 MARKER_END="# <<< omp-zsh <<<"
 
@@ -21,7 +21,9 @@ Usage:
 
 Options:
   --dir <path>            Installation directory to remove
-                          (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh)
+                          (default: ${XDG_DATA_HOME:-~/.local/share}/omp-zsh, or omp-zsh-next with --side-by-side)
+  --side-by-side          Remove only a side-by-side omp-zsh-next install (leaves mainline omp-zsh,
+                          .zshrc, and starship.toml completely untouched)
   --omz                   Target Oh My Zsh custom plugin directory
   --bin-dir <path>        Directory containing symlinks (default: ~/.local/bin)
   --zshrc <path>          Zsh config file to clean (default: ${ZDOTDIR:-~}/.zshrc)
@@ -74,6 +76,10 @@ while [ $# -gt 0 ]; do
       MODE_OMZ=1
       shift
       ;;
+    --side-by-side|--isolated)
+      MODE_SIDE_BY_SIDE=1
+      shift
+      ;;
     --bin-dir)
       [ $# -ge 2 ] || { printf 'Missing value for --bin-dir\n' >&2; exit 1; }
       BIN_DIR="$2"
@@ -106,20 +112,25 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$INSTALL_DIR" ]; then
-  if [ "$MODE_OMZ" -eq 1 ]; then
+  if [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+    INSTALL_DIR="${OMP_ZSH_NEXT_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/omp-zsh-next}"
+  elif [ "$MODE_OMZ" -eq 1 ]; then
     INSTALL_DIR="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   else
     INSTALL_DIR="${OMP_ZSH_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/omp-zsh}"
   fi
 fi
 
-printf 'Uninstalling omp-zsh...\n'
-
-remove_marked_block "$ZSHRC"
-remove_marked_block "$STARSHIP_CFG"
-
-remove_managed_symlink "$BIN_DIR/omp-zsh" "/bin/omp-zsh"
-remove_managed_symlink "$BIN_DIR/omp-starship-model" "/bin/omp-starship-model"
+if [ "$MODE_SIDE_BY_SIDE" -eq 1 ]; then
+  printf 'Uninstalling side-by-side omp-zsh-next (leaving mainline omp-zsh intact)...\n'
+  remove_managed_symlink "$BIN_DIR/omp-zsh-next" "/bin/omp-zsh"
+else
+  printf 'Uninstalling omp-zsh...\n'
+  remove_marked_block "$ZSHRC"
+  remove_marked_block "$STARSHIP_CFG"
+  remove_managed_symlink "$BIN_DIR/omp-zsh" "/bin/omp-zsh"
+  remove_managed_symlink "$BIN_DIR/omp-starship-model" "/bin/omp-starship-model"
+fi
 
 if [ "$KEEP_FILES" -eq 0 ] && [ -d "$INSTALL_DIR" ]; then
   case "$INSTALL_DIR" in
