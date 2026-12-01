@@ -1165,10 +1165,12 @@ export function deleteSessionFiles(
     const cacheDir = opts.cacheDir ?? join(process.env.TMPDIR || tmpdir(), `omp-zsh-starship-${uid}`);
     const cacheKey = basename(jsonl).replace(/[^A-Za-z0-9._-]/g, "");
     if (cacheKey) {
-      const cacheFile = join(cacheDir, `${cacheKey}.cache`);
-      if (existsSync(cacheFile)) {
-        rmSync(cacheFile, { force: true });
-        removedPaths.push(cacheFile);
+      for (const suffix of [".cache", ".cache.sub"]) {
+        const cacheFile = join(cacheDir, `${cacheKey}${suffix}`);
+        if (existsSync(cacheFile)) {
+          rmSync(cacheFile, { force: true });
+          removedPaths.push(cacheFile);
+        }
       }
     }
   } catch (err) {
