@@ -102,14 +102,14 @@ describe("omp-starship-model", () => {
       };
       const out = runIndicator(env);
       expect(out).toContain("\x1b[1;38;5;171mπ\x1b[0m");
-      expect(stripAnsi(out)).toBe("π 11.4k $0.03 google/gemini-2.5-pro ▅");
-
+      // Own cost includes auxiliary model_usage ($0.012 + $0.018 + $0.05 = $0.08) while tokens stay at 11.4k
+      expect(stripAnsi(out)).toBe("π 11.4k $0.08 google/gemini-2.5-pro ▅");
       // Mid-session override swaps model+effort while keeping live tokens & cost
       const overridden = runIndicator({
         ...env,
         OMP_ZSH_MODEL_OVERRIDE: "openai/gpt-5:xhigh",
       });
-      expect(stripAnsi(overridden)).toBe("π 11.4k $0.03 openai/gpt-5 ▇");
+      expect(stripAnsi(overridden)).toBe("π 11.4k $0.08 openai/gpt-5 ▇");
       // --plain mode stays backward-compatible for internal plugin callers
       expect(runIndicator(env, ["--plain"])).toBe("● google/gemini-2.5-pro:medium");
 
@@ -129,7 +129,7 @@ describe("omp-starship-model", () => {
         { flag: "a" },
       );
       const updated = runIndicator(env);
-      expect(stripAnsi(updated)).toBe("π 120k $0.25 google/gemini-2.5-pro ▅");
+      expect(stripAnsi(updated)).toBe("π 120k $0.30 google/gemini-2.5-pro ▅");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -435,7 +435,7 @@ describe("omp-starship-model", () => {
     }
   });
 
-  test("shares twelve-line v5 cache across model, todo, goal, and goal-info modes and invalidates on session changes", () => {
+  test("shares fifteen-line v6 cache across model, todo, goal, and goal-info modes and updates incrementally on appends", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
     try {
       const sessFile = join(dir, "cache.jsonl");
@@ -471,10 +471,10 @@ describe("omp-starship-model", () => {
       const cacheFile = join(dir, `omp-zsh-starship-${process.getuid!()}`, "cache.jsonl.cache");
       const cached = readFileSync(cacheFile, "utf8");
       const lines = cached.replace(/\n$/, "").split("\n");
-      expect(lines).toHaveLength(12);
-      expect(lines[0]).toStartWith("v5:");
+      expect(lines).toHaveLength(15);
+      expect(lines[0]).toStartWith("v6:");
       expect(lines.slice(1)).toEqual([
-        "openai/gpt-5", "high", "1000", "0.010000", "1", "2",
+        "openai/gpt-5", "high", "1000", "0.010000", "0.000000", "0.000000", "0.000000", "1", "2",
         "paused", "12500", "50000", "90", "Fix all flaky tests",
       ]);
       expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2 ⏸ goal 25%");
@@ -495,7 +495,7 @@ describe("omp-starship-model", () => {
       const updated = readFileSync(cacheFile, "utf8").replace(/\n$/, "").split("\n");
       expect(updated[0]).not.toBe(lines[0]);
       expect(updated.slice(1)).toEqual([
-        "openai/gpt-5", "high", "1000", "0.010000", "3", "3",
+        "openai/gpt-5", "high", "1000", "0.010000", "0.000000", "0.000000", "0.000000", "3", "3",
         "complete", "25000", "50000", "18", "Fix all flaky tests",
       ]);
     } finally {
@@ -671,6 +671,95 @@ describe("omp-starship-model", () => {
         },
       }) + "\n", { flag: "a" });
       expect(runIndicator(env, [], dir)).toBe("π 61.2k $22.74 aigo-gemini/gemini-4-neon █");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("matches omp TUI cost (model_usage + subagent tree + task details + forkBaseline) and ignores assistant JSON quoted in tool results", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-cost-parity-"));
+    try {
+      const sessFile = join(dir, "2026-12-01_cost01.jsonl");
+      const subDir = join(dir, "2026-12-01_cost01");
+      writeFileSync(
+        sessFile,
+        [
+          { type: "session", id: "cost01" },
+          { type: "model_change", model: "aigo-gemini/gemini-4-neon" },
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              usage: { totalTokens: 12000, cost: { total: 1.25 } },
+            },
+          },
+          {
+            type: "model_usage",
+            purpose: "compaction:handoff",
+            usage: { totalTokens: 400, cost: { total: 0.75 } },
+          },
+          // Tool result quoting an assistant JSON record must NOT double-count cost or clobber tokens
+          {
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolName: "read",
+              content: [{
+                type: "text",
+                text: JSON.stringify({
+                  type: "message",
+                  message: { role: "assistant", usage: { totalTokens: 999999, cost: { total: 500.0 } } },
+                }),
+              }],
+            },
+          },
+        ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+
+      const env = { PI_CODING_AGENT_DIR: dir, TMPDIR: dir, OMP_ZSH_SESSION_FILE: sessFile, NO_COLOR: "1" };
+      // Own cost = $1.25 + $0.75 = $2.00; quoted assistant JSON ignored
+      expect(runIndicator(env, [], dir)).toBe("π 12.0k $2.00 aigo-gemini/gemini-4-neon");
+
+      // Persisted subagent transcripts add (+subagent) matching omp TUI; advisor*.jsonl excluded
+      spawnSync("mkdir", ["-p", subDir]);
+      writeFileSync(
+        join(subDir, "WorkerA.jsonl"),
+        [
+          { type: "message", message: { role: "assistant", usage: { totalTokens: 1000, cost: { total: 0.42 } } } },
+          { type: "model_usage", purpose: "recap", usage: { totalTokens: 100, cost: { total: 0.08 } } },
+        ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+      writeFileSync(
+        join(subDir, "advisor-1.jsonl"),
+        JSON.stringify({ type: "message", message: { role: "assistant", usage: { totalTokens: 100, cost: { total: 9.99 } } } }) + "\n",
+      );
+      expect(runIndicator(env, [], dir)).toBe("π 12.0k $2.00 (+0.50) aigo-gemini/gemini-4-neon");
+
+      // Incremental append adds new assistant + model_usage cost accurately via delta cache
+      writeFileSync(
+        sessFile,
+        [
+          { type: "message", message: { role: "assistant", usage: { totalTokens: 18000, cost: { total: 0.50 } } } },
+          { type: "model_usage", purpose: "recap", usage: { totalTokens: 200, cost: { total: 0.10 } } },
+        ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+        { flag: "a" },
+      );
+      expect(runIndicator(env, [], dir)).toBe("π 18.0k $2.60 (+0.50) aigo-gemini/gemini-4-neon");
+
+      // Forked session with forkBaseline shows branch spend + [earlier]
+      const forkFile = join(dir, "2026-12-01_fork01.jsonl");
+      writeFileSync(
+        forkFile,
+        [
+          { type: "session", id: "fork01", forkBaseline: { own: 3.10, subagents: 0 } },
+          { type: "model_change", model: "aigo-gemini/gemini-4-neon" },
+          { type: "message", message: { role: "assistant", usage: { totalTokens: 5000, cost: { total: 3.10 } } } },
+          { type: "message", message: { role: "assistant", usage: { totalTokens: 8000, cost: { total: 0.42 } } } },
+        ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      );
+      expect(runIndicator({ ...env, OMP_ZSH_SESSION_FILE: forkFile }, [], dir)).toBe(
+        "π 8.0k $0.42 [$3.10] aigo-gemini/gemini-4-neon",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

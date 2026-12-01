@@ -608,6 +608,9 @@ _omp_zsh_run_omp_interactive() {
     _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
     rm -f "$ack_file"
   fi
+  if [[ -n "${OMP_ZSH_SESSION_FILE:-}" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
+    "${_OMP_ZSH_DIR}/bin/omp-starship-model" >/dev/null 2>&1 || true
+  fi
   return $rc
 }
 
@@ -1269,6 +1272,9 @@ _omp_zsh_run_prompt() {
   if [[ -s "$state_file" ]]; then
     source "$state_file"
     export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+  fi
+  if [[ -n "${OMP_ZSH_SESSION_FILE:-}" && -f "$OMP_ZSH_SESSION_FILE" ]]; then
+    "${_OMP_ZSH_DIR}/bin/omp-starship-model" >/dev/null 2>&1 || true
   fi
   if [[ -n "$ack_file" ]]; then
     _omp_zsh_term_apply_ack "$ack_file" "$OMP_ZSH_SESSION_ID"
