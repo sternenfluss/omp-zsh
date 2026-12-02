@@ -229,14 +229,17 @@ export function formatTerminalContextXml(
   entries: ShellCommandEntry[],
   currentCwd = "",
   nowSec: number = Math.floor(Date.now() / 1000),
+  scrollbackAvailable = false,
 ): string {
   if (entries.length === 0) return "";
 
+  const header = scrollbackAvailable
+    ? "Recent shell commands run by the user in this terminal before this prompt (metadata only; stdout/stderr not captured — call terminal_scrollback to inspect terminal output if needed):"
+    : "Recent shell commands run by the user in this terminal before this prompt (metadata only; stdout/stderr not captured):";
   const lines: string[] = [
     "<shell_activity>",
-    "Recent shell commands run by the user in this terminal before this prompt (metadata only; stdout/stderr not captured):",
+    header,
   ];
-
   for (const entry of entries) {
     const meta: string[] = [`exit ${entry.exitCode}`];
     const age = formatAge(entry.timestamp, nowSec);

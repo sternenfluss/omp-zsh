@@ -25,12 +25,12 @@
 | `src/session.ts` | Bun / TS | Session JSONL parsing, fast header-only `discoverSessionFamily` (`parentSession` + shared root entry IDs), summaries, previews, pin store (`session-pins.json`), YAML config role/default reads & updates (`readConfigModelRole`), batch lease checking (`checkSessionLeases`), safe deletion, `reset_boundary` (`/clear`), copy extraction, transcript dump, TUI exit reconciliation |
 | `src/models.ts` | Bun / TS | Model discovery (`models.yml`, `agent.db` usage/recency, `omp --complete-models`), filtering, thinking-level spec parsing |
 | `src/term-context.ts` | Bun / TS | Tier 1 shell command parsing, secret scrubbing, noise filtering, repo scoping, TTL/cap enforcement, `<shell_activity>` XML formatting, ack file writer |
-| `src/term-context-ext.ts` | Bun / TS (`omp -e`) | Bundled `omp` extension: injects Tier 1 shell context on `before_agent_start`, commits ack on `agent_start`, and records main-session exit state on `session_shutdown` |
+| `src/term-context-ext.ts` | Bun / TS (`omp -e`) | Bundled `omp` extension: injects Tier 1 shell context on `before_agent_start`, registers Tier 2 pull-based `terminal_scrollback` tool (`pi.registerTool`) when a backend is detected, commits ack on `agent_start`, and records main-session exit state on `session_shutdown` |
+| `src/next/scrollback.ts` | Bun / TS (`v2-next`) | Tier 2 terminal scrollback capture (`tmux`/`zellij`/`kitty`/`wezterm`/`iTerm2`), alt-screen/ANSI/CR stripping, secret scrubbing, tail line/byte capping, and `sanitize-pipe` CLI for `cmd 2>&1 \| : <prompt>` |
 | `src/markdown.ts` | Bun / TS | Streaming terminal Markdown renderer with box-drawn aligned Unicode tables, OSC-8 hyperlinks, task lists, nested bullets/blockquotes, ANSI-safe wrapping, and `bat`-backed fenced code highlighting |
-| `src/daemon/protocol.ts`, `state.ts`, `ui-broker.ts`, `server.ts`, `client.ts` | Bun / TS (`v2-next`) | Per-shell Unix-socket supervisor (`omp-zshd`), resident `omp --mode rpc` lease & `:tui` handoff, live todo/queue/subagent state projection, single-owner `UiBroker`, atomic `.status` file, CSI-u/`modifyOtherKeys` mid-turn attach client, right-aligned streaming status bar, and daemon CLI subcommands |
+| `src/daemon/protocol.ts`, `state.ts`, `ui-broker.ts`, `server.ts`, `client.ts` | Bun / TS (`v2-next`) | Per-shell Unix-socket supervisor (`omp-zshd`), resident `omp --mode rpc` lease & `:tui` handoff, async prompt ACK tracking, live todo/queue/subagent state projection, single-owner `UiBroker`, atomic `.status` file, CSI-u/`modifyOtherKeys` mid-turn attach client, right-aligned streaming status bar, and daemon CLI subcommands |
 | `src/tmux/layout.ts` | Bun / TS (`v2-next`) | Adaptive non-focus-stealing `tmux` HUD dock pane manager (`split-window -d`, right vs bottom width threshold, `@omp_zsh_hud_shell` reuse, `auto`/`always`/`off` open and `done`/`idle`/`never` autoclose policies) |
 | `src/hud/render.ts`, `hud.ts` | Bun / TS (`v2-next`) | Pure ANSI viewport renderer and interactive alternate-screen live todo HUD + bottom mini-composer (`[steer]`/`[queue]`/`[btw]`, approval banner, subagent glow, queue management) |
-
 ---
 ## Execution Flows
 
@@ -83,4 +83,5 @@ Test suites live under `tests/`:
 - `tests/starship.test.ts` — `bin/omp-starship-model` formatting, effort glyphs, todo+goal ticker, compaction/reset handling, caching
 - `tests/suggest.test.ts` — `:suggest` / `:?` command cleaning, `smol` model resolution, and `omp` argument building
 - `tests/term-context.test.ts` — secret/noise filtering, repo scoping, extension injection/ack & shutdown state capture
+- `tests/scrollback.test.ts` — Tier 2 multi-backend scrollback capture (`tmux`/`zellij`/`kitty`/`wezterm`/`iTerm2`), alt-screen/ANSI/CR & secret hygiene, line/byte caps, `terminal_scrollback` tool registration/execution, `cmd 2>&1 | : <prompt>` pipe parsing/dispatch, and `:1`/`:once` + `:0`/`:tmp` oneshot isolation
 - `tests/tree-graph.test.ts` — `parentSession` & deleted-parent family stitching, sequential lane rails, depth capping, wrapped headers, confirmation guards

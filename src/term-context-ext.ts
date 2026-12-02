@@ -8,6 +8,13 @@ import {
   parseTerminalContextFromEnv,
   writeAckFile,
 } from "./term-context.ts";
+import {
+  captureTerminalScrollback,
+  detectScrollbackBackend,
+  formatScrollbackToolText,
+  type CommandExecutor,
+  type ScrollbackScope,
+} from "./next/scrollback.ts";
 
 export const ENV_TUI_EXIT_STATE_FILE = "_OMP_ZSH_TUI_EXIT_STATE_FILE";
 
@@ -56,8 +63,53 @@ export interface BeforeAgentStartResult {
   };
 }
 
+export interface OmpExtensionToolDefinition {
+  name: string;
+  label: string;
+  description: string;
+  parameters: unknown;
+  loadMode?: "essential" | "discoverable";
+  approval?: "read" | "write" | "exec";
+  execute(
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    onUpdate?: unknown,
+    ctx?: OmpExtensionContext,
+  ): Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    details?: Record<string, unknown>;
+    isError?: boolean;
+  }>;
+}
+
 export interface OmpExtensionAPI {
   getThinkingLevel?: () => string | undefined;
+  zod?: {
+    object: (shape: Record<string, unknown>) => unknown;
+    number: () => {
+      int: () => {
+        min: (n: number) => {
+          max: (n: number) => {
+            optional: () => { describe: (d: string) => unknown };
+          };
+        };
+      };
+    };
+    enum: (values: [string, ...string[]]) => {
+      optional: () => { describe: (d: string) => unknown };
+    };
+  };
+  typebox?: {
+    Type: {
+      Object: (props: Record<string, unknown>) => unknown;
+      Optional: (schema: unknown) => unknown;
+      Integer: (opts?: Record<string, unknown>) => unknown;
+      Union: (schemas: unknown[], opts?: Record<string, unknown>) => unknown;
+      Literal: (val: string) => unknown;
+    };
+  };
+  registerTool?: (tool: OmpExtensionToolDefinition) => void;
   on(
     event: "before_agent_start",
     handler: (
@@ -81,6 +133,65 @@ export interface OmpExtensionAPI {
     event: "session_shutdown",
     handler: (event: unknown, ctx: OmpExtensionContext) => void | Promise<void>,
   ): void;
+}
+
+function buildScrollbackParameters(pi: OmpExtensionAPI): unknown {
+  try {
+    if (pi.zod && typeof pi.zod.object === "function") {
+      const z = pi.zod;
+      return z.object({
+        lines: z
+          .number()
+          .int()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe("Number of recent terminal scrollback lines to capture (default 120, max 500)."),
+        scope: z
+          .enum(["scrollback", "last_command"])
+          .optional()
+          .describe(
+            "Capture recent pane scrollback ('scrollback', default) or the last command's output when supported ('last_command', e.g. kitty OSC 133).",
+          ),
+      });
+    }
+    if (pi.typebox?.Type && typeof pi.typebox.Type.Object === "function") {
+      const T = pi.typebox.Type;
+      return T.Object({
+        lines: T.Optional(
+          T.Integer({
+            minimum: 1,
+            maximum: 500,
+            description: "Number of recent terminal scrollback lines to capture (default 120, max 500).",
+          }),
+        ),
+        scope: T.Optional(
+          T.Union([T.Literal("scrollback"), T.Literal("last_command")], {
+            description:
+              "Capture recent pane scrollback ('scrollback', default) or the last command's output when supported ('last_command').",
+          }),
+        ),
+      });
+    }
+  } catch {
+    // Fall back to plain JSON Schema if injected builder shape differs
+  }
+  return {
+    type: "object",
+    properties: {
+      lines: {
+        type: "integer",
+        minimum: 1,
+        maximum: 500,
+        description: "Number of recent terminal scrollback lines to capture (default 120, max 500).",
+      },
+      scope: {
+        type: "string",
+        enum: ["scrollback", "last_command"],
+        description: "Capture recent pane scrollback or last command output when supported.",
+      },
+    },
+  };
 }
 
 function formatExtModel(model?: OmpExtensionModel | null): string {
@@ -127,6 +238,7 @@ function readThinkingLevel(pi: OmpExtensionAPI): string {
 export default function ompZshTermContext(
   pi: OmpExtensionAPI,
   env: Record<string, string | undefined> = process.env,
+  opts?: { exec?: CommandExecutor; platform?: NodeJS.Platform },
 ): void {
   let consumed = false;
   let pendingMaxSeq = 0;
@@ -135,6 +247,45 @@ export default function ompZshTermContext(
   let startThinking = "";
   let startModelSpec = "";
 
+  const detectedScrollback = detectScrollbackBackend(env, opts?.platform);
+  const scrollbackRegistered = Boolean(detectedScrollback && typeof pi.registerTool === "function");
+  if (scrollbackRegistered && pi.registerTool) {
+    pi.registerTool({
+      name: "terminal_scrollback",
+      label: "Terminal Scrollback",
+      description:
+        `Read recent sanitized output from the user's active ${detectedScrollback!.name} terminal pane on demand ` +
+        "(ANSI/alt-screen stripped, secrets scrubbed, line/byte capped). Call only when the user refers to recent terminal output, errors, or logs not already in context.",
+      parameters: buildScrollbackParameters(pi),
+      loadMode: "essential",
+      approval: "read",
+      async execute(_toolCallId, params) {
+        const rawLines = typeof params?.lines === "number" ? params.lines : undefined;
+        const scope: ScrollbackScope = params?.scope === "last_command" ? "last_command" : "scrollback";
+        const captured = captureTerminalScrollback({
+          lines: rawLines,
+          scope,
+          env,
+          platform: opts?.platform,
+          exec: opts?.exec,
+        });
+        const text = formatScrollbackToolText(captured);
+        return {
+          content: [{ type: "text", text }],
+          isError: !captured.ok,
+          details: {
+            backend: captured.backend,
+            scope: captured.scope,
+            lines: captured.lines,
+            totalLines: captured.totalLines,
+            bytes: captured.bytes,
+            truncated: captured.truncated,
+            redactedCount: captured.redactedCount,
+          },
+        };
+      },
+    });
+  }
   pi.on("session_start", (_event, ctx) => {
     if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
     if (startCaptured) return;
@@ -156,7 +307,7 @@ export default function ompZshTermContext(
     }
 
     const currentCwd = env[ENV_TERM_CURRENT_CWD] || ctx?.cwd || "";
-    const content = formatTerminalContextXml(parsed.entries, currentCwd);
+    const content = formatTerminalContextXml(parsed.entries, currentCwd, undefined, scrollbackRegistered);
     if (!content) {
       pendingMaxSeq = 0;
       return undefined;

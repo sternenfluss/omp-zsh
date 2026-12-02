@@ -112,6 +112,8 @@ export interface OmpSpawnOptions {
   planYoloInto?: string;
   /** Optional terminal context XML or env overrides for term-context-ext */
   termContextEnv?: Record<string, string>;
+  /** Optional scrollback env override (`OMP_ZSH_SCROLLBACK`, `OMP_ZSH_SCROLLBACK_BACKEND`, etc.) */
+  scrollbackEnv?: Record<string, string>;
 }
 
 export type DaemonClientRequest =
@@ -281,6 +283,8 @@ export function computeSpawnSignature(opts: OmpSpawnOptions): string {
     prewalkInto: opts.prewalkInto || "",
     planYolo: Boolean(opts.planYolo),
     planYoloInto: opts.planYoloInto || "",
+    scrollbackEnabled: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK || "",
+    scrollbackBackend: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK_BACKEND || "",
   };
   return JSON.stringify(normalized);
 }

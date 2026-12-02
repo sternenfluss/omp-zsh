@@ -14,7 +14,9 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | Command | Action |
 |---|---|
 | `: <prompt>` | Send prompt inline over `omp --mode rpc`. Starts a fresh session on first use in a shell and resumes it on subsequent turns. Supports `@file` references and `@image.{png,jpg,jpeg,webp,gif}` attachments. |
-| `:ask [prompt]` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,find,web_search,lsp`). Bare `:ask` / `:sage` switches sticky `OMP_ZSH_AGENT` to `ask`. |
+| `:1 <prompt>` *(aliases `:once`, `:oneshot`)* | Run a one-shot prompt or task in a **new isolated saved session** without changing your shell's active session (or touching a running `omp-zshd` session). Saves the session so `:continue` (`:c`), `:continue -` (`:c -`), or `:resume <id>` can jump into it anytime. |
+| `:0 <prompt>` *(aliases `:tmp`, `:temp`, `:ephemeral`)* | Run an **ephemeral** one-shot prompt with `omp --no-session`: leaves no session file on disk and never appears in `:sessions` or `:continue`. |
+| `:ask [prompt]` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,web_search,lsp`). Bare `:ask` / `:sage` switches sticky `OMP_ZSH_AGENT` to `ask`. |
 | `:plan [-m <model>] [prompt]` *(alias `:p`)* | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` with automatic coding-model restoration. Bare `:plan` / `:p` switches sticky `OMP_ZSH_AGENT` to `plan`. |
 | `:build [prompt]` | Bare `:build` switches sticky `OMP_ZSH_AGENT` back to default `build`; `:build <prompt>` runs a one-shot coding turn bypassing any sticky read-only agent. |
 | `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
@@ -253,7 +255,8 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:hud [open\|close\|toggle\|focus\|status]` | Open, close, toggle, focus (`Alt-I`), or inspect the docked `tmux` live todo & mini-composer HUD pane |
 | `:daemon [status\|start\|stop\|restart]` | Inspect or control the per-shell `omp-zshd` supervisor |
 | `:hub list\|steer <id> <msg>\|cancel <id>` | Inspect, steer, or cancel live subagents when `omp-zshd` is running |
-
+| `:ctx scrollback [lines] [last_command]` *(alias `:ctx sb`)* | Preview sanitized Tier 2 terminal scrollback capture (`tmux` / `zellij` / `kitty` / `wezterm` / macOS `iTerm2`) |
+| `<cmd> 2>&1 \| : <prompt>` *(also `\|&`, `\| :1`, `\| :0`, `\| :ask`, …)* | Pipe command output directly into a prompt with ANSI/alt-screen stripping, secret scrubbing, and line/byte capping (non-API terminal fallback) |
 Mid-turn shortcuts during streaming: **`Alt-B`** detaches cleanly to a free Zsh prompt, **`Alt-I`** focuses the `tmux` HUD pane (or opens an inline `steer>` prompt outside `tmux`), and **`Ctrl-C`** aborts (press twice to detach immediately). Legacy Meta, CSI-u (Kitty), and `modifyOtherKeys` sequences are all supported; `Ctrl-B` (`tmux` prefix) and `Ctrl-S` (`IXON`) are never intercepted.
 
 ## ZLE Tab Completion & Terminal Markers
@@ -278,4 +281,4 @@ Mid-turn shortcuts during streaming: **`Alt-B`** detaches cleanly to a free Zsh 
 | `omp-zsh starship` | Print the `[custom.omp]` Starship configuration block |
 | `omp-zsh doctor` | Verify required and optional dependencies and files |
 | `omp-zsh path` | Print resolved installation directory |
-| `omp-zsh version` | Print installed version |
+| `omp-zsh version` *(or `--version` / `-v`)* | Print installed version (`1.0.3` on stable, `next(<sha>)` on `v2-next`) |

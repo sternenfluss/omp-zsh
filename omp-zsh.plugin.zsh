@@ -168,6 +168,8 @@ _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   local -a entries=(
     ": <prompt>"                      "Send prompt inline (requires a space after ':'; continues in this shell)"
+    ":1 <prompt>"                     "Oneshot in a new saved session without switching (':c' to resume; aliases: :once, :oneshot)"
+    ":0 <prompt>"                     "Ephemeral oneshot with --no-session (nothing saved to disk; aliases: :tmp, :temp, :ephemeral)"
     ":ask [prompt]"                   "Read-only Q&A mode (bare :ask switches sticky agent; alias: :sage)"
     ":plan [-m M] [prompt]"           "Read-only planning turn (bare :plan switches sticky agent; restores model on :ok; alias: :p)"
     ":architect [opts] <p>"           "2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into M; alias: :arch)"
@@ -574,7 +576,10 @@ _omp_zsh_term_clear() {
 }
 
 _omp_zsh_ctx_cmd() {
-  local sub="$1"
+  local raw_arg="$1"
+  local sub="${raw_arg%%[[:space:]]*}"
+  local rest="${raw_arg#"$sub"}"
+  rest="${rest#"${rest%%[![:space:]]*}"}"
   case "$sub" in
     clear|reset)
       _omp_zsh_term_clear
@@ -591,6 +596,15 @@ _omp_zsh_ctx_cmd() {
       _omp_zsh_dim "Enabled shell command context capture for this shell."
       return 0
       ;;
+    scrollback|sb)
+      local -a sb_args=(capture)
+      if [[ -n "$rest" ]]; then
+        local -a sb_parts=("${(Q)${(z)rest}[@]}")
+        sb_args+=("${sb_parts[@]}")
+      fi
+      bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" "${sb_args[@]}"
+      return $?
+      ;;
     ""|status|list|ls)
       local enabled="yes"
       [[ "${OMP_ZSH_TERM_CONTEXT:-1}" != "1" ]] && enabled="no"
@@ -599,9 +613,18 @@ _omp_zsh_ctx_cmd() {
       local cur_root="$(_omp_zsh_find_repo_root "$PWD")"
       local wm="0"
       [[ -n "$OMP_ZSH_SESSION_ID" ]] && wm="${_OMP_ZSH_TERM_SENT_SEQ[$OMP_ZSH_SESSION_ID]:-0}"
-      print -r -- "context:  ${enabled} (tui: ${tui_enabled}, max: ${OMP_ZSH_TERM_MAX_COMMANDS:-5}, ttl: ${OMP_ZSH_TERM_TTL_SECONDS:-900}s)"
-      print -r -- "scope:    ${cur_root:-$PWD}"
-      print -r -- "buffered: ${#_OMP_ZSH_TERM_COMMANDS[@]} (seq: ${_OMP_ZSH_TERM_SEQ}, sent watermark: ${wm})"
+      print -r -- "context:    ${enabled} (tui: ${tui_enabled}, max: ${OMP_ZSH_TERM_MAX_COMMANDS:-5}, ttl: ${OMP_ZSH_TERM_TTL_SECONDS:-900}s)"
+      print -r -- "scope:      ${cur_root:-$PWD}"
+      print -r -- "buffered:   ${#_OMP_ZSH_TERM_COMMANDS[@]} (seq: ${_OMP_ZSH_TERM_SEQ}, sent watermark: ${wm})"
+      local sb_info sb_backend="" sb_target="" sb_lines="" sb_bytes=""
+      if sb_info=$(bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" detect 2>/dev/null); then
+        IFS=$'\t' read -r sb_backend sb_target sb_lines sb_bytes <<< "$sb_info"
+      fi
+      if [[ -n "$sb_backend" && "$sb_backend" != "none" ]]; then
+        print -r -- "scrollback: ${sb_backend}${sb_target:+ (${sb_target})} (pull tool active, max: ${sb_lines} lines / ${sb_bytes}B)"
+      else
+        print -r -- "scrollback: <none> (use 'cmd 2>&1 | : <prompt>' pipe fallback)"
+      fi
       if _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
         print -r -- "pending (${_OMP_ZSH_DELTA_COUNT}):"
         local -a p_cmds=("${(@s:$'\x1f':)_OMP_ZSH_DELTA_COMMANDS}")
@@ -614,12 +637,12 @@ _omp_zsh_ctx_cmd() {
           print -r -- "  [exit ${p_codes[$k]}] ${p_cmds[$k]}${suffix}"
         done
       else
-        print -r -- "pending:  <none>"
+        print -r -- "pending:    <none>"
       fi
       return 0
       ;;
     *)
-      _omp_zsh_err "Usage: :ctx [status|clear|on|off]"
+      _omp_zsh_err "Usage: :ctx [status|clear|on|off|scrollback [lines]]"
       return 1
       ;;
   esac
@@ -1405,6 +1428,143 @@ _omp_zsh_run_prompt() {
   return $rc
 }
 
+_omp_zsh_run_oneshot() {
+  local ephemeral=0 no_agent=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --ephemeral|--no-session)
+        ephemeral=1
+        shift
+        ;;
+      --no-agent)
+        no_agent=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  local prompt="$1"
+  shift
+  local -a extra_args=("$@")
+
+  [[ -z "$prompt" ]] && return 0
+  _omp_zsh_git_capture_turn_snapshot || true
+
+  local -a agent_extra_args=()
+  if (( ! no_agent )) && [[ -n "${OMP_ZSH_AGENT:-}" && "$OMP_ZSH_AGENT" != "build" ]]; then
+    local has_exp_model=0 _aea
+    for _aea in "${extra_args[@]}"; do
+      [[ "$_aea" == "--model" ]] && has_exp_model=1
+    done
+    local -a ag_res_flags=(resolve "$OMP_ZSH_AGENT" --cwd "$PWD" --format sh)
+    if (( has_exp_model )) || [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+      ag_res_flags+=(--has-model-override)
+    fi
+    [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ag_res_flags+=(--has-tier-override)
+    [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && ag_res_flags+=(--has-approval-override)
+    local ag_out
+    if ag_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${ag_res_flags[@]}" 2>/dev/null); then
+      local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
+      local -a OMP_ZSH_RESOLVED_ARGS=()
+      eval "$ag_out"
+      agent_extra_args=("${OMP_ZSH_RESOLVED_ARGS[@]}")
+    fi
+  fi
+
+  local oneshot_state=""
+  local -a runner_args=()
+  if (( ephemeral )); then
+    runner_args+=(--no-session)
+  else
+    oneshot_state=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-oneshot.XXXXXX") || return 1
+    runner_args+=(--state-file "$oneshot_state")
+  fi
+  if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
+    runner_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+  fi
+  if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]]; then
+    runner_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+  fi
+  local _omp_ed
+  for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
+    [[ -n "$_omp_ed" ]] && runner_args+=(--add-dir "$_omp_ed")
+  done
+  if (( ${#agent_extra_args[@]} > 0 )); then
+    runner_args+=("${agent_extra_args[@]}")
+  fi
+  if (( ${#extra_args[@]} > 0 )); then
+    runner_args+=("${extra_args[@]}")
+  fi
+  local prompt_file=""
+  if (( ${#prompt} > 32768 )); then
+    prompt_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-prompt.XXXXXX") || { [[ -n "$oneshot_state" ]] && rm -f "$oneshot_state"; return 1; }
+    print -rn -- "$prompt" > "$prompt_file"
+    runner_args+=(--prompt-file "$prompt_file")
+  else
+    runner_args+=(-- "$prompt")
+  fi
+
+  # Always run stateless via runner.ts so the active shell session & omp-zshd are untouched.
+  # Pass pending Tier 1 shell commands without an ack file so main session's watermark is preserved.
+  local rc
+  if _omp_zsh_term_collect_delta ""; then
+    local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
+    local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
+    local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
+    local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
+    local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
+    local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
+    local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
+    local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  else
+    bun "${_OMP_ZSH_DIR}/src/runner.ts" "${runner_args[@]}"
+    rc=$?
+  fi
+
+  if (( ! ephemeral )) && [[ -n "$oneshot_state" && -s "$oneshot_state" ]]; then
+    local _os_out oneshot_id="" oneshot_file=""
+    _os_out=$(source "$oneshot_state" 2>/dev/null; print -r -- "${OMP_ZSH_SESSION_ID:-}"$'\x1f'"${OMP_ZSH_SESSION_FILE:-}")
+    oneshot_id="${_os_out%%$'\x1f'*}"
+    oneshot_file="${_os_out#*$'\x1f'}"
+    if [[ -n "$oneshot_id" ]]; then
+      OMP_ZSH_PREV_SESSION_ID="$oneshot_id"
+      OMP_ZSH_PREV_SESSION_FILE="$oneshot_file"
+      if [[ -t 2 ]]; then
+        local short_one="${oneshot_id[1,8]}"
+        if [[ -n "${OMP_ZSH_SESSION_ID:-}" ]]; then
+          print -u2 -r -- $'\e[2;38;5;245m'"Oneshot saved (${short_one}) — stayed on ${OMP_ZSH_SESSION_ID[1,8]}. Run ':c' or ':rs ${short_one}' to continue it."$'\e[0m'
+        else
+          print -u2 -r -- $'\e[2;38;5;245m'"Oneshot saved (${short_one}) — shell stayed detached. Run ':c' or ':rs ${short_one}' to continue it."$'\e[0m'
+        fi
+      fi
+    fi
+  fi
+
+  [[ -n "$oneshot_state" ]] && rm -f "$oneshot_state"
+  [[ -n "$prompt_file" ]] && rm -f "$prompt_file"
+  if (( ${#_OMP_ZSH_PENDING_PASTE_FILES[@]} > 0 )); then
+    local _pf
+    local -a _remaining_pf=()
+    for _pf in "${_OMP_ZSH_PENDING_PASTE_FILES[@]}"; do
+      if [[ -n "$_pf" && "$prompt" == *"$_pf"* ]]; then
+        rm -f -- "$_pf"
+      elif [[ -n "$_pf" && -f "$_pf" ]]; then
+        _remaining_pf+=("$_pf")
+      fi
+    done
+    _OMP_ZSH_PENDING_PASTE_FILES=("${_remaining_pf[@]}")
+  fi
+  return $rc
+}
+
 _omp_zsh_run_check_cmd() {
   setopt localoptions no_pipefail 2>/dev/null
   local kind="$1" cmd="$2" tmp_out rc
@@ -1521,6 +1681,22 @@ _omp_zsh_dispatch() {
         fi
         _omp_zsh_reset_session
         return 0
+        ;;
+      1|once|oneshot)
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_err "Usage: :1 <prompt> (aliases: :once, :oneshot) — run in a new saved session without switching"
+          return 1
+        fi
+        _omp_zsh_run_oneshot -- "$arg"
+        return $?
+        ;;
+      0|tmp|temp|ephemeral)
+        if [[ -z "$arg" ]]; then
+          _omp_zsh_err "Usage: :0 <prompt> (aliases: :tmp, :temp, :ephemeral) — run ephemerally with --no-session"
+          return 1
+        fi
+        _omp_zsh_run_oneshot --ephemeral -- "$arg"
+        return $?
         ;;
       tui|'+')
         _omp_zsh_open_tui "$arg"
@@ -3039,7 +3215,7 @@ typeset -g _OMP_ZSH_HIDE_PROMPT=0
 _omp_zsh_term_preexec() {
   [[ "${OMP_ZSH_TERM_CONTEXT:-1}" != "1" ]] && return 0
   local raw="$1"
-  [[ -z "$raw" || "$raw" == "_omp_zsh_exec_pending"* ]] && return 0
+  [[ -z "$raw" || "$raw" == "_omp_zsh_exec_pending"* || "$raw" == *"_omp_zsh_pipe_dispatch"* ]] && return 0
   if _omp_zsh_term_is_sensitive "$raw"; then
     _OMP_ZSH_TERM_PENDING_CMD=""
     return 0
@@ -3126,7 +3302,7 @@ _omp_zsh_precmd() {
 }
 
 _omp_zsh_zshaddhistory() {
-  [[ "$1" == "_omp_zsh_exec_pending"* ]] && return 1
+  [[ "$1" == "_omp_zsh_exec_pending"* || "$1" == *"_omp_zsh_pipe_dispatch"* ]] && return 1
   return 0
 }
 
@@ -3203,6 +3379,131 @@ _omp_zsh_expand_paste_markers() {
   REPLY="$out"
 }
 
+typeset -g _OMP_ZSH_PIPE_LHS=""
+typeset -g _OMP_ZSH_PIPE_OP=""
+typeset -g _OMP_ZSH_PIPE_RHS=""
+typeset -gi _OMP_ZSH_PIPE_RHS_POS=0
+
+_omp_zsh_find_pipe_prompt() {
+  emulate -L zsh
+  setopt localoptions extendedglob
+  local buf="$1"
+  _OMP_ZSH_PIPE_LHS=""
+  _OMP_ZSH_PIPE_OP=""
+  _OMP_ZSH_PIPE_RHS=""
+  _OMP_ZSH_PIPE_RHS_POS=0
+
+  [[ "$buf" == *'|'* ]] || return 1
+  [[ "$buf" == :* ]] && return 1
+
+  local -i i=1 len=${#buf} in_sq=0 in_dq=0 escaped=0 paren_depth=0 pipe_pos=0 op_len=0
+  local ch next_ch
+  while (( i <= len )); do
+    ch="${buf[i]}"
+    if (( escaped )); then
+      escaped=0
+      (( i++ ))
+      continue
+    fi
+    if (( in_sq )); then
+      [[ "$ch" == "'" ]] && in_sq=0
+      (( i++ ))
+      continue
+    fi
+    if [[ "$ch" == "\\" ]]; then
+      escaped=1
+      (( i++ ))
+      continue
+    fi
+    if (( in_dq )); then
+      [[ "$ch" == '"' ]] && in_dq=0
+      (( i++ ))
+      continue
+    fi
+    case "$ch" in
+      "'") in_sq=1 ;;
+      '"') in_dq=1 ;;
+      '(') (( paren_depth++ )) ;;
+      ')') (( paren_depth > 0 )) && (( paren_depth-- )) ;;
+      '|')
+        if (( paren_depth == 0 )); then
+          next_ch="${buf[i+1]:-}"
+          if [[ "$next_ch" == '|' ]]; then
+            (( i += 2 ))
+            continue
+          elif [[ "$next_ch" == '&' ]]; then
+            pipe_pos=$i
+            op_len=2
+            (( i += 2 ))
+            continue
+          else
+            pipe_pos=$i
+            op_len=1
+          fi
+        fi
+        ;;
+    esac
+    (( i++ ))
+  done
+
+  (( pipe_pos > 1 )) || return 1
+  local lhs="${buf[1,pipe_pos-1]}"
+  local lhs_trim="${lhs#"${lhs%%[![:space:]]*}"}"
+  [[ -n "$lhs_trim" ]] || return 1
+
+  local -i rhs_i=$(( pipe_pos + op_len ))
+  while (( rhs_i <= len )) && [[ "${buf[rhs_i]}" == [[:space:]] ]]; do
+    (( rhs_i++ ))
+  done
+  (( rhs_i <= len )) || return 1
+  [[ "${buf[rhs_i]}" == ':' ]] || return 1
+
+  local rhs="${buf[rhs_i,-1]}"
+  local body="${rhs#:}"
+  local body_trim="${body#"${body%%[![:space:]]*}"}"
+  # Never intercept bare `cmd | :` (POSIX null sink)
+  [[ -n "$body_trim" ]] || return 1
+
+  # Match `: <prompt>` (space after `:`) OR known prompt-accepting meta-commands
+  if [[ "$body" != [[:space:]]* ]]; then
+    local rcmd
+    case "${body[1]}" in
+      '>'|';'|'?') rcmd="${body[1]}" ;;
+      *) rcmd="${body%%[[:space:]]*}" ;;
+    esac
+    case "$rcmd" in
+      1|once|oneshot|0|tmp|temp|ephemeral|ask|sage|plan|p|architect|arch|new|n|btw|';'|goal|'>'|steer|st|queue|q|follow-up|suggest|'?')
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  fi
+
+  _OMP_ZSH_PIPE_LHS="$lhs"
+  _OMP_ZSH_PIPE_OP="${buf[pipe_pos,pipe_pos+op_len-1]}"
+  _OMP_ZSH_PIPE_RHS="$rhs"
+  _OMP_ZSH_PIPE_RHS_POS=$rhs_i
+  return 0
+}
+
+_omp_zsh_pipe_dispatch() {
+  local rhs="$1"
+  local piped_block=""
+  if [[ ! -t 0 ]]; then
+    piped_block=$(bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" sanitize-pipe)
+  fi
+  local combined="$rhs"
+  if [[ -n "$piped_block" ]]; then
+    combined="${rhs}"$'\n\n'"${piped_block}"
+  fi
+  if (: </dev/tty) 2>/dev/null; then
+    _omp_zsh_dispatch "$combined" </dev/tty
+  else
+    _omp_zsh_dispatch "$combined"
+  fi
+}
+
 _omp_zsh_accept_line() {
   if [[ "$CONTEXT" == start && "$BUFFER" == :* ]]; then
     local raw="$BUFFER"
@@ -3236,11 +3537,26 @@ _omp_zsh_accept_line() {
       zle .accept-line
       return 0
     fi
+  elif [[ "$CONTEXT" == start ]] && _omp_zsh_find_pipe_prompt "$BUFFER"; then
+    local raw="$BUFFER"
+    print -s -- "$raw" 2>/dev/null
+    local REPLY=""
+    _omp_zsh_expand_paste_markers "$_OMP_ZSH_PIPE_RHS"
+    POSTDISPLAY=""
+    zle -R
+    BUFFER="${_OMP_ZSH_PIPE_LHS}${_OMP_ZSH_PIPE_OP} _omp_zsh_pipe_dispatch ${(q)REPLY}"
+    CURSOR=${#BUFFER}
+    zle .accept-line
+    return 0
   fi
   zle .accept-line
 }
 
 _omp_zsh_complete_commands_list() {
+  print -r -- $'1\tOneshot in a new saved session without switching (aliases: :once, :oneshot)'
+  print -r -- $'once\tOneshot in a new saved session without switching (alias: :1)'
+  print -r -- $'0\tEphemeral oneshot with --no-session, nothing saved (aliases: :tmp, :ephemeral)'
+  print -r -- $'tmp\tEphemeral oneshot with --no-session, nothing saved (alias: :0)'
   print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
   print -r -- $'plan\tRead-only implementation plan using modelRoles.plan (restores model on :ok; alias: :p)'
   print -r -- $'architect\t2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into; alias: :arch)'
@@ -4003,7 +4319,7 @@ _omp_zsh_highlight_paint() {
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
-        new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|branch|rewind|rw|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|watch|w|approve|ap|hud|daemon)
+        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|branch|rewind|rw|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|watch|w|approve|ap|hud|daemon)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -4018,7 +4334,7 @@ _omp_zsh_highlight_paint() {
     fi
 
     case "$norm_cmd" in
-      new|reset|n|ask|sage|plan|p|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|ar|paste|steer|st|queue|q|follow-up|skill:?*)
+      1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|ask|sage|plan|p|architect|arch|suggest|'?'|tui|'+'|edit|ed|ok|init|green|autoresearch|ar|paste|steer|st|queue|q|follow-up|skill:?*)
         _omp_zsh_hl_prompt_body "$buf" $i
         return
         ;;
@@ -4160,7 +4476,7 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
       elif [[ "$norm_cmd" == "ctx" ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (status|list|ls|clear|reset|on|enable|off|disable) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (status|list|ls|clear|reset|on|enable|off|disable|scrollback|sb) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
@@ -4253,7 +4569,7 @@ _omp_zsh_install_highlighter() {
   (( $+functions[_omp_zsh_orig_main_paint] )) && return 0
   functions[_omp_zsh_orig_main_paint]="${functions[_zsh_highlight_highlighter_main_paint]}"
   _zsh_highlight_highlighter_main_paint() {
-    if (( _OMP_ZSH_HIDE_PROMPT )) || [[ "$BUFFER" == "_omp_zsh_exec_pending" ]]; then
+    if (( _OMP_ZSH_HIDE_PROMPT )) || [[ "$BUFFER" == "_omp_zsh_exec_pending" || "$BUFFER" == *"_omp_zsh_pipe_dispatch"* ]]; then
       return
     fi
     if [[ "$BUFFER" == :* ]]; then
@@ -4261,6 +4577,24 @@ _omp_zsh_install_highlighter() {
       return
     fi
     _omp_zsh_orig_main_paint "$@"
+    if _omp_zsh_find_pipe_prompt "$BUFFER"; then
+      local -i rpos=$_OMP_ZSH_PIPE_RHS_POS
+      local -i blen=${#BUFFER}
+      _omp_zsh_hl_add $(( rpos - 1 )) $rpos omp-prefix
+      if (( rpos < blen )); then
+        local next_c="${BUFFER[rpos+1]}"
+        if [[ "$next_c" == [[:space:]] ]]; then
+          _omp_zsh_hl_add $rpos $blen omp-prompt
+        else
+          local -i ce=$(( rpos + 1 ))
+          while (( ce <= blen )) && [[ "${BUFFER[ce]}" != [[:space:]] ]]; do
+            (( ce++ ))
+          done
+          _omp_zsh_hl_add $rpos $(( ce - 1 )) omp-command
+          (( ce <= blen )) && _omp_zsh_hl_add $(( ce - 1 )) $blen omp-prompt
+        fi
+      fi
+    fi
   }
   return 0
 }

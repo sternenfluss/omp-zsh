@@ -167,6 +167,9 @@ const SHELL_SETTINGS: ShellDefinition[] = [
   { name: "TMUX_TODO", type: "enum", defaultValue: "auto", choices: ["auto", "always", "off"], description: "When to auto-open the docked tmux HUD pane: auto (on todos or >1.5s turn), always, or off." },
   { name: "TMUX_TODO_AUTOCLOSE", type: "enum", defaultValue: "done", choices: ["done", "idle", "never"], description: "When to autoclose the tmux HUD pane: done (when no open todos remain), idle, or never." },
   { name: "HUD_POSITION", type: "enum", defaultValue: "auto", choices: ["auto", "right", "bottom"], description: "Dock position for the tmux HUD pane: auto (right if >=130 cols else bottom), right, or bottom." },
+  { name: "SCROLLBACK", type: "boolean", defaultValue: true, description: "Expose pull-based terminal_scrollback tool when a supported terminal backend (tmux/zellij/kitty/wezterm/iTerm2) is detected." },
+  { name: "SCROLLBACK_MAX_LINES", type: "number", defaultValue: 120, minimum: 1, description: "Default line cap for on-demand terminal_scrollback capture and pipe fallback." },
+  { name: "SCROLLBACK_MAX_BYTES", type: "number", defaultValue: 16384, minimum: 512, description: "Default byte cap for on-demand terminal_scrollback capture and pipe fallback." },
 ];
 const shellChanges = new Map<string, string | null>();
 

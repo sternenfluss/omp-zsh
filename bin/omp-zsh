@@ -17,11 +17,44 @@ resolve_script_dir() {
 BIN_DIR=$(resolve_script_dir "$0")
 ROOT_DIR=$(CDPATH= cd -- "$BIN_DIR/.." && pwd)
 
-get_version() {
+get_pkg_version() {
   if [ -f "$ROOT_DIR/package.json" ]; then
-    awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' "$ROOT_DIR/package.json"
+    awk '{ if (match($0, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) { s = substr($0, RSTART, RLENGTH); sub(/^"version"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s); print s; exit } }' "$ROOT_DIR/package.json"
   else
     printf '1.0.3\n'
+  fi
+}
+
+is_next_ref() {
+  case "$1" in
+    v2-next|next|*-next) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+get_version() {
+  g_branch=""
+  g_sha=""
+  if [ -e "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    g_branch=$(git -C "$ROOT_DIR" symbolic-ref --short -q HEAD 2>/dev/null || true)
+    g_sha=$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)
+  fi
+  is_next=0
+  if is_next_ref "$g_branch"; then
+    is_next=1
+  else
+    case "$(basename -- "$0"):$(basename -- "$ROOT_DIR")" in
+      omp-zsh-next:*|*:omp-zsh-next) is_next=1 ;;
+    esac
+  fi
+  if [ "$is_next" -eq 1 ]; then
+    if [ -n "$g_sha" ]; then
+      printf 'next(%s)\n' "$g_sha"
+    else
+      printf 'next(%s)\n' "$(get_pkg_version)"
+    fi
+  else
+    get_pkg_version
   fi
 }
 
@@ -85,13 +118,17 @@ check_cmd() {
 
 cmd_doctor() {
   missing=0
+  ver=$(get_version)
   git_meta=""
   if [ -e "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
     g_branch=$(git -C "$ROOT_DIR" symbolic-ref --short -q HEAD 2>/dev/null || printf 'detached')
     g_sha=$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)
-    [ -n "$g_sha" ] && git_meta=" [${g_branch} @ ${g_sha}]"
+    case "$ver" in
+      next\(*\)) [ -n "$g_branch" ] && git_meta=" [${g_branch}]" ;;
+      *) [ -n "$g_sha" ] && git_meta=" [${g_branch} @ ${g_sha}]" ;;
+    esac
   fi
-  printf 'omp-zsh %s%s (%s)\n' "$(get_version)" "$git_meta" "$ROOT_DIR"
+  printf 'omp-zsh %s%s (%s)\n' "$ver" "$git_meta" "$ROOT_DIR"
   printf '\nRequired:\n'
   check_cmd "zsh" "zsh" 1 "install Zsh" || missing=1
   check_cmd "bun" "bun" 1 "install Bun (https://bun.sh)" || missing=1
@@ -350,9 +387,13 @@ cmd_update() {
 
     new_full=$(git -C "$ROOT_DIR" rev-parse FETCH_HEAD)
     new_sha=$(git -C "$ROOT_DIR" rev-parse --short FETCH_HEAD)
-    new_ver=$(git -C "$ROOT_DIR" show FETCH_HEAD:package.json 2>/dev/null | awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }')
-    [ -n "$new_ver" ] || new_ver="$old_ver"
-
+    eff_ref="${target_ref:-$cur_branch}"
+    if is_next_ref "$eff_ref"; then
+      new_ver="next(${new_sha})"
+    else
+      new_ver=$(git -C "$ROOT_DIR" show FETCH_HEAD:package.json 2>/dev/null | awk '{ if (match($0, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) { s = substr($0, RSTART, RLENGTH); sub(/^"version"[[:space:]]*:[[:space:]]*"/, "", s); sub(/"$/, "", s); print s; exit } }')
+      [ -n "$new_ver" ] || new_ver="$old_ver"
+    fi
     need_branch_switch=0
     if [ -n "$target_ref" ] && [ "$remote" = "origin" ] \
       && git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/${target_ref}" \

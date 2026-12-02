@@ -93,10 +93,20 @@ Filtered in both Zsh (`omp-zsh.plugin.zsh`) and TypeScript (`src/term-context.ts
 - **Always-noisy:** `: ...`, `omp ...`, `clear`, `reset`, `cls`, `exit`, `logout`, `history`.
 - **Zero-exit noisy:** `pwd`, `ls`/`ll`/`la`/`l`/`lsd`, `cd`, `z`, `pushd`, `popd`, `fg`, `bg`, `jobs` are dropped when exit code is `0`, but **kept** when they fail (`exit != 0`).
 
-Inspect or control the queue at any time with `:ctx`, `:ctx clear`, `:ctx on`, `:ctx off`.
+Inspect or control the queue at any time with `:ctx`, `:ctx clear`, `:ctx on`, `:ctx off`, or preview Tier 2 scrollback with `:ctx scrollback [lines]`.
 
 ---
 
+## 3b. Tier 2: On-Demand Terminal Scrollback & Pipe Fallback (`v2-next`)
+
+When a supported terminal backend is detected (`tmux`, `zellij`, `kitty`, `wezterm`, or macOS `iTerm2`) and `OMP_ZSH_SCROLLBACK` is not `0`, `src/term-context-ext.ts` registers a pull-based, read-only **`terminal_scrollback`** tool (`approval: "read"`, `loadMode: "essential"`):
+
+- **Zero wasted tokens:** Unrelated prompts pay 0 scrollback tokens and preserve prompt prefix cache hits. Output is fetched only when the model calls `terminal_scrollback(lines?, scope?)`, landing in a normal `tool_result` prunable by `:shake` / `:compact`.
+- **Backends:** `tmux` (`tmux capture-pane -p -J -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output|all`), `wezterm` (`wezterm cli get-text`), and macOS `iTerm2` (`osascript`).
+- **Hygiene (`src/next/scrollback.ts`):** Strips alternate-screen frames (`\e[?1049h`..`\e[?1049l`), ANSI/OSC/CSI escapes, and `\r` progress-bar overwrites; scrubs secrets in-place (`[REDACTED]`); caps tail output (default `120` lines / `16 KiB`, configurable via `OMP_ZSH_SCROLLBACK_MAX_LINES`, `OMP_ZSH_SCROLLBACK_MAX_BYTES`, or `:settings`).
+- **Pipe fallback for non-API terminals:** Interactive pipelines ending in `: <prompt>`, `:1 <prompt>`, `:0 <prompt>`, `:ask <prompt>`, etc. (e.g. `pytest 2>&1 | : fix this` or `cargo test |& :1 summarize`) are rewritten at ZLE accept-line time without shadowing Zsh's `:` builtin (`cmd | :` stays untouched). Piped stdin passes through the same sanitizer and attaches as `<piped_output>`.
+
+---
 ## 4. Context Maintenance & Starship Accounting
 
 | Operation | Effect on Session JSONL | Effect on Live Context | Effect on Starship Indicator |

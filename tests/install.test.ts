@@ -165,6 +165,15 @@ describe("install.sh, bin/omp-zsh & uninstall.sh: next channel and side-by-side 
     expect(readFileSync(zshrc, "utf8")).toBe(zshrcBefore);
     expect(readFileSync(starshipCfg, "utf8")).toBe(starshipBefore);
 
+    // Verify --version reports semver on mainline and next(<sha>) on v2-next
+    const mainVer = runCmd(join(binDir, "omp-zsh"), ["--version"], env);
+    expect(mainVer.status).toBe(0);
+    expect(mainVer.stdout.trim()).toBe("1.0.3");
+    const nextSha = runCmd("git", ["-C", nextDir, "rev-parse", "--short", "HEAD"], env).stdout.trim();
+    const nextVer = runCmd(join(binDir, "omp-zsh-next"), ["--version"], env);
+    expect(nextVer.status).toBe(0);
+    expect(nextVer.stdout.trim()).toBe(`next(${nextSha})`);
+
     // 3. `omp-zsh-next init` prepends next/bin ahead of PATH so Starship picks next's omp-starship-model
     const initOut = runCmd(join(binDir, "omp-zsh-next"), ["init"], env);
     expect(initOut.status).toBe(0);
@@ -227,16 +236,20 @@ describe("install.sh, bin/omp-zsh & uninstall.sh: next channel and side-by-side 
     expect(toNext.status).toBe(0);
     expect(runCmd("git", ["-C", mainDir, "symbolic-ref", "--short", "HEAD"], env).stdout.trim()).toBe("v2-next");
     expect(readFileSync(join(mainDir, "omp-zsh.plugin.zsh"), "utf8")).toContain("# next-m1");
+    const switchedNextSha = runCmd("git", ["-C", mainDir, "rev-parse", "--short", "HEAD"], env).stdout.trim();
+    expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe(`next(${switchedNextSha})`);
 
     // Switch -> --version latest (resolves highest semver tag v1.0.3)
     const toLatest = runCmd(cli, ["update", "--version", "latest"], env);
     expect(toLatest.status).toBe(0);
     expect(readFileSync(join(mainDir, "package.json"), "utf8")).toContain('"1.0.3"');
     expect(readFileSync(join(mainDir, "omp-zsh.plugin.zsh"), "utf8")).toContain("# mainline");
+    expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe("1.0.3");
 
     // Switch -> --stable (back onto master tracking branch)
     const toStable = runCmd(cli, ["update", "--stable"], env);
     expect(toStable.status).toBe(0);
     expect(runCmd("git", ["-C", mainDir, "symbolic-ref", "--short", "HEAD"], env).stdout.trim()).toBe("master");
+    expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe("1.0.3");
   });
 });

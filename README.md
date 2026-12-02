@@ -41,7 +41,7 @@ omp-zsh uninstall         # clean removal
 ## Quick Command Overview
 | Command | Action |
 |---|---|
-| `: <prompt>` / `:ask <prompt>` / `:goal <obj>` (`:>`) | Send prompt inline, read-only Q&A (`:ask` / `:sage`), or foreground autonomous goal loop (`:goal` / `:>[obj]` with `status\|resume\|pause\|drop\|--budget`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
+| `: <prompt>` / `:1 <prompt>` / `:0 <prompt>` / `:ask <prompt>` / `:goal <obj>` (`:>`) | Send prompt inline, saved oneshot (`:1`/`:once`, resumes via `:c` without switching active session), ephemeral `--no-session` oneshot (`:0`/`:tmp`), read-only Q&A (`:ask`/`:sage`), or foreground autonomous goal loop (`:goal`/`:>[obj]`); `:edit` (`:ed`) composes in `$EDITOR`; `:retry` (`:r`) retries failed turn |
 | `:suggest <desc>` / `:?[desc]` | Generate a single runnable shell command straight into your Zsh prompt buffer for review |
 | `:ok [extra]` / `:init` / `:green` | Quick go-ahead (`:ok`), generate `AGENTS.md` (`:init`), or iterate on CI failures (`:green`) |
 | `:test [cmd]` / `:lint [cmd]` | Run a local check; successful checks use no tokens, and failures send bounded diagnostics to `omp` |
@@ -55,8 +55,7 @@ omp-zsh uninstall         # clean removal
 | `:copy` (`:y`) / `:local` / `:browse` (`:url`, `:open`) / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser, dump Markdown, export HTML, or share |
 | `:tools` / `:mcp` / `:ssh` / `:plugins` (`:pl`) / `:skills` (`:sk`) / `:status` (`:ex`) | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`/`:ex`) |
 | `:login` / `:logout` / `:usage` / `:stats` / `:commit` (`:gc`) / `:undo` (`:u`) / `:tui` (`:+`) / `:info` (`:i`) | Manage provider auth, view usage/stats, generate commits, rollback, open `:tui [prompt]` (`:+[prompt]`), or inspect shell state (`:info`/`:i`) |
-| `:steer` (`:st`) / `:queue` (`:q`) / `:watch` (`:w`) / `:approve` (`:ap`) / `:hud` / `:daemon` | *(`v2-next`, `OMP_ZSH_DAEMON=1`)* Steer/queue mid-turn, `Alt-B` detach & `:watch`, answer parked approvals, dock `tmux` live todo HUD (`Alt-I`), and manage `omp-zshd` |
-
+| `:steer` (`:st`) / `:queue` (`:q`) / `:watch` (`:w`) / `:approve` (`:ap`) / `:hud` / `:daemon` | *(`v2-next`, `OMP_ZSH_DAEMON=1`)* Steer/queue mid-turn, `Alt-B` detach & `:watch`, answer parked approvals, dock `tmux` live todo HUD (`Alt-I`), and manage `omp-zshd`; plus on-demand `terminal_scrollback` tool & `cmd 2>&1 \| : <prompt>` pipe fallback |
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
 Use `:<cmd>` for meta-commands and `: /<cmd>` (with a space) for `omp` prompt-expanding slash commands. Single-symbol shortcuts (`:>`, `:;`, `:?`, `:+`, `:!`) accept text with or without a space, and `::<git-cmd>` opens visual Git UIs. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.

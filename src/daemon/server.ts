@@ -11,6 +11,7 @@ import {
 } from "../rpc-ui.ts";
 import { extractSessionIdFromFile, findSessionFile, readSessionModel } from "../session.ts";
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
+import { detectScrollbackBackend } from "../next/scrollback.ts";
 import {
   computeSpawnSignature,
   encodeFrame,
@@ -110,7 +111,12 @@ export function buildDaemonOmpCmd(
       cmd.push("--plan-yolo-into", opts.planYoloInto.trim());
     }
   }
-  if (opts.termContextEnv?.[ENV_TERM_COMMANDS] || env[ENV_TERM_COMMANDS]) {
+  const effectiveEnv = {
+    ...env,
+    ...(opts.scrollbackEnv || {}),
+    ...(opts.termContextEnv || {}),
+  };
+  if (effectiveEnv[ENV_TERM_COMMANDS] || detectScrollbackBackend(effectiveEnv) !== null) {
     const extPath = fileURLToPath(new URL("../term-context-ext.ts", import.meta.url));
     cmd.push("-e", extPath);
   }
@@ -940,6 +946,7 @@ export class OmpZshDaemon {
     const cmd = buildDaemonOmpCmd(opts, this.env, this.ompBin);
     const childEnv: Record<string, string | undefined> = {
       ...this.env,
+      ...(opts.scrollbackEnv || {}),
       ...(opts.termContextEnv || {}),
     };
     this.ompDecoder = new RpcFrameDecoder();

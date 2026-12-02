@@ -18,6 +18,7 @@ import {
   writeStateFile,
 } from "./session.ts";
 import { ENV_TERM_COMMANDS } from "./term-context.ts";
+import { detectScrollbackBackend } from "./next/scrollback.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -28,6 +29,7 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 
 export interface CliArgs {
   sessionId?: string;
+  noSession: boolean;
   model?: string;
   thinking?: string;
   stateFile?: string;
@@ -51,6 +53,7 @@ export interface CliArgs {
 
 export function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
+    noSession: false,
     addDirs: [],
     allowHome: false,
     advisor: false,
@@ -71,6 +74,8 @@ export function parseArgs(argv: string[]): CliArgs {
       afterDash = true;
     } else if (arg === "--session" && i + 1 < argv.length) {
       result.sessionId = argv[++i];
+    } else if (arg === "--no-session") {
+      result.noSession = true;
     } else if (arg === "--model" && i + 1 < argv.length) {
       result.model = argv[++i];
     } else if (arg === "--thinking" && i + 1 < argv.length) {
@@ -123,7 +128,9 @@ export function buildRunnerOmpCmd(
   env: Record<string, string | undefined> = process.env,
 ): string[] {
   const ompCmd = ["omp", "--mode", "rpc"];
-  if (args.sessionId) {
+  if (args.noSession) {
+    ompCmd.push("--no-session");
+  } else if (args.sessionId) {
     ompCmd.push("--resume", args.sessionId);
   }
   let emittedThinking = false;
@@ -177,7 +184,7 @@ export function buildRunnerOmpCmd(
       ompCmd.push("--plan-yolo-into", args.planYoloInto.trim());
     }
   }
-  if (env[ENV_TERM_COMMANDS]) {
+  if (env[ENV_TERM_COMMANDS] || detectScrollbackBackend(env) !== null) {
     const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
     ompCmd.push("-e", extPath);
   }
@@ -377,7 +384,7 @@ async function run(): Promise<number> {
   };
 
   const persistState = () => {
-    if (!args.stateFile || !capturedSessionId) return;
+    if (args.noSession || !args.stateFile || !capturedSessionId) return;
     const sessionFile = capturedSessionFile || findSessionFile(capturedSessionId) || undefined;
     const modelFromFile = sessionFile ? readSessionModel(sessionFile) : null;
     writeStateFile(args.stateFile, {

@@ -32,6 +32,7 @@ export OMP_ZSH_DAEMON=1
 Manage your side-by-side install independently:
 
 ```sh
+omp-zsh-next --version    # prints next(<short-sha>)
 omp-zsh-next update       # pull latest v2-next commits
 omp-zsh-next doctor       # check branch, commit, tmux, and daemon files
 omp-zsh-next uninstall    # removes ~/.local/share/omp-zsh-next & omp-zsh-next symlink only
@@ -188,9 +189,17 @@ flowchart LR
 | `src/tmux/layout.ts` | Pure split planner (`chooseHudSplit`), `shouldAutoOpenHud()` / `shouldAutocloseHud()`, pane discovery/reuse via `@omp_zsh_hud_shell`, non-focus-stealing `split-window -d`, and pane focus/close helpers |
 | `src/hud/render.ts` | Pure ANSI frame builder (`renderHudLines`, `buildHudScreenBuffer`) for header, approval alert banner, phase-grouped walking-viewport todos with subagent glow (`⚡`), queue chips, subagent list, `/btw` preview, split stream tail, and pinned bottom mini-composer |
 | `src/hud/hud.ts` | Interactive alternate-screen terminal HUD connecting to `omp-zshd` over Unix socket with debounced redraw, `SIGWINCH` resize handling, raw-mode composer + shortcuts, in-pane approval modal (`Ctrl-A`), and autoclose grace timer |
+| `src/next/scrollback.ts` | Tier 2 pull-based terminal scrollback capture (`tmux`, `zellij`, `kitty`, `wezterm`, macOS `iTerm2`), alt-screen/ANSI/CR stripping, in-place secret scrubbing, line/byte tail capping, and `sanitize-pipe` CLI for `cmd 2>&1 \| : <prompt>` fallback |
+| `src/term-context-ext.ts` | Bundled `omp -e` extension: Tier 1 `<shell_activity>` injection + Tier 2 `terminal_scrollback` tool registration (`approval: "read"`, `loadMode: "essential"`) when a backend is detected |
+
+### Oneshot Modes & Tier 2 Scrollback (`v2-next`)
+- **`:1 <prompt>`** (`:once`, `:oneshot`) runs a stateless isolated turn in a new saved session without changing `OMP_ZSH_SESSION_ID` or colliding with a background `omp-zshd` turn; `:continue` (`:c`) / `:continue -` (`:c -`) / `:resume <id>` resumes it anytime.
+- **`:0 <prompt>`** (`:tmp`, `:temp`, `:ephemeral`) runs ephemerally with `omp --no-session` so nothing is saved to disk.
+- **`terminal_scrollback` & `cmd 2>&1 | : <prompt>`:** Pull-based scrollback tool across `tmux`/`zellij`/`kitty`/`wezterm`/`iTerm2` plus ZLE pipe fallback (`:ctx scrollback` previews sanitized output; configure via `OMP_ZSH_SCROLLBACK`, `OMP_ZSH_SCROLLBACK_MAX_LINES`, `OMP_ZSH_SCROLLBACK_MAX_BYTES`).
 
 ### Key Invariants
 1. **Zero overhead on plain shells:** Without `OMP_ZSH_DAEMON=1` / `OMP_ZSH_NEXT=1` or an active `shell-$$.sock`, Zsh dispatches directly to `src/runner.ts` and `bin/omp-starship-model` skips daemon parsing after a single `[ -f ... ]` stat.
 2. **No `running` → `idle` race on cold spawn:** `spawnOmpChild()` drains initial `get_state` before `submit` marks `status = "running"`, and `DaemonStateStore` refuses `get_state` `isStreaming: false` transitions while `activePromptId` is active.
 3. **Clean `:tui` session lease handoff:** `_omp_zsh_run_omp_interactive` calls `release-lease` before launching `omp` TUI (aborting cleanly if a background turn is still running) and `acquire-lease` on exit so JSONL writes never race.
 4. **Clean terminal output & zero scrollback corruption:** No DECSTBM scroll regions; `AttachSpinner` suspends whenever stdout lacks a trailing newline, clears its line before writing stdout/stderr, and redraws underneath line-buffered Markdown output.
+5. **Async prompt ACK resilience (`omp v19.4.1+`):** `OmpZshDaemon` tracks `prompt`/`abort_and_prompt` ACKs asynchronously (`pendingPromptAcks`) and ignores stale `session_settled` frames from prior autonomous turns while an explicit `activePromptId` awaits its `prompt_result`.

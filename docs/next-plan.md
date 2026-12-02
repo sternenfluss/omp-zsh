@@ -86,14 +86,13 @@ Consolidates persistent-process goals (`:goal --bg`, `:steer`, `:queue`, `:pause
 - **Editable plan artifact loop (`:plan edit` / `:plan show`) (`v1.x` + `next`):** Reads/writes `local://plan.md` in the session artifact dir and opens it in `$VISUAL`/`$EDITOR` for line-level edits before feeding the approved plan into execution.
 - **Native `/plan` & `/plan-review` parity (`next`, upstream RPC + `omp-zshd` dependency):** Requires upstream RPC `enter_plan_mode`, `exit_plan_mode`, and `plan_review_requested` (`extension_ui_request`) to enforce `local://`-only writes via `plan-mode-guard.ts` and propagate `OverallPlanReference` into subagents. (See also §4.2 for `next`'s own `:ulw-plan` → `:ulw-execute` workflow.)
 
-### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next`)
+### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next` — *Implemented*)
 
-Extend `src/term-context-ext.ts` with a pull-based `terminal_scrollback` tool (`pi.registerTool(...)`) so unrelated prompts pay **0 extra tokens** and preserve prompt prefix cache hits, while fetched output lands in a normal `tool_result` (prunable by `:shake` & `:compact`):
+Implemented via `src/next/scrollback.ts`, `src/term-context-ext.ts` (`terminal_scrollback` tool via `pi.registerTool(...)`), `src/runner.ts`, `src/daemon/`, and ZLE pipe rewriting in `omp-zsh.plugin.zsh`:
 
-- **Backends:** `tmux` (`tmux capture-pane -p -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output`, paired with existing OSC 133 markers), `wezterm` (`wezterm cli get-text`), optional macOS `iTerm2`.
-- **Hygiene:** Strip ANSI & alternate-screen frames (`\e[?1049h`..`\e[?1049l`), scrub secrets, cap lines/bytes (default 120 lines / 16 KiB).
-- **Pipe Fallback for Non-API Terminals:** Support `cmd 2>&1 | : fix this` alongside existing `:run`/`:!`.
-
+- **Backends:** `tmux` (`tmux capture-pane -p -J -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output|all`, paired with existing OSC 133 markers), `wezterm` (`wezterm cli get-text`), optional macOS `iTerm2`.
+- **Hygiene:** Strip ANSI & alternate-screen frames (`\e[?1049h`..`\e[?1049l`), collapse `\r` progress overwrites, scrub secrets in-place, cap tail lines/bytes (default 120 lines / 16 KiB; configurable via `:settings` / `OMP_ZSH_SCROLLBACK*`), and preview via `:ctx scrollback [lines]`.
+- **Pipe Fallback for Non-API Terminals:** Supports `cmd 2>&1 | : fix this` (and `|&`, `| :1`, `| :0`, `| :ask`, …) via ZLE rewrite without shadowing Zsh's `:` builtin.
 ### 2.7 Autocomplete, Next-Prompt Suggestion & 2-Tier Intent Detection (`next`)
 
 - **Word Autocomplete (`predict_word`):** Upstream `crates/predict` (`ngram` sub-ms default, opt-in `SmolLM2-135M` Q8_0 GGUF ~10–16 ms, macOS `apple`) exposed via RPC `predict_word` / `predict_word_feedback`. Render as ZLE ghost text (`POSTDISPLAY` + async `zle -F` fd) scoped to `: ` / `:>` / `:;` so `zsh-autosuggestions` keeps normal shell commands. Needs warm `omp-zshd` or RPC sidecar for <20 ms keystroke latency.

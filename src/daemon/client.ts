@@ -1235,6 +1235,22 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   }
 }
 
+const SCROLLBACK_ENV_KEYS = [
+  "OMP_ZSH_SCROLLBACK",
+  "OMP_ZSH_SCROLLBACK_BACKEND",
+  "OMP_ZSH_SCROLLBACK_MAX_LINES",
+  "OMP_ZSH_SCROLLBACK_MAX_BYTES",
+  "TMUX",
+  "TMUX_PANE",
+  "ZELLIJ",
+  "ZELLIJ_SESSION_NAME",
+  "KITTY_WINDOW_ID",
+  "KITTY_LISTEN_ON",
+  "WEZTERM_PANE",
+  "ITERM_SESSION_ID",
+  "TERM_PROGRAM",
+] as const;
+
 function collectTermContextEnv(env: Record<string, string | undefined> = process.env): Record<string, string> | undefined {
   if (!env[ENV_TERM_COMMANDS]) return undefined;
   const out: Record<string, string> = {};
@@ -1242,6 +1258,18 @@ function collectTermContextEnv(env: Record<string, string | undefined> = process
     if (env[k] !== undefined) out[k] = env[k]!;
   }
   return out;
+}
+
+function collectScrollbackEnv(env: Record<string, string | undefined> = process.env): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const k of SCROLLBACK_ENV_KEYS) {
+    if (env[k] !== undefined) {
+      out[k] = env[k]!;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
 }
 
 async function cmdSubmit(argv: string[]): Promise<number> {
@@ -1303,6 +1331,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
   if (!prompt.trim()) return 0;
 
   spawnOpts.termContextEnv = collectTermContextEnv();
+  spawnOpts.scrollbackEnv = collectScrollbackEnv();
   const sock = await ensureDaemonRunning(shellPid, {
     cwd: spawnOpts.cwd,
     socketPath: socketPath || undefined,
