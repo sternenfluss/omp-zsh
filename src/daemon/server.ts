@@ -155,6 +155,7 @@ export class OmpZshDaemon {
   private currentSpawnTier: string | undefined;
   private ompDecoder = new RpcFrameDecoder();
   private readonly pendingRpcCalls = new Map<string, PendingRpcCall>();
+  private readonly pendingPromptAcks = new Set<string>();
 
   private activePromptId: string | undefined;
   private promptResultSeen = false;
@@ -517,18 +518,18 @@ export class OmpZshDaemon {
           if (req.images && req.images.length > 0) {
             cmd.images = req.images;
           }
-          const resp = await this.sendRpcAndWait(cmd, 15000);
-          if (resp.success === false) {
-            const msg = typeof resp.error === "string" && resp.error ? resp.error : "Prompt failed";
+          // Dispatch asynchronously instead of waiting on a bounded RPC ACK timeout:
+          // omp v19.4.1+ parks `prompt` in `#waitOutAgentStartedRuns()` while an
+          // autonomous IRC/background turn finishes, which can exceed 15s.
+          this.pendingPromptAcks.add(promptId);
+          if (!this.sendOmpFrame(cmd)) {
+            this.pendingPromptAcks.delete(promptId);
+            const msg = "Failed to send prompt to omp process";
             this.finishTurn(promptId, "error", msg, true);
             replyErr(msg);
             return;
           }
-          const data = resp.data as Record<string, unknown> | undefined;
-          if (data && data.agentInvoked === false) {
-            this.finishTurn(promptId, "completed", undefined, true);
-          }
-          replyOk({ promptId, agentInvoked: data?.agentInvoked !== false });
+          replyOk({ promptId, agentInvoked: true });
           return;
         }
 
@@ -645,9 +646,12 @@ export class OmpZshDaemon {
             message: req.message,
           };
           if (req.images && req.images.length > 0) cmd.images = req.images;
-          const resp = await this.sendRpcAndWait(cmd, 15000);
-          if (resp.success === false) {
-            replyErr(typeof resp.error === "string" ? resp.error : "abort_and_prompt failed");
+          this.pendingPromptAcks.add(promptId);
+          if (!this.sendOmpFrame(cmd)) {
+            this.pendingPromptAcks.delete(promptId);
+            const msg = "Failed to send abort_and_prompt to omp process";
+            this.finishTurn(promptId, "error", msg, true);
+            replyErr(msg);
             return;
           }
           replyOk({ promptId });
@@ -847,15 +851,18 @@ export class OmpZshDaemon {
     return `${prefix}-${++this.rpcSeq}`;
   }
 
-  private sendOmpFrame(frame: Record<string, unknown>): void {
-    if (!this.ompProc || this.ompStdinClosed) return;
+  private sendOmpFrame(frame: Record<string, unknown>): boolean {
+    if (!this.ompProc || this.ompStdinClosed) return false;
     try {
       const stdin = this.ompProc.stdin;
       if (stdin && typeof stdin !== "number") {
         stdin.write(`${JSON.stringify(frame)}\n`);
+        return true;
       }
+      return false;
     } catch {
       this.ompStdinClosed = true;
+      return false;
     }
   }
 
@@ -997,6 +1004,7 @@ export class OmpZshDaemon {
       pending.reject(new Error("omp RPC process stopped"));
       this.pendingRpcCalls.delete(id);
     }
+    this.pendingPromptAcks.clear();
     const cancelledIds = this.uiBroker.clearAll();
     if (cancelledIds.length > 0) {
       this.state.setPendingApprovals([]);
@@ -1055,6 +1063,7 @@ export class OmpZshDaemon {
       pending.reject(new Error(`omp --mode rpc exited (code ${exitCode})`));
       this.pendingRpcCalls.delete(id);
     }
+    this.pendingPromptAcks.clear();
 
     const cancelledIds = this.uiBroker.clearAll();
     if (cancelledIds.length > 0) {
@@ -1213,6 +1222,20 @@ export class OmpZshDaemon {
         this.pendingRpcCalls.delete(frame.id);
         pending.resolve(frame);
       }
+      if (this.pendingPromptAcks.delete(frame.id)) {
+        if (frame.success === false) {
+          const msg = typeof frame.error === "string" && frame.error ? frame.error : "Prompt failed";
+          if (this.activePromptId === frame.id) {
+            this.finishTurn(frame.id, "error", msg, true);
+          }
+          return;
+        }
+        const data = frame.data as Record<string, unknown> | undefined;
+        if (data && data.agentInvoked === false && this.activePromptId === frame.id) {
+          this.finishTurn(frame.id, "completed", undefined, true);
+        }
+        return;
+      }
     }
 
     // Intercept interactive extension_ui_request into UiBroker
@@ -1251,6 +1274,7 @@ export class OmpZshDaemon {
       return;
     }
 
+    const wasRunning = this.state.getSnapshot().status === "running";
     const projection = this.state.applyRpcFrame(frame);
 
     // Record streamable frames in replay buffer for late-attaching :watch / HUD clients
@@ -1274,8 +1298,12 @@ export class OmpZshDaemon {
 
     if (type === "prompt_result") {
       const promptId = typeof frame.id === "string" ? frame.id : this.activePromptId;
-      if (!this.activePromptId || !promptId || promptId === this.activePromptId) {
+      const matchesActive = this.activePromptId
+        ? !promptId || promptId === this.activePromptId
+        : wasRunning;
+      if (matchesActive) {
         this.promptResultSeen = true;
+        if (promptId) this.pendingPromptAcks.delete(promptId);
         const status: "completed" | "aborted" | "error" =
           frame.status === "aborted" ? "aborted" : frame.status === "error" ? "error" : "completed";
         const errMsg = status === "error" ? extractPromptResultError(frame.error) : undefined;
@@ -1288,7 +1316,9 @@ export class OmpZshDaemon {
     }
 
     if (type === "session_settled") {
-      if (this.promptResultSeen || this.state.getSnapshot().status === "running") {
+      // Ignore a stale `session_settled` from a prior autonomous turn while an explicit
+      // client prompt (`activePromptId`) has not yet received its own `prompt_result`.
+      if (this.promptResultSeen || (wasRunning && !this.activePromptId)) {
         void this.refreshStateFromOmp().finally(() => {
           this.finishTurn(this.activePromptId, "completed", undefined, true);
         });

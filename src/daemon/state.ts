@@ -221,7 +221,7 @@ export class DaemonStateStore {
   private streamPartialLine = "";
   private thinkingBuf = "";
   private replayEvents: Array<Record<string, unknown>> = [];
-
+  private promptResultSeen = false;
   constructor(opts: { daemonPid: number; shellPid: number; cwd: string }) {
     this.snapshot = {
       daemonPid: opts.daemonPid,
@@ -285,11 +285,13 @@ export class DaemonStateStore {
     if (status === "running") {
       this.snapshot.turnStartedAt = Date.now();
       this.snapshot.activePromptId = activePromptId;
+      this.promptResultSeen = false;
       this.snapshot.activityLabel = "Working...";
       this.snapshot.activityItalic = false;
     } else {
       this.snapshot.turnStartedAt = undefined;
       this.snapshot.activePromptId = undefined;
+      this.promptResultSeen = false;
       this.snapshot.activityLabel = status === "tui_lease" ? "Handed off to :tui" : "Idle";
       this.snapshot.activityItalic = false;
     }
@@ -759,6 +761,11 @@ export class DaemonStateStore {
     }
 
     if (type === "prompt_result") {
+      const promptId = typeof frame.id === "string" ? frame.id : undefined;
+      if (this.snapshot.activePromptId && promptId && promptId !== this.snapshot.activePromptId) {
+        return result;
+      }
+      this.promptResultSeen = true;
       if (this.streamPartialLine) {
         this.snapshot.streamTail.push(this.streamPartialLine);
         this.streamPartialLine = "";
@@ -773,7 +780,10 @@ export class DaemonStateStore {
     }
 
     if (type === "session_settled") {
-      if (this.snapshot.status === "running") {
+      if (
+        this.snapshot.status === "running" &&
+        (!this.snapshot.activePromptId || this.promptResultSeen)
+      ) {
         this.setStatus("idle");
         result.changed = true;
         result.statusFileDirty = true;

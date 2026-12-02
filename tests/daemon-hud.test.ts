@@ -97,8 +97,54 @@ rl.on("line", (line) => {
   }
   if (cmd.type === "prompt") {
     activePromptId = cmd.id;
-    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
 
+    if (cmd.message === "delayed-ack") {
+      // Simulate omp v19.4.1 parking prompt in #waitOutAgentStartedRuns() while a prior
+      // autonomous turn emits session_settled, then later ACKing and running the prompt.
+      emit({ type: "session_settled" });
+      pendingPromptTimer = setTimeout(() => {
+        const pid = activePromptId;
+        emit({ id: pid, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Delayed ACK completed" } });
+        activePromptId = null;
+        emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "completed", sessionSettled: true });
+      }, 150);
+      return;
+    }
+
+    if (cmd.message === "reject-prompt") {
+      const pid = activePromptId;
+      activePromptId = null;
+      setTimeout(() => {
+        emit({ id: pid, type: "response", command: "prompt", success: false, error: "Rejected asynchronously" });
+        emit({ type: "prompt_result", id: pid, agentInvoked: false, status: "error", sessionSettled: true });
+      }, 30);
+      return;
+    }
+
+    if (cmd.message === "local-command") {
+      const pid = activePromptId;
+      activePromptId = null;
+      emit({ type: "command_output", text: "Local command output" });
+      emit({ id: pid, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+      return;
+    }
+
+    if (cmd.message === "trigger-autonomous") {
+      const pid = activePromptId;
+      activePromptId = null;
+      emit({ id: pid, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+      emit({ type: "prompt_result", id: pid, agentInvoked: true, status: "completed", sessionSettled: true });
+      setTimeout(() => {
+        emit({ type: "agent_start" });
+        setTimeout(() => {
+          emit({ type: "session_settled" });
+        }, 80);
+      }, 80);
+      return;
+    }
+
+    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
     if (cmd.message === "trigger-approval") {
       pendingUiId = "ui-req-1";
       emit({
@@ -748,5 +794,123 @@ done
     expect(narrowPlain.length).toBeLessThanOrEqual(43);
     expect(narrowPlain).toContain("☐ 1/3");
     expect(narrowPlain).toContain("Alt-B · Alt-I");
+  });
+
+  test("hardens async prompt ACK against omp v19.4.1 #waitOutAgentStartedRuns(), stale session_settled, async rejection, local commands & autonomous turns", async () => {
+    // 1. Unit check: DaemonStateStore ignores stale session_settled while activePromptId awaits prompt_result
+    const store = new DaemonStateStore({ daemonPid: 100, shellPid: 99, cwd: "/repo" });
+    store.setStatus("running", "prompt-9");
+    store.applyRpcFrame({ type: "session_settled" });
+    expect(store.getSnapshot().status).toBe("running");
+    expect(store.getSnapshot().activePromptId).toBe("prompt-9");
+    // After prompt_result(sessionSettled:false), subsequent session_settled DOES return to idle
+    store.applyRpcFrame({ type: "prompt_result", id: "prompt-9", status: "completed", sessionSettled: false });
+    expect(store.getSnapshot().status).toBe("running");
+    store.applyRpcFrame({ type: "session_settled" });
+    expect(store.getSnapshot().status).toBe("idle");
+    // Autonomous turn (no activePromptId) transitions running -> idle on session_settled
+    store.applyRpcFrame({ type: "agent_start" });
+    expect(store.getSnapshot().status).toBe("running");
+    expect(store.getSnapshot().activePromptId).toBeUndefined();
+    store.applyRpcFrame({ type: "session_settled" });
+    expect(store.getSnapshot().status).toBe("idle");
+
+    // 2. End-to-end daemon check with mock omp
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-async-ack-"));
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "shell-test.sock");
+    const statusPath = join(dir, "shell-test.status");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      ompBin: binPath,
+      reapIntervalMs: 60000,
+    });
+    await daemon.start();
+    cleanups.push(async () => {
+      await daemon.shutdown("test_cleanup");
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const conn = await DaemonConnection.connect(socketPath, 3000);
+    cleanups.push(() => conn.close());
+    await conn.request({ type: "subscribe", role: "attach" });
+
+    const waitForFrame = (
+      predicate: (frame: Record<string, unknown>) => boolean,
+      timeoutMs = 5000,
+    ): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          unsub();
+          reject(new Error("Timed out waiting for expected daemon frame"));
+        }, timeoutMs);
+        const unsub = conn.onFrame((f) => {
+          const rec = f as unknown as Record<string, unknown>;
+          if (predicate(rec)) {
+            clearTimeout(timer);
+            unsub();
+            resolve(rec);
+          }
+        });
+      });
+
+    // 2a. Delayed ACK + stale session_settled from prior autonomous turn must NOT fail or finish early
+    const streamedChunks: string[] = [];
+    const unsubDelta = conn.onFrame((f) => {
+      if (f.type === "rpc_event" && f.event.type === "message_update") {
+        const ev = f.event.assistantMessageEvent as Record<string, unknown> | undefined;
+        if (ev?.type === "text_delta" && typeof ev.delta === "string") streamedChunks.push(ev.delta);
+      }
+    });
+    const waitDelayedEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const subDelayed = await conn.request({ type: "submit", prompt: "delayed-ack", spawn: { cwd: dir } });
+    expect(subDelayed.ok).toBe(true);
+    const delayedEnd = await waitDelayedEnd;
+    unsubDelta();
+    expect(delayedEnd.status).toBe("completed");
+    expect(streamedChunks.join("")).toContain("Delayed ACK completed");
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+
+    // 2b. Async prompt rejection finishes turn once with status="error" (no duplicate turn_ended on late prompt_result)
+    const rejectEnds: Array<Record<string, unknown>> = [];
+    const unsubRej = conn.onFrame((f) => {
+      if (f.type === "turn_ended") rejectEnds.push(f as unknown as Record<string, unknown>);
+    });
+    const waitRejEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const subRej = await conn.request({ type: "submit", prompt: "reject-prompt", spawn: { cwd: dir } });
+    expect(subRej.ok).toBe(true);
+    const rejEnd = await waitRejEnd;
+    await new Promise((r) => setTimeout(r, 80));
+    unsubRej();
+    expect(rejEnd.status).toBe("error");
+    expect(rejEnd.error).toBe("Rejected asynchronously");
+    expect(rejectEnds).toHaveLength(1);
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+
+    // 2c. Local command (agentInvoked:false) completes cleanly via async response handler
+    const waitLocalEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const subLocal = await conn.request({ type: "submit", prompt: "local-command", spawn: { cwd: dir } });
+    expect(subLocal.ok).toBe(true);
+    const localEnd = await waitLocalEnd;
+    expect(localEnd.status).toBe("completed");
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+
+    // 2d. Autonomous turn starting while idle transitions running -> idle and emits turn_ended
+    const waitFirstEnd = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true);
+    const subAuto = await conn.request({ type: "submit", prompt: "trigger-autonomous", spawn: { cwd: dir } });
+    expect(subAuto.ok).toBe(true);
+    await waitFirstEnd;
+    const waitAutoRunning = waitForFrame((f) => {
+      if (f.type !== "state_update") return false;
+      const snap = f.snapshot as DaemonSnapshot | undefined;
+      return snap?.status === "running";
+    });
+    const waitAutoDone = waitForFrame((f) => f.type === "turn_ended" && f.sessionSettled === true && !f.promptId);
+    await waitAutoRunning;
+    await waitAutoDone;
+    expect(daemon.state.getSnapshot().status).toBe("idle");
   });
 });
