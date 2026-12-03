@@ -209,8 +209,8 @@ git_fetch_ref() {
   repo_dir="$1"
   remote="$2"
   ref="$3"
-  git -C "$repo_dir" fetch --depth 1 "$remote" "refs/heads/${ref}:refs/remotes/${remote}/${ref}" 2>/dev/null \
-    || git -C "$repo_dir" fetch --depth 1 "$remote" "refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
+  git -C "$repo_dir" fetch --depth 1 "$remote" "+refs/heads/${ref}:refs/remotes/${remote}/${ref}" 2>/dev/null \
+    || git -C "$repo_dir" fetch --depth 1 "$remote" "+refs/tags/${ref}:refs/tags/${ref}" 2>/dev/null \
     || git -C "$repo_dir" fetch --depth 1 "$remote" "$ref" 2>/dev/null
 }
 
@@ -395,12 +395,13 @@ cmd_update() {
       [ -n "$new_ver" ] || new_ver="$old_ver"
     fi
     need_branch_switch=0
-    if [ -n "$target_ref" ] && [ "$remote" = "origin" ] \
-      && git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/${target_ref}" \
-      && [ "$cur_branch" != "$target_ref" ]; then
-      need_branch_switch=1
+    remote_branch_sha=""
+    if [ -n "$target_ref" ] && [ "$remote" = "origin" ]; then
+      remote_branch_sha=$(git -C "$ROOT_DIR" rev-parse --verify --quiet "refs/remotes/origin/${target_ref}" 2>/dev/null || true)
+      if [ "$remote_branch_sha" = "$new_full" ] && [ "$cur_branch" != "$target_ref" ]; then
+        need_branch_switch=1
+      fi
     fi
-
     if [ "$old_full" = "$new_full" ] && [ "$need_branch_switch" -eq 0 ]; then
       printf 'omp-zsh is already up to date (%s @ %s).\n' "$old_ver" "$old_sha"
       return 0
@@ -413,8 +414,8 @@ cmd_update() {
     fi
 
     if [ -n "$target_ref" ]; then
-      if [ "$remote" = "origin" ] && git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/${target_ref}"; then
-        git -C "$ROOT_DIR" checkout -q -B "$target_ref" "refs/remotes/origin/${target_ref}"
+      if [ "$remote" = "origin" ] && [ "$remote_branch_sha" = "$new_full" ]; then
+        git -C "$ROOT_DIR" checkout -q -B "$target_ref" FETCH_HEAD
         git -C "$ROOT_DIR" branch --set-upstream-to="origin/${target_ref}" "$target_ref" >/dev/null 2>&1 || true
       else
         git -C "$ROOT_DIR" checkout -q --detach FETCH_HEAD

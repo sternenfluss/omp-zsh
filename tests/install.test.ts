@@ -252,4 +252,64 @@ describe("install.sh, bin/omp-zsh & uninstall.sh: next channel and side-by-side 
     expect(runCmd("git", ["-C", mainDir, "symbolic-ref", "--short", "HEAD"], env).stdout.trim()).toBe("master");
     expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe("1.0.3");
   });
+
+  test("omp-zsh update --next advances HEAD on shallow clone when remote v2-next moves ahead by multiple commits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-update-next-shallow-"));
+    dirs.push(dir);
+    const { remoteDir, seedDir } = setupRemoteFixture(dir);
+
+    const fakeHome = join(dir, "home");
+    const xdgData = join(fakeHome, ".local", "share");
+    const binDir = join(fakeHome, ".local", "bin");
+    mkdirSync(fakeHome, { recursive: true });
+
+    const env = {
+      ...process.env,
+      HOME: fakeHome,
+      ZDOTDIR: fakeHome,
+      XDG_DATA_HOME: xdgData,
+      OMP_ZSH_BIN_DIR: binDir,
+      OMP_ZSH_REPO: remoteDir,
+    };
+
+    // Fresh shallow install on v2-next
+    const installNext = spawnSync("sh", ["-s", "--", "--next", "--repo", remoteDir, "--no-zshrc", "--no-starship"], {
+      input: readFileSync(INSTALL_SH, "utf8"),
+      env: env as NodeJS.ProcessEnv,
+      encoding: "utf8",
+    });
+    expect(installNext.status).toBe(0);
+    const installDir = join(xdgData, "omp-zsh");
+    const cli = join(binDir, "omp-zsh");
+    const oldSha = runCmd("git", ["-C", installDir, "rev-parse", "--short", "HEAD"], env).stdout.trim();
+    expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe(`next(${oldSha})`);
+
+    // Push 2 new commits to v2-next so a --depth 1 fetch has no shared ancestor with oldSha
+    const gitEnv = {
+      ...env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    };
+    expect(runCmd("git", ["-C", seedDir, "checkout", "v2-next"], gitEnv).status).toBe(0);
+    writeFileSync(join(seedDir, "omp-zsh.plugin.zsh"), "# next-m1\n# commit-1\n", "utf8");
+    expect(runCmd("git", ["-C", seedDir, "add", "."], gitEnv).status).toBe(0);
+    expect(runCmd("git", ["-C", seedDir, "commit", "-m", "chore: next commit 1"], gitEnv).status).toBe(0);
+    writeFileSync(join(seedDir, "omp-zsh.plugin.zsh"), "# next-m1\n# commit-2\n", "utf8");
+    expect(runCmd("git", ["-C", seedDir, "add", "."], gitEnv).status).toBe(0);
+    expect(runCmd("git", ["-C", seedDir, "commit", "-m", "chore: next commit 2"], gitEnv).status).toBe(0);
+    expect(runCmd("git", ["-C", seedDir, "push", "origin", "v2-next"], gitEnv).status).toBe(0);
+    const expectedNewSha = runCmd("git", ["-C", seedDir, "rev-parse", "--short", "HEAD"], gitEnv).stdout.trim();
+    expect(expectedNewSha).not.toBe(oldSha);
+
+    // Run `omp-zsh update --next`
+    const upd = runCmd(cli, ["update", "--next"], env);
+    expect(upd.status).toBe(0);
+    expect(upd.stdout).toContain(`Updated omp-zsh: next(${oldSha}) (${oldSha}) -> next(${expectedNewSha}) (${expectedNewSha})`);
+    expect(runCmd("git", ["-C", installDir, "rev-parse", "--short", "HEAD"], env).stdout.trim()).toBe(expectedNewSha);
+    expect(runCmd("git", ["-C", installDir, "symbolic-ref", "--short", "HEAD"], env).stdout.trim()).toBe("v2-next");
+    expect(runCmd(cli, ["--version"], env).stdout.trim()).toBe(`next(${expectedNewSha})`);
+    expect(readFileSync(join(installDir, "omp-zsh.plugin.zsh"), "utf8")).toContain("# commit-2");
+  });
 });
