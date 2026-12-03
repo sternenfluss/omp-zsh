@@ -1046,6 +1046,7 @@ _omp_zsh_apply_session_state() {
       else
         _omp_zsh_dim "Handed off to ${short_id} (${OMP_ZSH_MODEL:-default})"
       fi
+      _omp_zsh_daemon_sync_session_if_running
       ;;
     branch_fork)
       _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
