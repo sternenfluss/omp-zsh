@@ -10,6 +10,13 @@ import {
   type RpcExtensionUIRequest,
 } from "../rpc-ui.ts";
 import { extractSessionIdFromFile, findSessionFile, readSessionModel } from "../session.ts";
+import {
+  computeRetryDelayMs,
+  formatRetryDuration,
+  isRetryableError,
+  parseRetryAfterMs,
+  resolveRetryPolicy,
+} from "../retry.ts";
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
@@ -184,6 +191,14 @@ export class OmpZshDaemon {
   private activePromptId: string | undefined;
   private promptResultSeen = false;
   private leaseHeldByTui = false;
+  private lastAssistantErrorMessage: string | undefined;
+  private activeTurnPromptText: string | undefined;
+  private activeTurnImages: Array<{ type: "image"; mimeType: string; data: string }> | undefined;
+  private activeTurnSpawnOpts: OmpSpawnOptions | undefined;
+  private retryAttempt = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryTickTimer: ReturnType<typeof setInterval> | undefined;
+  private retryActive = false;
   private shuttingDown = false;
   private reapTimer: ReturnType<typeof setInterval> | undefined;
   private stateBroadcastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -262,6 +277,7 @@ export class OmpZshDaemon {
       clearTimeout(this.stateBroadcastTimer);
       this.stateBroadcastTimer = undefined;
     }
+    this.cancelPendingRetry();
 
     this.broadcast({ type: "daemon_shutdown", reason });
 
@@ -485,12 +501,14 @@ export class OmpZshDaemon {
 
         case "release_lease": {
           if (this.state.getSnapshot().status === "running" && !req.force) {
-            replyErr("A turn is still running in omp-zshd. Run :abort or wait for it to finish before opening :tui.", "busy");
+            replyErr("A turn is still running in omp-zshd. Run :abort or wait for it to finish before releasing the session lease.", "busy");
             return;
           }
           if (this.state.getSnapshot().status === "running" && req.force) {
+            this.cancelPendingRetry();
             this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
           }
+          this.cancelPendingRetry();
           await this.stopOmpChild();
           this.leaseHeldByTui = true;
           this.state.setStatus("tui_lease");
@@ -503,7 +521,9 @@ export class OmpZshDaemon {
         case "acquire_lease": {
           this.leaseHeldByTui = false;
           const prevId = this.state.getSnapshot().sessionId;
-          if (req.sessionId && req.sessionId !== prevId) {
+          if (req.sessionId === "") {
+            this.state.resetForNewSession(req.cwd);
+          } else if (req.sessionId && req.sessionId !== prevId) {
             this.state.resetForNewSession(req.cwd);
           }
           this.state.setSessionMeta({
@@ -528,6 +548,7 @@ export class OmpZshDaemon {
             replyErr("A turn is already running. Use steer or follow_up.", "busy");
             return;
           }
+          this.cancelPendingRetry();
           const spawnOpts: OmpSpawnOptions = {
             cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
             ...req.spawn,
@@ -536,6 +557,11 @@ export class OmpZshDaemon {
           const promptId = this.nextRpcId("prompt");
           this.activePromptId = promptId;
           this.promptResultSeen = false;
+          this.lastAssistantErrorMessage = undefined;
+          this.activeTurnPromptText = req.prompt;
+          this.activeTurnImages = req.images;
+          this.activeTurnSpawnOpts = spawnOpts;
+          this.retryAttempt = 0;
           this.state.clearReplayForNewTurn();
           this.state.setStatus("running", promptId);
           this.writeStatusFile();
@@ -551,7 +577,6 @@ export class OmpZshDaemon {
           if (req.images && req.images.length > 0) {
             cmd.images = req.images;
           }
-          // Dispatch asynchronously instead of waiting on a bounded RPC ACK timeout:
           // omp v19.4.1+ parks `prompt` in `#waitOutAgentStartedRuns()` while an
           // autonomous IRC/background turn finishes, which can exceed 15s.
           this.pendingPromptAcks.add(promptId);
@@ -654,6 +679,13 @@ export class OmpZshDaemon {
         }
 
         case "abort": {
+          if (this.retryActive) {
+            const pid = this.activePromptId;
+            this.cancelPendingRetry();
+            this.finishTurn(pid, "aborted", undefined, true);
+            replyOk({ aborted: true });
+            return;
+          }
           if (!this.ompProc || this.ompStdinClosed) {
             replyOk({ aborted: false });
             return;
@@ -662,7 +694,6 @@ export class OmpZshDaemon {
           replyOk({ aborted: true });
           return;
         }
-
         case "abort_and_prompt": {
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
@@ -1504,6 +1535,111 @@ export class OmpZshDaemon {
       // ignore transient state refresh timeout
     }
   }
+  private cancelPendingRetry(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.retryTickTimer) {
+      clearInterval(this.retryTickTimer);
+      this.retryTickTimer = undefined;
+    }
+    this.retryActive = false;
+  }
+
+  private scheduleTurnRetry(promptId: string | undefined, errObj: unknown, errMsg: string | undefined): boolean {
+    const policy = resolveRetryPolicy(this.env);
+    if (!policy.enabled || this.retryAttempt >= policy.maxAttempts || this.shuttingDown || this.leaseHeldByTui) {
+      return false;
+    }
+    const combinedMsg = errMsg || this.lastAssistantErrorMessage;
+    if (!isRetryableError({ error: errObj, message: combinedMsg })) {
+      return false;
+    }
+    const retryAfterMs = parseRetryAfterMs({ error: errObj, message: combinedMsg });
+    const delayMs = computeRetryDelayMs(this.retryAttempt, policy, { retryAfterMs });
+    this.retryAttempt++;
+    this.retryActive = true;
+    if (promptId) this.activePromptId = promptId;
+    if (this.state.getSnapshot().status !== "running") {
+      this.state.setStatus("running", this.activePromptId);
+      this.writeStatusFile();
+    }
+    const attemptLabel = `${this.retryAttempt}/${policy.maxAttempts}`;
+    const deadline = Date.now() + delayMs;
+    const emitCountdown = (remainingMs: number) => {
+      const label = `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} (Ctrl-C to cancel)...`;
+      this.state.setActivity(label, true);
+      this.scheduleStateBroadcast(true);
+    };
+
+    const notice = `Transient error — retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C / :abort to cancel)…`;
+    const notifyFrame: Record<string, unknown> = {
+      type: "extension_ui_request",
+      method: "notify",
+      notifyType: "warning",
+      message: notice,
+    };
+    this.state.applyRpcFrame(notifyFrame);
+    this.broadcast({ type: "rpc_event", event: notifyFrame });
+    emitCountdown(delayMs);
+
+    if (delayMs > 1_000) {
+      this.retryTickTimer = setInterval(() => {
+        const rem = deadline - Date.now();
+        if (rem <= 0) return;
+        emitCountdown(rem);
+      }, 1_000);
+    }
+
+    this.retryTimer = setTimeout(() => {
+      this.cancelPendingRetry();
+      if (this.shuttingDown || this.leaseHeldByTui || this.state.getSnapshot().status !== "running") {
+        return;
+      }
+      void this.dispatchRetryAttempt(promptId);
+    }, delayMs);
+    return true;
+  }
+
+  private async dispatchRetryAttempt(promptId: string | undefined): Promise<void> {
+    const pid = promptId || this.activePromptId || this.nextRpcId("prompt");
+    this.activePromptId = pid;
+    this.promptResultSeen = false;
+    this.lastAssistantErrorMessage = undefined;
+    this.state.setActivity("Retrying turn...", false);
+    this.scheduleStateBroadcast(true);
+
+    try {
+      if (!this.ompProc || this.ompStdinClosed) {
+        const spawnOpts: OmpSpawnOptions = {
+          ...(this.activeTurnSpawnOpts || {}),
+          cwd: this.activeTurnSpawnOpts?.cwd || this.state.getSnapshot().cwd,
+        };
+        await this.ensureOmpChild(spawnOpts);
+      }
+      const snap = this.state.getSnapshot();
+      const hasPersistedSession = Boolean(
+        snap.sessionId && (snap.sessionFile || findSessionFile(snap.sessionId)),
+      );
+      const cmd: Record<string, unknown> = {
+        id: pid,
+        type: "prompt",
+        message: hasPersistedSession ? "/retry" : this.activeTurnPromptText || "/retry",
+      };
+      if (!hasPersistedSession && this.activeTurnImages && this.activeTurnImages.length > 0) {
+        cmd.images = this.activeTurnImages;
+      }
+      this.pendingPromptAcks.add(pid);
+      if (!this.sendOmpFrame(cmd)) {
+        this.pendingPromptAcks.delete(pid);
+        this.finishTurn(pid, "error", "Failed to send retry prompt to omp process", true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.finishTurn(pid, "error", msg, true);
+    }
+  }
 
   private finishTurn(
     promptId: string | undefined,
@@ -1511,6 +1647,7 @@ export class OmpZshDaemon {
     error: string | undefined,
     sessionSettled: boolean,
   ): void {
+    this.cancelPendingRetry();
     const snap = this.state.getSnapshot();
     let sessionId = snap.sessionId;
     let sessionFile = snap.sessionFile;
@@ -1525,6 +1662,10 @@ export class OmpZshDaemon {
     if (sessionSettled && !this.leaseHeldByTui) {
       this.state.setStatus("idle");
       this.activePromptId = undefined;
+      this.retryAttempt = 0;
+      this.activeTurnPromptText = undefined;
+      this.activeTurnImages = undefined;
+      this.activeTurnSpawnOpts = undefined;
     }
     this.writeStatusFile();
     this.broadcast({
@@ -1569,6 +1710,9 @@ export class OmpZshDaemon {
         if (frame.success === false) {
           const msg = typeof frame.error === "string" && frame.error ? frame.error : "Prompt failed";
           if (this.activePromptId === frame.id) {
+            if (this.scheduleTurnRetry(frame.id, frame.error, msg)) {
+              return;
+            }
             this.finishTurn(frame.id, "error", msg, true);
           }
           return;
@@ -1639,6 +1783,13 @@ export class OmpZshDaemon {
       this.state.pushReplayEvent(frame);
     }
 
+    if (type === "message_end") {
+      const msg = frame.message as Record<string, unknown> | undefined;
+      if (msg && msg.role === "assistant" && msg.stopReason === "error" && typeof msg.errorMessage === "string") {
+        this.lastAssistantErrorMessage = msg.errorMessage;
+      }
+    }
+
     // Broadcast raw RPC event to subscribed clients (attach, watch, hud)
     if (type !== "response") {
       this.broadcast({ type: "rpc_event", event: frame });
@@ -1657,6 +1808,9 @@ export class OmpZshDaemon {
         const errMsg = status === "error" ? extractPromptResultError(frame.error) : undefined;
         const settled = frame.sessionSettled !== false;
         void this.refreshStateFromOmp().finally(() => {
+          if (status === "error" && this.scheduleTurnRetry(promptId, frame.error, errMsg)) {
+            return;
+          }
           this.finishTurn(promptId, status, errMsg, settled);
         });
       }

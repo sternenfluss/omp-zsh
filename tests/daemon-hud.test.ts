@@ -990,4 +990,183 @@ done
       await daemon.shutdown("test_end");
     }
   });
+
+  test("acquire_lease with empty sessionId clears daemon session state after :delete, and plugin wraps :delete/:handoff with lease handoff", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-lease-clear-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "shell.sock");
+    const statusPath = join(dir, "shell.status");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      ompBin: binPath,
+      reapIntervalMs: 0,
+    });
+    await daemon.start();
+    const conn = await DaemonConnection.connect(socketPath);
+    try {
+      await conn.request({
+        type: "sync_session",
+        sessionId: "sess-to-delete",
+        sessionFile: join(dir, "sess-to-delete.jsonl"),
+        cwd: dir,
+      });
+      expect(daemon.state.getSnapshot().sessionId).toBe("sess-to-delete");
+
+      const rel = await conn.request({ type: "release_lease" });
+      expect(rel.ok).toBe(true);
+      expect(daemon.state.getSnapshot().status).toBe("tui_lease");
+
+      // Simulate re-acquiring after active session was deleted (empty sessionId)
+      const acq = await conn.request({
+        type: "acquire_lease",
+        sessionId: "",
+        sessionFile: "",
+        cwd: dir,
+      });
+      expect(acq.ok).toBe(true);
+      expect(daemon.state.getSnapshot().status).toBe("idle");
+      expect(daemon.state.getSnapshot().sessionId).toBeUndefined();
+      expect(daemon.state.getSnapshot().sessionFile).toBeUndefined();
+    } finally {
+      conn.close();
+      await daemon.shutdown("test_end");
+    }
+
+    const pluginSrc = readFileSync(PLUGIN_FILE, "utf8");
+    expect(pluginSrc).toContain("_omp_zsh_daemon_with_lease_released()");
+    expect(pluginSrc).toContain('_omp_zsh_daemon_with_lease_released bun "$cli" session-delete');
+    expect(pluginSrc).toContain('_omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"');
+    expect(pluginSrc).toContain('_omp_zsh_daemon_with_lease_released bun "$cli" sessions-pick');
+    expect(pluginSrc).toContain('_omp_zsh_daemon_with_lease_released bun "$cli" session-clear');
+  });
+
+  test("daemon automatically retries transient 429 prompt_result with backoff and supports abort during wait", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-daemon-retry-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const promptsLog = join(dir, "prompts.log");
+    const mockOmp = join(dir, "mock-omp-retry.mjs");
+    writeFileSync(
+      mockOmp,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const logPath = ${JSON.stringify(promptsLog)};
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let count = 0;
+emit({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2] });
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "negotiate_protocol") {
+    emit({ id: cmd.id, type: "response", command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } });
+    return;
+  }
+  if (cmd.type === "set_subagent_subscription") {
+    emit({ id: cmd.id, type: "response", command: "set_subagent_subscription", success: true, data: { level: cmd.level } });
+    return;
+  }
+  if (cmd.type === "get_state") {
+    emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d-retry", isStreaming: false, isSettled: true } });
+    return;
+  }
+  if (cmd.type === "prompt") {
+    count++;
+    appendFileSync(logPath, cmd.message + "\\n");
+    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+    if (cmd.message === "abort-during-wait") {
+      emit({
+        type: "prompt_result",
+        id: cmd.id,
+        status: "error",
+        error: { message: "429 Too Many Requests (Retry-After: 60)", retryable: true },
+        sessionSettled: true,
+      });
+      return;
+    }
+    if (count === 1) {
+      emit({
+        type: "prompt_result",
+        id: cmd.id,
+        status: "error",
+        error: { message: "503 Service Unavailable", retryable: true },
+        sessionSettled: true,
+      });
+    } else {
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Daemon retry ok" } });
+      emit({ type: "prompt_result", id: cmd.id, status: "completed", sessionSettled: true });
+    }
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(mockOmp, 0o755);
+
+    const socketPath = join(dir, "shell.sock");
+    const statusPath = join(dir, "shell.status");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      ompBin: mockOmp,
+      reapIntervalMs: 0,
+      env: {
+        ...process.env,
+        OMP_ZSH_AUTO_RETRY: "1",
+        OMP_ZSH_RETRY_BASE_WAIT: "1",
+        OMP_ZSH_RETRY_MAX_WAIT: "60",
+        OMP_ZSH_RETRY_MAX_ATTEMPTS: "3",
+      },
+    });
+    await daemon.start();
+    const conn = await DaemonConnection.connect(socketPath);
+    try {
+      await conn.request({ type: "subscribe", role: "attach" });
+
+      // Case 1: transient 503 auto-retries and completes on attempt 2
+      const waitTurn = () =>
+        new Promise<{ status: string }>((resolve) => {
+          const unsub = conn.onFrame((f) => {
+            if (f.type === "turn_ended" && f.sessionSettled) {
+              unsub();
+              resolve({ status: f.status });
+            }
+          });
+        });
+      const t1 = waitTurn();
+      const r1 = await conn.request({ type: "submit", prompt: "hello", spawn: { cwd: dir } });
+      expect(r1.ok).toBe(true);
+      const ended1 = await t1;
+      expect(ended1.status).toBe("completed");
+      expect(readFileSync(promptsLog, "utf8").trim().split("\n")).toHaveLength(2);
+
+      // Case 2: abort cancels an active 60s retry backoff immediately
+      const waitRetryLabel = new Promise<void>((resolve) => {
+        const unsub = conn.onFrame((f) => {
+          if (f.type === "state_update" && f.snapshot.activityLabel.startsWith("Retrying")) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      const t2 = waitTurn();
+      const r2 = await conn.request({ type: "submit", prompt: "abort-during-wait", spawn: { cwd: dir } });
+      expect(r2.ok).toBe(true);
+      await waitRetryLabel;
+      const abortRes = await conn.request({ type: "abort" });
+      expect(abortRes.ok).toBe(true);
+      const ended2 = await t2;
+      expect(ended2.status).toBe("aborted");
+      expect(daemon.state.getSnapshot().status).toBe("idle");
+    } finally {
+      conn.close();
+      await daemon.shutdown("test_end");
+    }
+  });
 });

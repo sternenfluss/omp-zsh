@@ -196,6 +196,10 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_APPROVAL_MODE` | unset | Override `tools.approvalMode` (`always-ask`, `always-ask-cached`, `write`, `yolo`) for inline `:` prompts |
 | `OMP_ZSH_ALLOW_HOME` | `0` | Set to `1` to pass `--allow-home` to `omp` |
 | `OMP_ZSH_TEST_CMD` / `OMP_ZSH_LINT_CMD` | unset | Override auto-detected project commands for `:test` and `:lint` |
+| `OMP_ZSH_AUTO_RETRY` | `1` | Automatically retry transient rate-limit (`429`), provider `5xx`/overloaded, and network errors with exponential backoff |
+| `OMP_ZSH_RETRY_BASE_WAIT` | `2` | Initial exponential backoff wait in seconds before the first retry |
+| `OMP_ZSH_RETRY_MAX_WAIT` | `1200` | Maximum exponential backoff wait cap in seconds (default: `1200` = 20 minutes); also clamps `Retry-After` headers |
+| `OMP_ZSH_RETRY_MAX_ATTEMPTS` | `12` | Maximum automatic retry attempts per turn on transient errors (`0` disables retries) |
 
 ### TUI & Shell Command Context
 | Variable | Default | Description |

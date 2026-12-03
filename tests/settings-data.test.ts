@@ -288,7 +288,7 @@ describe("shell preferences", () => {
     const { result } = await scenario("return (await settings.loadSettings(cwd)).filter(e => e.shell);", {
       env: { OMP_ZSH_SHOW_THINKING: "1", OMP_ZSH_TERM_MAX_COMMANDS: "8", OMP_ZSH_PROMPT_BADGE: "custom" },
     });
-    expect(result).toHaveLength(30);
+    expect(result).toHaveLength(34);
     expect(result.every((entry: SettingEntry) => entry.tab === "omp-zsh" && entry.key.startsWith("OMP_ZSH_"))).toBe(true);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_SHOW_THINKING")).toMatchObject({ value: true, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TERM_MAX_COMMANDS")).toMatchObject({ value: 8, defaultValue: 5 });
@@ -308,6 +308,10 @@ describe("shell preferences", () => {
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_NOTIFY")).toMatchObject({ value: false, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_WRITE_GUARD")).toMatchObject({ value: false, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_RULES_INJECTOR")).toMatchObject({ value: false, defaultValue: false });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_AUTO_RETRY")).toMatchObject({ value: true, defaultValue: true });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_RETRY_BASE_WAIT")).toMatchObject({ value: 2, defaultValue: 2 });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_RETRY_MAX_WAIT")).toMatchObject({ value: 1200, defaultValue: 1200 });
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_RETRY_MAX_ATTEMPTS")).toMatchObject({ value: 12, defaultValue: 12 });
   });
 
   test("normalizes booleans and integers, validates limits, and resets by unsetting", async () => {

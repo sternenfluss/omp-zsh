@@ -175,6 +175,10 @@ const SHELL_SETTINGS: ShellDefinition[] = [
   { name: "NOTIFY", type: "boolean", defaultValue: false, description: "Emit OSC 9/777 terminal notifications when approvals park or background loops/workers finish." },
   { name: "WRITE_GUARD", type: "boolean", defaultValue: false, description: "Block blind write tool overwrites of unread existing files during a session." },
   { name: "RULES_INJECTOR", type: "boolean", defaultValue: false, description: "Inject glob-matching .omp/rules/*.md and .claude/rules/*.md into agent turns." },
+  { name: "AUTO_RETRY", type: "boolean", defaultValue: true, description: "Automatically retry transient rate-limit, 5xx, and network errors with exponential backoff." },
+  { name: "RETRY_BASE_WAIT", type: "number", defaultValue: 2, minimum: 1, description: "Initial exponential backoff delay in seconds before the first retry." },
+  { name: "RETRY_MAX_WAIT", type: "number", defaultValue: 1200, minimum: 1, description: "Maximum exponential backoff delay cap in seconds (default: 1200s / 20m)." },
+  { name: "RETRY_MAX_ATTEMPTS", type: "number", defaultValue: 12, minimum: 0, description: "Maximum automatic retry attempts per turn on transient errors (0 disables retries)." },
 ];
 const shellChanges = new Map<string, string | null>();
 

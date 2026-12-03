@@ -159,6 +159,30 @@ _omp_zsh_daemon_sync_session_if_running() {
     --cwd "$PWD" >/dev/null 2>&1 || true
 }
 
+_omp_zsh_daemon_with_lease_released() {
+  local had_daemon=0 rc=0
+  if _omp_zsh_daemon_is_running; then
+    had_daemon=1
+    if ! bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" release-lease --shell-pid "$$"; then
+      return 1
+    fi
+  fi
+  {
+    "$@"
+    rc=$?
+  } always {
+    if (( had_daemon )); then
+      bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" acquire-lease \
+        --shell-pid "$$" \
+        --session "${OMP_ZSH_SESSION_ID:-}" \
+        --session-file "${OMP_ZSH_SESSION_FILE:-}" \
+        --model "${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-}}" \
+        --cwd "$PWD" >/dev/null 2>&1 || true
+    fi
+  }
+  return $rc
+}
+
 _omp_zsh_daemon_zshexit() {
   _omp_zsh_daemon_is_running || return 0
   bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" stop --shell-pid "$$" --quiet >/dev/null 2>&1 || true
@@ -934,7 +958,7 @@ _omp_zsh_toggle_prev_session() {
     if [[ -o interactive ]] && (( $+commands[fzf] )); then
       local state_file rc
       state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-      bun "${_OMP_ZSH_DIR}/src/cli.ts" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
+      _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/cli.ts" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
       rc=$?
       (( rc == 0 )) && _omp_zsh_apply_session_state "$state_file"
       rm -f "$state_file"
@@ -1137,6 +1161,7 @@ _omp_zsh_apply_session_state() {
       else
         _omp_zsh_dim "Deleted active session ${OMP_ZSH_DELETED_ID}. Next ':' starts a new session."
       fi
+      _omp_zsh_daemon_sync_session_if_running
       ;;
     deleted)
       if [[ "$OMP_ZSH_DELETED_COUNT" == <-> ]] && (( OMP_ZSH_DELETED_COUNT > 1 )); then
@@ -1153,6 +1178,7 @@ _omp_zsh_apply_session_state() {
       export OMP_ZSH_MODEL=""
       export OMP_ZSH_BTW_ID=""
       _omp_zsh_dim "Active session no longer exists on disk. Cleared shell session."
+      _omp_zsh_daemon_sync_session_if_running
       ;;
   esac
 }
@@ -1186,7 +1212,7 @@ _omp_zsh_run_delete() {
     del_args+=(-- "${query_parts[*]}")
   fi
 
-  bun "$cli" session-delete "${del_args[@]}"
+  _omp_zsh_daemon_with_lease_released bun "$cli" session-delete "${del_args[@]}"
   rc=$?
   if (( rc == 0 )); then
     _omp_zsh_apply_session_state "$state_file"
@@ -1776,7 +1802,7 @@ _omp_zsh_dispatch() {
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         if [[ -z "$arg" ]]; then
-          bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
+          _omp_zsh_daemon_with_lease_released bun "$cli" sessions-pick --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file"
         else
           bun "$cli" sessions-resolve --active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE" --state-file "$state_file" -- "$arg"
         fi
@@ -1822,7 +1848,7 @@ _omp_zsh_dispatch() {
         elif [[ -n "$arg" ]]; then
           pick_args+=(--query "$arg")
         fi
-        bun "$cli" sessions-pick "${pick_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "$cli" sessions-pick "${pick_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
@@ -1984,7 +2010,7 @@ _omp_zsh_dispatch() {
           local -a parsed_args=("${(Q)${(z)arg}[@]}")
           rpc_args+=(-- "${parsed_args[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
         return $?
         ;;
       handoff|ho)
@@ -1999,7 +2025,7 @@ _omp_zsh_dispatch() {
           local -a parsed_ho=("${(Q)${(z)arg}[@]}")
           ho_args+=(-- "${parsed_ho[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
@@ -2025,7 +2051,7 @@ _omp_zsh_dispatch() {
           local -a parsed_btw=(${=arg})
           btw_args+=(-- "${parsed_btw[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${btw_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${btw_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_btw_state "$state_file"
@@ -2040,7 +2066,7 @@ _omp_zsh_dispatch() {
           return 1
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fork --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fork --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
@@ -2067,7 +2093,7 @@ _omp_zsh_dispatch() {
           local -a parsed_tb=("${(Q)${(z)arg}[@]}")
           tb_args+=(-- "${parsed_tb[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tb_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tb_args[@]}"
         rc=$?
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
@@ -2108,11 +2134,12 @@ _omp_zsh_dispatch() {
           local -a _orch_flags=(ralph --cwd "$PWD" --state-file "$state_file")
           [[ -n "$OMP_ZSH_SESSION_ID" ]] && _orch_flags+=(--session "$OMP_ZSH_SESSION_ID")
           [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _orch_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_orch_flags[@]}" -- "${_rl_args[@]}"
+          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_orch_flags[@]}" -- "${_rl_args[@]}"
           rc=$?
           if [[ -s "$state_file" ]]; then
             source "$state_file"
             export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+            _omp_zsh_daemon_sync_session_if_running
           fi
           rm -f "$state_file"
           return $rc
@@ -2165,15 +2192,16 @@ _omp_zsh_dispatch() {
           local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
           local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
           local -x _OMP_ZSH_TERM_ACK_FILE="$goal_ack_file"
-          bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
+          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
           rc=$?
         else
-          bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
+          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
           rc=$?
         fi
         if [[ -s "$state_file" ]]; then
           source "$state_file"
           export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+          _omp_zsh_daemon_sync_session_if_running
         fi
         if [[ -n "$goal_ack_file" ]]; then
           _omp_zsh_term_apply_ack "$goal_ack_file" "$OMP_ZSH_SESSION_ID"
@@ -2186,7 +2214,7 @@ _omp_zsh_dispatch() {
         _omp_zsh_prune_stale_session || true
         local -a clr_args=(--active "$OMP_ZSH_SESSION_ID" --active-file "$OMP_ZSH_SESSION_FILE")
         [[ "$arg" == "-f" || "$arg" == "--force" ]] && clr_args+=(--force)
-        bun "$cli" session-clear "${clr_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "$cli" session-clear "${clr_args[@]}"
         return $?
         ;;
       copy|y)
@@ -2207,7 +2235,7 @@ _omp_zsh_dispatch() {
           rest_exp="${rest_exp#"${rest_exp%%[![:space:]]*}"}"
           local -a exp_rpc=(export-themes --session "$OMP_ZSH_SESSION_ID")
           [[ -n "$rest_exp" ]] && exp_rpc+=(-- "$rest_exp")
-          bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${exp_rpc[@]}"
+          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${exp_rpc[@]}"
           return $?
         fi
         if [[ -n "$arg" ]]; then
@@ -2900,7 +2928,7 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
           return 1
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" bash --session "$OMP_ZSH_SESSION_ID" -- "$arg"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" bash --session "$OMP_ZSH_SESSION_ID" -- "$arg"
         return $?
         ;;
       paste)
@@ -2934,7 +2962,7 @@ _omp_zsh_dispatch() {
         local -a tools_args=(tools)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && tools_args+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$arg" ]] && tools_args+=(-- "$arg")
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tools_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${tools_args[@]}"
         return $?
         ;;
       login)
@@ -3066,7 +3094,7 @@ _omp_zsh_dispatch() {
           local -a todo_parts=("${(Q)${(z)arg}[@]}")
           todo_args+=(-- "${todo_parts[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${todo_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${todo_args[@]}"
         return $?
         ;;
       mcp)
@@ -3074,7 +3102,7 @@ _omp_zsh_dispatch() {
         local -a mcp_args=(mcp)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && mcp_args+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$arg" ]] && mcp_args+=(-- "$arg")
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mcp_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mcp_args[@]}"
         return $?
         ;;
       ssh)
@@ -3108,7 +3136,7 @@ _omp_zsh_dispatch() {
         _omp_zsh_prune_stale_session || true
         local -a rp_args=(reload-plugins)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && rp_args+=(--session "$OMP_ZSH_SESSION_ID")
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rp_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rp_args[@]}"
         return $?
         ;;
       skills|skill|sk)
@@ -3147,7 +3175,7 @@ _omp_zsh_dispatch() {
         local -a mem_args=(memory)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && mem_args+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$arg" ]] && mem_args+=(-- "$arg")
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mem_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${mem_args[@]}"
         return $?
         ;;
       move|mv)
@@ -3193,7 +3221,7 @@ _omp_zsh_dispatch() {
         move_target="${move_target:A}"
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move.XXXXXX") || return 1
         rc=0
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" move --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$move_target" || rc=$?
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" move --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$move_target" || rc=$?
         if (( rc == 0 )) && [[ -s "$state_file" ]]; then
           local OMP_ZSH_MOVED_CWD=""
           source "$state_file"
@@ -3201,6 +3229,7 @@ _omp_zsh_dispatch() {
           if [[ -n "$OMP_ZSH_MOVED_CWD" && -d "$OMP_ZSH_MOVED_CWD" ]]; then
             builtin cd -- "$OMP_ZSH_MOVED_CWD" 2>/dev/null && _omp_zsh_dim "Changed directory to ${PWD}"
           fi
+          _omp_zsh_daemon_sync_session_if_running
         fi
         rm -f -- "$state_file"
         return $rc
@@ -3237,7 +3266,7 @@ _omp_zsh_dispatch() {
         _omp_zsh_prune_stale_session || true
         local -a fa_args=(forget-approvals)
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && fa_args+=(--session "$OMP_ZSH_SESSION_ID")
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${fa_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${fa_args[@]}"
         return $?
         ;;
       changelog|news)
@@ -3248,7 +3277,7 @@ _omp_zsh_dispatch() {
           local -a ch_parts=("${(Q)${(z)arg}[@]}")
           ch_args+=(-- "${ch_parts[@]}")
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ch_args[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ch_args[@]}"
         return $?
         ;;
       trace)
@@ -3257,7 +3286,7 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
           return 1
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" trace --session "$OMP_ZSH_SESSION_ID"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" trace --session "$OMP_ZSH_SESSION_ID"
         return $?
         ;;
       local)
@@ -3301,7 +3330,7 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "No active session in this shell. Start a session or :resume one first."
           return 1
         fi
-        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fresh --session "$OMP_ZSH_SESSION_ID"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" fresh --session "$OMP_ZSH_SESSION_ID"
         return $?
         ;;
       steer|st)
@@ -3432,7 +3461,7 @@ _omp_zsh_dispatch() {
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && _ue_flags+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$OMP_ZSH_SESSION_FILE" ]] && _ue_flags+=(--session-file "$OMP_ZSH_SESSION_FILE")
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _ue_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_ue_flags[@]}" -- "${_ue_pass[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_ue_flags[@]}" -- "${_ue_pass[@]}"
         rc=$?
         if [[ -s "$state_file" ]]; then
           source "$state_file"
@@ -3468,7 +3497,7 @@ _omp_zsh_dispatch() {
         local -a _rp_flags=(ralph --cwd "$PWD" --state-file "$state_file")
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && _rp_flags+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _rp_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_rp_flags[@]}" -- "${_rp_pass[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_rp_flags[@]}" -- "${_rp_pass[@]}"
         rc=$?
         if [[ -s "$state_file" ]]; then
           source "$state_file"
@@ -3486,7 +3515,7 @@ _omp_zsh_dispatch() {
         [[ -n "$OMP_ZSH_SESSION_ID" ]] && _bd_flags+=(--session "$OMP_ZSH_SESSION_ID")
         [[ -n "$OMP_ZSH_SESSION_FILE" ]] && _bd_flags+=(--session-file "$OMP_ZSH_SESSION_FILE")
         [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _bd_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_bd_flags[@]}" -- "${_bd_parts[@]}"
+        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_bd_flags[@]}" -- "${_bd_parts[@]}"
         rc=$?
         if [[ -s "$state_file" ]]; then
           source "$state_file"

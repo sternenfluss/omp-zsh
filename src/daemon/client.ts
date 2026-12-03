@@ -1117,6 +1117,9 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
 
     if (frame.type === "snapshot" || frame.type === "state_update") {
       updateTodoVisuals(frame.snapshot);
+      if (frame.snapshot.status === "running" && frame.snapshot.activityLabel.startsWith("Retrying")) {
+        spinner.update(frame.snapshot.activityLabel, frame.snapshot.activityItalic);
+      }
       return;
     }
     if (frame.type === "rpc_event") {

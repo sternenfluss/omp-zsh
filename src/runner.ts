@@ -17,6 +17,14 @@ import {
   readSessionModel,
   writeStateFile,
 } from "./session.ts";
+import {
+  computeRetryDelayMs,
+  formatRetryDuration,
+  isRetryableError,
+  parseRetryAfterMs,
+  resolveRetryPolicy,
+  sleepWithCountdown,
+} from "./retry.ts";
 import { ENV_TERM_COMMANDS } from "./term-context.ts";
 import { detectScrollbackBackend } from "./next/scrollback.ts";
 
@@ -286,39 +294,23 @@ function formatStateModel(data: Record<string, unknown>): string | undefined {
   return thinking && !base.includes(":") ? `${base}:${thinking}` : base;
 }
 
-async function run(): Promise<number> {
-  const args = parseArgs(process.argv.slice(2));
+interface SingleAttemptResult {
+  exitCode: number;
+  interrupted: boolean;
+  emittedText: boolean;
+  sessionId?: string;
+  sessionFile?: string;
+  model?: string;
+  errorObj?: unknown;
+  errorMessage?: string;
+  stderrText?: string;
+}
 
-  // Helper mode for `:resume <id-prefix>`
-  if (args.resolveSession) {
-    const file = findSessionFile(args.resolveSession);
-    if (!file) {
-      process.stderr.write(`${RED}Session not found: ${args.resolveSession}${RESET}\n`);
-      return 1;
-    }
-    const id = extractSessionIdFromFile(file);
-    const model = readSessionModel(file) || undefined;
-    if (args.stateFile && id) {
-      writeStateFile(args.stateFile, { sessionId: id, sessionFile: file, model });
-    }
-    return 0;
-  }
-
-  if (args.promptFile && !args.prompt) {
-    try {
-      args.prompt = readFileSync(args.promptFile, "utf8");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`${RED}Failed to read prompt file: ${msg}${RESET}\n`);
-      return 1;
-    }
-  }
-
-  if (!args.prompt.trim()) {
-    return 0;
-  }
-  const ompCmd = buildRunnerOmpCmd(args, process.env);
-
+async function runSingleAttempt(
+  args: CliArgs,
+  ompCmd: string[],
+  retryPromptOverride?: string,
+): Promise<SingleAttemptResult> {
   const isStdoutTTY = Boolean(process.stdout.isTTY);
   const isStderrTTY = Boolean(process.stderr.isTTY);
   const showFullThinking = process.env.OMP_ZSH_SHOW_THINKING === "1";
@@ -333,6 +325,8 @@ async function run(): Promise<number> {
   let emittedText = false;
   let lastStdoutEndedWithNewline = true;
   let printedError = false;
+  let capturedErrorObj: unknown;
+  let capturedErrorMessage: string | undefined;
   const writeStdout = (text: string) => {
     if (!text) return;
     process.stdout.write(text);
@@ -367,7 +361,6 @@ async function run(): Promise<number> {
       stdinClosed = true;
     }
   };
-
   const closeStdin = () => {
     clearTimeout(closeSafetyTimer);
     closeSafetyTimer = undefined;
@@ -454,7 +447,8 @@ async function run(): Promise<number> {
       if (supported.includes(2)) {
         sendFrame({ id: "proto-1", type: "negotiate_protocol", protocolVersion: 2 });
       }
-      const { message, images } = extractPromptImages(args.prompt);
+      const effectivePrompt = retryPromptOverride ?? args.prompt;
+      const { message, images } = extractPromptImages(effectivePrompt);
       const promptCmd: Record<string, unknown> = {
         id: "prompt-1",
         type: "prompt",
@@ -473,6 +467,8 @@ async function run(): Promise<number> {
         if (obj.success === false) {
           spinner.stop();
           const msg = typeof obj.error === "string" && obj.error ? obj.error : "Prompt failed";
+          capturedErrorMessage = msg;
+          capturedErrorObj = obj.error;
           process.stderr.write(`${RED}${msg}${RESET}\n`);
           printedError = true;
           promptExitCode = 1;
@@ -513,7 +509,9 @@ async function run(): Promise<number> {
       spinner.stop();
       if (obj.status === "error") {
         promptExitCode = 1;
+        capturedErrorObj = obj.error;
         const errMsg = extractPromptResultError(obj.error);
+        if (errMsg) capturedErrorMessage = errMsg;
         if (!printedError && errMsg) {
           const flushed = renderer.flush();
           if (flushed) {
@@ -617,6 +615,7 @@ async function run(): Promise<number> {
               : msg.model;
         }
         if (type === "message_end" && msg.stopReason === "error" && typeof msg.errorMessage === "string") {
+          capturedErrorMessage = msg.errorMessage;
           spinner.stop();
           const flushed = renderer.flush();
           if (flushed) writeStdout(flushed);
@@ -776,17 +775,142 @@ async function run(): Promise<number> {
   persistState();
 
   if (interrupted) {
-    return 130;
+    return {
+      exitCode: 130,
+      interrupted: true,
+      emittedText,
+      sessionId: capturedSessionId,
+      sessionFile: capturedSessionFile,
+      model: capturedModel,
+    };
   }
 
+  const errText = stderrChunks.join("").trim();
   if ((promptExitCode !== 0 || exitCode !== 0) && !emittedText && !printedError) {
-    const errText = stderrChunks.join("").trim();
     if (errText) {
       process.stderr.write(`${RED}${errText}${RESET}\n`);
     }
   }
 
-  return promptExitCode !== 0 ? promptExitCode : exitCode;
+  return {
+    exitCode: promptExitCode !== 0 ? promptExitCode : exitCode,
+    interrupted: false,
+    emittedText,
+    sessionId: capturedSessionId,
+    sessionFile: capturedSessionFile,
+    model: capturedModel,
+    errorObj: capturedErrorObj,
+    errorMessage: capturedErrorMessage || (errText || undefined),
+    stderrText: errText || undefined,
+  };
+}
+
+async function run(): Promise<number> {
+  const args = parseArgs(process.argv.slice(2));
+
+  // Helper mode for `:resume <id-prefix>`
+  if (args.resolveSession) {
+    const file = findSessionFile(args.resolveSession);
+    if (!file) {
+      process.stderr.write(`${RED}Session not found: ${args.resolveSession}${RESET}\n`);
+      return 1;
+    }
+    const id = extractSessionIdFromFile(file);
+    const model = readSessionModel(file) || undefined;
+    if (args.stateFile && id) {
+      writeStateFile(args.stateFile, { sessionId: id, sessionFile: file, model });
+    }
+    return 0;
+  }
+
+  if (args.promptFile && !args.prompt) {
+    try {
+      args.prompt = readFileSync(args.promptFile, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`${RED}Failed to read prompt file: ${msg}${RESET}\n`);
+      return 1;
+    }
+  }
+
+  if (!args.prompt.trim()) {
+    return 0;
+  }
+
+  const policy = resolveRetryPolicy(process.env);
+  const isStderrTTY = Boolean(process.stderr.isTTY);
+  let currentArgs: CliArgs = { ...args };
+  let retryPromptOverride: string | undefined;
+
+  for (let attempt = 0; ; attempt++) {
+    const ompCmd = buildRunnerOmpCmd(currentArgs, process.env);
+    const res = await runSingleAttempt(currentArgs, ompCmd, retryPromptOverride);
+    if (res.exitCode === 0 || res.interrupted) {
+      return res.exitCode;
+    }
+
+    if (
+      !policy.enabled ||
+      attempt >= policy.maxAttempts ||
+      !isRetryableError({
+        error: res.errorObj,
+        message: res.errorMessage || res.stderrText,
+        exitCode: res.exitCode,
+      })
+    ) {
+      return res.exitCode;
+    }
+
+    // If the failed attempt created or resumed a persisted session, continue via `/retry`
+    // on that session so we don't duplicate the user message in session history.
+    if (!currentArgs.noSession && res.sessionId) {
+      currentArgs = { ...currentArgs, sessionId: res.sessionId };
+      const sessFile = res.sessionFile || findSessionFile(res.sessionId);
+      if (sessFile) {
+        retryPromptOverride = "/retry";
+      }
+    }
+
+    const retryAfterMs = parseRetryAfterMs({
+      error: res.errorObj,
+      message: res.errorMessage || res.stderrText,
+    });
+    const delayMs = computeRetryDelayMs(attempt, policy, { retryAfterMs });
+    const attemptLabel = `${attempt + 1}/${policy.maxAttempts}`;
+    const sleepAbort = new AbortController();
+    const onSleepSigint = () => sleepAbort.abort();
+    process.on("SIGINT", onSleepSigint);
+
+    const waitSpinner = new StatusSpinner(isStderrTTY);
+    if (!isStderrTTY) {
+      process.stderr.write(
+        `${DIM_GREY}⟳ Transient error — retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C to cancel)…${RESET}\n`,
+      );
+    } else {
+      waitSpinner.start(
+        `Retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C to cancel)...`,
+      );
+    }
+    let slept = false;
+    try {
+      slept = await sleepWithCountdown(delayMs, {
+        signal: sleepAbort.signal,
+        onTick: isStderrTTY
+          ? (remainingMs) => {
+              waitSpinner.update(
+                `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} (Ctrl-C to cancel)...`,
+              );
+            }
+          : undefined,
+      });
+    } finally {
+      waitSpinner.stop();
+      process.off("SIGINT", onSleepSigint);
+    }
+    if (!slept) {
+      return 130;
+    }
+  }
 }
 
 if (import.meta.main) {

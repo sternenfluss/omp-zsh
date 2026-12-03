@@ -303,6 +303,12 @@ export class DaemonStateStore {
     this.snapshot.updatedAt = Date.now();
   }
 
+  setActivity(label: string, italic = false): void {
+    this.snapshot.activityLabel = label;
+    this.snapshot.activityItalic = italic;
+    this.snapshot.updatedAt = Date.now();
+  }
+
   setSessionMeta(meta: { sessionId?: string; sessionFile?: string; model?: string; thinking?: string; cwd?: string }): void {
     if (meta.sessionId !== undefined) this.snapshot.sessionId = meta.sessionId || undefined;
     if (meta.sessionFile !== undefined) this.snapshot.sessionFile = meta.sessionFile || undefined;
