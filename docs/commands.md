@@ -198,7 +198,9 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:hub` *(alias `:subagents`)* | Persisted subagent history `fzf` browser scanning `<session>/` JSONLs (`Enter` print transcript, `Ctrl-E` open in `$EDITOR`; live steer/cancel requires persistent `omp-zshd` or `:tui /hub`). |
 | `:cleanse [request] [flags]` | Detect and fix project diagnostics with weighted parallel subagents (`omp cleanse`; supports `-n`/`--agents`, `-m`/`--model`, `-t`/`--tests`, `-a`/`--all`). |
 | `:ps [action] [args]` | Bare `:ps` (or `:ps -a`/`--all`) opens an interactive `fzf` monitor over `omp ps --json` (`Enter` logs, `Ctrl-R` restart, `Ctrl-X` stop, `Ctrl-K` kill, `Ctrl-A` toggle scope). Explicit subcommands (`logs`, `stop`, `kill`, `restart`, `send`, `mode`, `info`, `--json`, `--plain`) pass through to `omp ps`. |
-| `:jobs` / `:tan` / `:vibe` | Status & persistent-process guidance (`:jobs` also prints `omp ps --plain`; `:vibe tui` / `:tan tui` hand off to `:tui`). |
+| `:jobs [kill <id\|all>]` | Live view of daemon turns, orchestration loops, boulder plans, running subagents, `:tan` workers, and `omp ps` services (`:jobs kill <id\|all>` cancels) |
+| `:tan <task\|list\|show\|steer\|inject\|cancel>` | Spawn and control background tangential RPC workers inside `omp-zshd` (`:tan tui` hands off to `:tui`) |
+| `:vibe [tui]` | Persistent-director TUI guidance (`:vibe tui` opens `:tui`) |
 | `:dirs` / `:add-dir [path]` (`:ad`) / `:remove-dir [path]` (`:rd`) | Manage extra workspace directories via `fzf` (`OMP_ZSH_EXTRA_DIRS` passed via `--add-dir` and synced to active session via RPC; `:dirs` supports `Enter` cd, `Ctrl-A` add, `Ctrl-D` remove in-place without exiting) |
 | `:move [path]` *(alias `:mv`)* | Move active session to another directory via RPC `/move` and `cd` the current shell there. When `[path]` is omitted, opens an interactive `fzf` picker over parent, sibling, and child directories that also accepts **any typed path** (`~/other/repo`, `../sibling`, `/abs/path`) with live `ls` preview or `Ctrl-P` custom path input. |
 | `:fresh` | Reset provider stream state for the active session without changing the local transcript |
@@ -240,25 +242,33 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 ---
 
-## Live Daemon, Mid-Turn Steering & HUD (`v2-next`)
+## Live Daemon, HUD & Unified Orchestration Layer (`v2-next`)
 
-*Requires `OMP_ZSH_DAEMON=1` (or `OMP_ZSH_NEXT=1`, `:daemon start`, or `:hud open`). See [docs/next.md](next.md) for modes, `tmux` HUD keybindings, and architecture.*
+*See [docs/next.md](next.md) for daemon modes (`OMP_ZSH_DAEMON=1`), `tmux` HUD keybindings, `.omp-zsh/` state layout, and opt-in guards.*
 
 | Command | Action |
 |---|---|
 | `: <prompt>` *(while running)* | Automatically steers the active `omp-zshd` turn instead of starting a competing process |
 | `:steer <msg>` *(alias `:st`)* | Steer the active turn mid-flight (supports `@image` attachments) |
 | `:queue <msg>` *(aliases `:q`, `:follow-up`)* | Queue a follow-up message to run once the active turn finishes |
-| `:abort` *(alias `:stop`)* | Cooperatively abort the active `omp-zshd` turn |
+| `:abort` | Cooperatively abort the active `omp-zshd` turn |
+| `:stop` *(alias `:stop-continuation`)* | Single kill switch: halts active turn, daemon loops, active `goal`, `:tan` workers, `.omp-zsh/loops/`, and `.omp-zsh/boulder.json` |
 | `:watch` *(alias `:w`)* | Re-attach to a detached or `split`-mode running turn with event replay (`Alt-B` detaches again) |
 | `:approve` *(alias `:ap`)* | Claim and respond to parked tool approval prompts (`extension_ui_request`) |
 | `:hud [open\|close\|toggle\|focus\|status]` | Open, close, toggle, focus (`Alt-I`), or inspect the docked `tmux` live todo & mini-composer HUD pane |
 | `:daemon [status\|start\|stop\|restart]` | Inspect or control the per-shell `omp-zshd` supervisor |
-| `:hub list\|steer <id> <msg>\|cancel <id>` | Inspect, steer, or cancel live subagents when `omp-zshd` is running |
+| `:ops [subagents\|loops\|tan\|services]` | Unified 4-tab Operations Center (`Ctrl-G` switches tabs; `Ctrl-T` steer, `Ctrl-I` inject, `Ctrl-X` cancel/stop) |
+| `:ulw <task>` *(alias `:ultrawork`)* | Ultrawork mode: end-to-end execution directive, `high` effort bump, notepad context, and `@path#start-end` expansion |
+| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review) saved to `.omp-zsh/plans/<slug>.md`, synced to `local://plan.md`, and registered in `.omp-zsh/boulder.json` |
+| `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` workflow (`$VISUAL`/`$EDITOR` round-trip & contract review) |
+| `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks with accumulated notepads, independent verify gates before checking off `- [x]`, and `.omp-zsh/ledger.jsonl` receipts (`:uexec`, `:start-work`) |
+| `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (alias `:loop`; also via `:goal --loop ...`; `:goal --bg ...` runs native RPC goal in background) |
+| `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shells, read wisdom notepads, or audit `.omp-zsh/ledger.jsonl` (alias `:bd`) |
+| `:verify [--plan slug] [--qa] [--check CMD] [objective]` | Standalone deterministic + `code-reviewer` / `qa-executor` / `gate-reviewer` verification gate (alias `:vg`) |
+| `:stash-prompt [push\|pop\|list\|clear]` *(`Alt-S`)* | Stash or pop half-written prompts across shell turns |
 | `:ctx scrollback [lines] [last_command]` *(alias `:ctx sb`)* | Preview sanitized Tier 2 terminal scrollback capture (`tmux` / `zellij` / `kitty` / `wezterm` / macOS `iTerm2`) |
 | `<cmd> 2>&1 \| : <prompt>` *(also `\|&`, `\| :1`, `\| :0`, `\| :ask`, …)* | Pipe command output directly into a prompt with ANSI/alt-screen stripping, secret scrubbing, and line/byte capping (non-API terminal fallback) |
-Mid-turn shortcuts during streaming: **`Alt-B`** detaches cleanly to a free Zsh prompt, **`Alt-I`** focuses the `tmux` HUD pane (or opens an inline `steer>` prompt outside `tmux`), and **`Ctrl-C`** aborts (press twice to detach immediately). Legacy Meta, CSI-u (Kitty), and `modifyOtherKeys` sequences are all supported; `Ctrl-B` (`tmux` prefix) and `Ctrl-S` (`IXON`) are never intercepted.
-
+Mid-turn shortcuts during streaming: **`Alt-B`** detaches cleanly to a free Zsh prompt, **`Alt-I`** focuses the `tmux` HUD pane (or opens an inline `steer>` prompt outside `tmux`), **`Alt-S`** stashes/pops the current ZLE buffer, and **`Ctrl-C`** aborts (press twice to detach immediately). Legacy Meta, CSI-u (Kitty), and `modifyOtherKeys` sequences are all supported; `Ctrl-B` (`tmux` prefix) and `Ctrl-S` (`IXON`) are never intercepted.
 ## ZLE Tab Completion & Terminal Markers
 - **`Tab` on `:<prefix>` (and `::<prefix>` for Git UI commands):** Opens an interactive `fzf` picker over all `omp-zsh` commands, discovered primary/all agents, and custom `.omp/commands/*.md` slash commands.
 - **`Tab` on `@<prefix>` inside `:` lines:** Opens an interactive `fzf` file picker (backed by `fd` when installed, or `find`) with live file preview and inserts `@<path> `.

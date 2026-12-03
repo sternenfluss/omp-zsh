@@ -3,9 +3,11 @@ import type {
   BtwLiveState,
   DaemonRunStatus,
   DaemonSnapshot,
+  OrchestrationSummary,
   ParkedUiRequestSummary,
   QueuedMessagesSnapshot,
   SubagentEntry,
+  TanWorkerSummary,
   TodoCompletionTransition,
   TodoItem,
   TodoPhase,
@@ -238,6 +240,7 @@ export class DaemonStateStore {
       pendingApprovals: [],
       recentActivity: [],
       streamTail: [],
+      tanWorkers: [],
       updatedAt: Date.now(),
     };
   }
@@ -259,6 +262,8 @@ export class DaemonStateStore {
       recentActivity: this.snapshot.recentActivity.map((e) => ({ ...e })),
       btw: this.snapshot.btw ? { ...this.snapshot.btw } : undefined,
       streamTail: [...this.snapshot.streamTail],
+      tanWorkers: (this.snapshot.tanWorkers || []).map((w) => ({ ...w })),
+      orchestration: this.snapshot.orchestration ? { ...this.snapshot.orchestration } : undefined,
     };
   }
 
@@ -314,6 +319,15 @@ export class DaemonStateStore {
 
   setPendingApprovals(pending: ParkedUiRequestSummary[]): void {
     this.snapshot.pendingApprovals = pending.map((p) => ({ ...p }));
+    this.snapshot.updatedAt = Date.now();
+  }
+  setTanWorkers(workers: TanWorkerSummary[]): void {
+    this.snapshot.tanWorkers = workers.map((w) => ({ ...w }));
+    this.snapshot.updatedAt = Date.now();
+  }
+
+  setOrchestration(orch: OrchestrationSummary | undefined): void {
+    this.snapshot.orchestration = orch ? { ...orch } : undefined;
     this.snapshot.updatedAt = Date.now();
   }
 

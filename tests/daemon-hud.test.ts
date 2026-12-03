@@ -913,4 +913,81 @@ done
     await waitAutoDone;
     expect(daemon.state.getSnapshot().status).toBe("idle");
   });
+
+  test("preserves active daemon session via --resume when a follow-up submit omits sessionId after detach + shell commands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-detach-test-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const argsLog = join(dir, "spawn-args.log");
+    const mockOmp = join(dir, "mock-omp-resume.sh");
+    writeFileSync(
+      mockOmp,
+      `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(argsLog)}
+printf '{"type":"ready","supportedProtocolVersions":[2]}\\n'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
+  if [[ "$line" == *'"type":"get_state"'* ]]; then
+    printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"sess-detached-1","sessionFile":"%s/sess-detached-1.jsonl","isStreaming":false,"isSettled":true,"todoPhases":[],"queuedMessages":{"steering":[],"followUp":[],"liveSteered":0}}}\\n' "$id" ${JSON.stringify(dir)}
+  elif [[ "$line" == *'"type":"prompt"'* ]]; then
+    printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"agentInvoked":true}}\\n' "$id"
+    printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\\n' "$id"
+  fi
+done
+`,
+      "utf8",
+    );
+    chmodSync(mockOmp, 0o755);
+
+    const socketPath = join(dir, "shell.sock");
+    const statusPath = join(dir, "shell.status");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      ompBin: mockOmp,
+      reapIntervalMs: 0,
+    });
+    await daemon.start();
+    const conn = await DaemonConnection.connect(socketPath);
+    try {
+      const waitDone = () =>
+        new Promise<void>((resolve) => {
+          const unsub = conn.onFrame((f) => {
+            if (f.type === "turn_ended" && f.sessionSettled) {
+              unsub();
+              resolve();
+            }
+          });
+        });
+      await conn.request({ type: "subscribe", role: "attach" });
+
+      // Turn 1: cold start with no sessionId -> omp allocates sess-detached-1
+      const d1 = waitDone();
+      const r1 = await conn.request({ type: "submit", prompt: "turn 1", spawn: { cwd: dir } });
+      expect(r1.ok).toBe(true);
+      await d1;
+
+      // Turn 2: simulate post-Alt-B submit where shell didn't pass sessionId AND ran a shell command (termContextEnv forces restart)
+      const d2 = waitDone();
+      const r2 = await conn.request({
+        type: "submit",
+        prompt: "turn 2",
+        spawn: {
+          cwd: dir,
+          termContextEnv: { _OMP_ZSH_TERM_COMMANDS: "ls" },
+        },
+      });
+      expect(r2.ok).toBe(true);
+      await d2;
+
+      const spawns = readFileSync(argsLog, "utf8").trim().split("\n");
+      expect(spawns.length).toBe(2);
+      expect(spawns[0]).not.toContain("--resume");
+      expect(spawns[1]).toContain("--resume sess-detached-1");
+    } finally {
+      conn.close();
+      await daemon.shutdown("test_end");
+    }
+  });
 });

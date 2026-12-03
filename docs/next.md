@@ -1,7 +1,6 @@
-# `v2-next` Features Guide — `omp-zshd`, Live Todo HUD & Mid-Turn Commandline
+# `v2-next` Features Guide — `omp-zshd`, Live Todo HUD & Unified Orchestration Layer
 
-This guide documents installation, daily usage, and implementation details for features shipped on the **`v2-next`** development track (starting with **Next M1**). For the long-term roadmap (`M2`–`M4`), see [docs/next-plan.md](next-plan.md).
-
+This guide documents installation, daily usage, and implementation details for features shipped on the **`v2-next`** development track (**Next M1**, **§2.4 Live Operations**, **§2.5 Plan Artifacts**, **§2.6 Tier 2 Scrollback**, and **Next M2 Orchestration**). For remaining roadmap milestones (`M3`–`M4`), see [docs/next-plan.md](next-plan.md).
 ---
 
 ## 1. Installing or Upgrading to `v2-next`
@@ -111,13 +110,24 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 | `:steer <msg>` *(alias `:st`)* | Explicitly steer an active turn mid-flight (supports `@image` attachments) |
 | `:queue <msg>` *(aliases `:q`, `:follow-up`)* | Queue a follow-up message to run after the active turn settles |
 | `:btw <question>` *(alias `:;`)* | While a turn is running in `omp-zshd`, streams an off-transcript side answer concurrently over the resident RPC connection |
-| `:abort` *(alias `:stop`)* | Cooperatively abort the active turn in `omp-zshd` |
+| `:abort` | Cooperatively abort the active turn in `omp-zshd` |
+| `:stop` *(alias `:stop-continuation`)* | Single kill switch: halts active turn, daemon loops, active `goal`, `:tan` workers, persisted `.omp-zsh/loops/`, and `.omp-zsh/boulder.json` |
 | `:watch` *(alias `:w`)* | Re-attach to a detached or `split`-mode running turn with event replay (`Alt-B` detaches again) |
 | `:approve` *(alias `:ap`)* | Claim and answer parked `extension_ui_request` tool approvals from the shell |
 | `:hud [open\|close\|toggle\|focus\|status]` | Open, close, toggle, focus, or inspect the docked `tmux` HUD pane |
 | `:daemon [status\|start\|stop\|restart]` | Inspect or control the per-shell `omp-zshd` supervisor |
-| `:hub list\|steer <id> <msg>\|cancel <id>` | Query, steer, or cancel live subagents over `omp-zshd` (bare `:hub` still opens persisted transcript `fzf` browser) |
-
+| `:hub [list\|steer <id> <msg>\|cancel <id>]` | Live subagent browser in Operations Center when `omp-zshd` is running (`Ctrl-T` steer, `Ctrl-X` cancel, `Ctrl-G` tabs); falls back to persisted subagent browser when daemon is stopped |
+| `:tan <task> \| list \| show \| steer \| inject \| cancel` | Spawn and manage background tangential RPC workers inside `omp-zshd` (Starship `⚡ tan N`, HUD summary) |
+| `:jobs [kill <id\|all>]` | Live view of daemon turns, orchestration loops, boulder plans, subagents, `:tan` workers, and `omp ps` services |
+| `:ops [subagents\|loops\|tan\|services]` | Unified 4-tab `fzf` Operations Center (`Ctrl-G` cycles tabs, `Ctrl-T` steer, `Ctrl-I` inject, `Ctrl-X` cancel/stop) |
+| `:ulw <task>` *(alias `:ultrawork`)* | Ultrawork mode: end-to-end execution directive, `high` effort bump, active boulder/notepad context, and `@path#start-end` line-range expansion |
+| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review loop) persisting `.omp-zsh/plans/<slug>.md`, syncing session `local://plan.md`, and registering `.omp-zsh/boulder.json` |
+| `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` lifecycle (`$VISUAL`/`$EDITOR` round-trip, checkbox normalization, Momus contract review) |
+| `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks one by one with wisdom notepads (`.omp-zsh/notepads/<slug>/`), independent verification gates before flipping `- [ ]` → `- [x]`, and audit receipts in `.omp-zsh/ledger.jsonl` |
+| `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (also reachable via `:goal --loop ...`; `:goal --bg ...` runs native RPC goal in background) |
+| `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shell restarts, view accumulated notepads, or inspect `.omp-zsh/ledger.jsonl` receipts |
+| `:verify [--plan slug] [--qa] [--check CMD] [objective]` | Run standalone deterministic + `code-reviewer` / `qa-executor` / `gate-reviewer` verification audit |
+| `:stash-prompt [push\|pop\|list\|clear]` *(`Alt-S`)* | OpenCode-style prompt stash stack for saving and restoring half-written `:` prompts across shell turns |
 ### Keybindings
 
 **During foreground streaming (`hybrid` / `inline` / `:watch`):**
@@ -141,9 +151,10 @@ Supports legacy `ESC` Meta, CSI-u (Kitty keyboard protocol), and xterm `modifyOt
 
 When `omp-zshd` is active for the current shell, `bin/omp-starship-model` reads the atomic `shell-<pid>.status` file (~0.2 ms, zero forks) and surfaces:
 - `⟳` (cyan) — detached background turn running (`⟳ ⚡N` when `N` subagents are active)
+- `🪨 <slug> done/total` / `♾ iter/max` / `◎ goal` (magenta) — active boulder execution, Ralph loop, or background goal
+- `⚡ tan N` (yellow) — `N` running background `:tan` tangential workers
 - `⚠ approve` (bold red) — one or more tool approvals parked; run `:approve` or press `Ctrl-A` in the HUD
 - Live `☐ done/total` todo counts even before JSONL flushes to disk
-
 ---
 
 ## 4. Implementation & Architecture (M1)
@@ -190,13 +201,21 @@ flowchart LR
 | `src/hud/render.ts` | Pure ANSI frame builder (`renderHudLines`, `buildHudScreenBuffer`) for header, approval alert banner, phase-grouped walking-viewport todos with subagent glow (`⚡`), queue chips, subagent list, `/btw` preview, split stream tail, and pinned bottom mini-composer |
 | `src/hud/hud.ts` | Interactive alternate-screen terminal HUD connecting to `omp-zshd` over Unix socket with debounced redraw, `SIGWINCH` resize handling, raw-mode composer + shortcuts, in-pane approval modal (`Ctrl-A`), and autoclose grace timer |
 | `src/next/scrollback.ts` | Tier 2 pull-based terminal scrollback capture (`tmux`, `zellij`, `kitty`, `wezterm`, macOS `iTerm2`), alt-screen/ANSI/CR stripping, in-place secret scrubbing, line/byte tail capping, and `sanitize-pipe` CLI for `cmd 2>&1 \| : <prompt>` fallback |
-| `src/term-context-ext.ts` | Bundled `omp -e` extension: Tier 1 `<shell_activity>` injection + Tier 2 `terminal_scrollback` tool registration (`approval: "read"`, `loadMode: "essential"`) when a backend is detected |
+| `src/next/orch-state.ts` | Repo-scoped `.omp-zsh/` state store: plans with frontmatter & column-zero checkboxes, `local://plan.md` two-way sync, `boulder.json`, `notepads/<slug>/*.md`, `loops/*.json`, `ledger.jsonl`, and atomic `stop.flag` kill switch |
+| `src/next/intent-gate.ts` | Deterministic `<1ms` IntentGate (`ulw`/`ultrawork`/`ultrathink`, ignoring fenced/quoted text), Ultrawork directive builder, and OpenCode `@path#start-end` / `@path#L1-L2` bounded line-range expander |
+| `src/next/plan-workflow.ts` | Unified §2.5 editable plan artifact loop (`show`/`edit`/`list`/`save`/`approve`/`review`) and OmO multi-stage `:ulw-plan` pipeline (Prometheus → Metis gap analysis → Momus review loop) |
+| `src/next/verify-gate.ts` | Independent verification gate: Gate 0 deterministic Git diff + local check fail-fast, `code-reviewer`, optional `qa-executor`, and `gate-reviewer` writing receipts to `.omp-zsh/ledger.jsonl` and `verification.md` |
+| `src/next/orchestrator.ts` | Unified autonomous loop & Boulder execution controller (`:ralph`, `:goal --loop`, `:ulw-execute`, `:boulder`, `--worktree`, `--make-pr`, `--ship`) |
+| `src/next/ops-center.ts` | Unified 4-tab Operations Center (`:ops`), live `:hub`, and live `:jobs` (`Subagents` · `Loops & Boulder` · `Tan Workers` · `Services`) |
+| `src/next/orch-ext.ts` | Bundled `omp -e` orchestration tools (`boulder_status`, `notepad_append`) and opt-in discipline hooks (`OMP_ZSH_WRITE_GUARD=1`, `OMP_ZSH_RULES_INJECTOR=1`) |
+| `src/next/notify.ts` | Non-blocking OSC 9 / OSC 777 / tmux DCS passthrough terminal & optional desktop notifications (`OMP_ZSH_NOTIFY=1`) |
+| `src/term-context-ext.ts` | Bundled `omp -e` extension hosting Tier 1 `<shell_activity>`, Tier 2 `terminal_scrollback`, orchestration tools, and discipline hooks |
 
-### Oneshot Modes & Tier 2 Scrollback (`v2-next`)
+### Oneshot Modes, Orchestration Settings & Tier 2 Scrollback (`v2-next`)
 - **`:1 <prompt>`** (`:once`, `:oneshot`) runs a stateless isolated turn in a new saved session without changing `OMP_ZSH_SESSION_ID` or colliding with a background `omp-zshd` turn; `:continue` (`:c`) / `:continue -` (`:c -`) / `:resume <id>` resumes it anytime.
 - **`:0 <prompt>`** (`:tmp`, `:temp`, `:ephemeral`) runs ephemerally with `omp --no-session` so nothing is saved to disk.
+- **Opt-in Orchestration & Discipline Settings (`:settings omp-zsh`):** `OMP_ZSH_INTENT_GATE`, `OMP_ZSH_VERIFY_GATE`, `OMP_ZSH_NOTIFY`, `OMP_ZSH_WRITE_GUARD`, `OMP_ZSH_RULES_INJECTOR` (all default `0` so plain shells stay zero-overhead).
 - **`terminal_scrollback` & `cmd 2>&1 | : <prompt>`:** Pull-based scrollback tool across `tmux`/`zellij`/`kitty`/`wezterm`/`iTerm2` plus ZLE pipe fallback (`:ctx scrollback` previews sanitized output; configure via `OMP_ZSH_SCROLLBACK`, `OMP_ZSH_SCROLLBACK_MAX_LINES`, `OMP_ZSH_SCROLLBACK_MAX_BYTES`).
-
 ### Key Invariants
 1. **Zero overhead on plain shells:** Without `OMP_ZSH_DAEMON=1` / `OMP_ZSH_NEXT=1` or an active `shell-$$.sock`, Zsh dispatches directly to `src/runner.ts` and `bin/omp-starship-model` skips daemon parsing after a single `[ -f ... ]` stat.
 2. **No `running` → `idle` race on cold spawn:** `spawnOmpChild()` drains initial `get_state` before `submit` marks `status = "running"`, and `DaemonStateStore` refuses `get_state` `isStreaming: false` transitions while `activePromptId` is active.

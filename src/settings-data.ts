@@ -170,6 +170,11 @@ const SHELL_SETTINGS: ShellDefinition[] = [
   { name: "SCROLLBACK", type: "boolean", defaultValue: true, description: "Expose pull-based terminal_scrollback tool when a supported terminal backend (tmux/zellij/kitty/wezterm/iTerm2) is detected." },
   { name: "SCROLLBACK_MAX_LINES", type: "number", defaultValue: 120, minimum: 1, description: "Default line cap for on-demand terminal_scrollback capture and pipe fallback." },
   { name: "SCROLLBACK_MAX_BYTES", type: "number", defaultValue: 16384, minimum: 512, description: "Default byte cap for on-demand terminal_scrollback capture and pipe fallback." },
+  { name: "INTENT_GATE", type: "boolean", defaultValue: false, description: "Auto-detect explicit ulw/ultrawork/ultrathink keywords on ':' prompts." },
+  { name: "VERIFY_GATE", type: "boolean", defaultValue: false, description: "Require independent code-reviewer + gate-reviewer approval before finishing :ralph / :goal --loop." },
+  { name: "NOTIFY", type: "boolean", defaultValue: false, description: "Emit OSC 9/777 terminal notifications when approvals park or background loops/workers finish." },
+  { name: "WRITE_GUARD", type: "boolean", defaultValue: false, description: "Block blind write tool overwrites of unread existing files during a session." },
+  { name: "RULES_INJECTOR", type: "boolean", defaultValue: false, description: "Inject glob-matching .omp/rules/*.md and .claude/rules/*.md into agent turns." },
 ];
 const shellChanges = new Map<string, string | null>();
 

@@ -64,9 +64,9 @@ Design and roadmap for the next major generation of `omp-zsh` (**`v2`**, code na
 - **`omp-zsh update --version latest`:** Add `git ls-remote --tags --sort=-v:refname` resolution in `bin/omp-zsh` so users can track the highest `vX.Y.Z` tag (with `--ref master` / `--ref v2-next` for edge tracks).
 - **Consolidate remaining inline `fzf` wrappers:** Migrate remaining inline `spawnSync("fzf", ...)` calls in `src/rpc-cmd.ts` and `src/local-cmd.ts` onto `src/fzf.ts`.
 
-### 2.4 Persistent Per-Shell Supervisor (`omp-zshd`) & Live Agent/Job Operations (`next`)
+### 2.4 Persistent Per-Shell Supervisor (`omp-zshd`) & Live Agent/Job Operations (`next` — *Implemented except upstream `:vibe`*)
 
-Consolidates persistent-process goals (`:goal --bg`, `:steer`, `:queue`, `:pause`, `:loop`) and live agent/job operations (`:hub`/`:subagents`, `:jobs`, `:tan`, `:vibe`, `:autoresearch --bg`).
+Implemented via `src/daemon/`, `src/hud/`, `src/tmux/`, and `src/next/ops-center.ts`: consolidates persistent-process goals (`:goal --bg`, `:steer`, `:queue`, `:ralph`, `:ulw-execute`) and live agent/job operations (`:hub`/`:subagents`, `:jobs`, `:tan`, `:ops` 4-tab Operations Center; `:vibe` awaits upstream RPC hooks).
 
 - **Transport & Lifecycle:** Lightweight Bun supervisor per shell owning one resident `omp --mode rpc --resume <id>` over `$XDG_RUNTIME_DIR/omp-zsh/shell-<pid>.sock`, cleaned up via `zshexit` hook + parent-PID liveness reaping. Opt-in via `OMP_ZSH_DAEMON=1` or automatically started on stateful commands.
 - **Session Lease Hygiene:** `:tui` cleanly pauses/hands off the daemon's RPC lease before opening TUI and re-attaches on exit.
@@ -79,13 +79,12 @@ Consolidates persistent-process goals (`:goal --bg`, `:steer`, `:queue`, `:pause
   5. **Unified 4-Tab Operations Center (`fzf`):** `Ctrl-G` cycles **Subagents** → **Jobs** → **Tan/Vibe Workers** → **Daemon Services (`omp ps`)**.
   6. **Native `:vibe` Parity (Upstream Dependency):** Requires both `omp-zshd` and upstream RPC commands (`vibe_mode` / `get_vibe_workers`) over `VibeSessionRegistry`; until then `:vibe` hands off to `:tui`.
 
-### 2.5 Planning Mode — Phase B (`v1.x` local loop / `next` full review loop)
+### 2.5 Planning Mode — Phase B (`v1.x` local loop / `next` full review loop — *Implemented on `v2-next`*)
 
 *(Phase A shipped in `v0.8.0`: one-shot `:plan` + 2-step `:architect`/`:arch` with auto model restoration; sticky multi-turn read-only planning + Starship `📐 plan` pill also works via `:agent plan` / `Alt-A`.)*
 
-- **Editable plan artifact loop (`:plan edit` / `:plan show`) (`v1.x` + `next`):** Reads/writes `local://plan.md` in the session artifact dir and opens it in `$VISUAL`/`$EDITOR` for line-level edits before feeding the approved plan into execution.
-- **Native `/plan` & `/plan-review` parity (`next`, upstream RPC + `omp-zshd` dependency):** Requires upstream RPC `enter_plan_mode`, `exit_plan_mode`, and `plan_review_requested` (`extension_ui_request`) to enforce `local://`-only writes via `plan-mode-guard.ts` and propagate `OverallPlanReference` into subagents. (See also §4.2 for `next`'s own `:ulw-plan` → `:ulw-execute` workflow.)
-
+- **Editable plan artifact loop (`:plan show\|edit\|list\|save\|review\|approve\|deep\|execute`) (*Implemented*):** Implemented in `src/next/plan-workflow.ts` + `src/next/orch-state.ts`, syncing `local://plan.md` ↔ `.omp-zsh/plans/<slug>.md` and opening in `$VISUAL`/`$EDITOR`.
+- **Native `/plan` & `/plan-review` parity (`next`, upstream RPC dependency):** Awaits upstream RPC `enter_plan_mode`/`exit_plan_mode`/`plan_review_requested`; meanwhile `v2-next` ships the complete `:ulw-plan` (draft → gap audit → contract review loop) → `:ulw-execute` pipeline.
 ### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next` — *Implemented*)
 
 Implemented via `src/next/scrollback.ts`, `src/term-context-ext.ts` (`terminal_scrollback` tool via `pi.registerTool(...)`), `src/runner.ts`, `src/daemon/`, and ZLE pipe rewriting in `omp-zsh.plugin.zsh`:
@@ -287,11 +286,10 @@ Implemented on `v2-next` in isolated modules (`src/daemon/`, `src/hud/`, `src/tm
 2. **Target branch:** `v2-next` (opt-in via `OMP_ZSH_DAEMON=1`, `OMP_ZSH_NEXT=1`, or `:daemon start` / `:hud open`; plain shells keep zero background processes).
 3. **HUD auto-open & autoclose (`OMP_ZSH_TMUX_TODO=auto`, `OMP_ZSH_TMUX_TODO_AUTOCLOSE=done`):** Opens lazily when todos appear, subagents start, approvals park, or a turn exceeds `1500 ms` (`always` / `off` also supported); stays open while open todos, approvals, or unsent composer drafts exist (`done` | `idle` | `never`).
 
-### Phase `Next M2` — Ultrawork, Ralph/Goal Loops & Boulder Plan → Execute (`v2-next`)
-- Ship IntentGate (`:ulw`, opt-in `ulw`/`think` keyword detector) and single `:stop` (`:stop-continuation`) kill switch.
-- Upgrade `:goal` with `--bg`, `--loop` / `:ralph` (`--promise`, `--max`), and independent verification gates (`code-reviewer` + `qa-executor` + `gate-reviewer`) with ledger logging under `.omp-zsh/ledger.jsonl`.
-- Ship `:ulw-plan` (adaptive interview → `plan-consultant` gap analysis → `.omp-zsh/plans/<slug>.md` → `plan-reviewer` loop) and `:ulw-execute` (`.omp-zsh/boulder.json` cross-session resume, `.omp-zsh/notepads/<slug>/` wisdom accumulation, `--worktree` / `--make-pr` / `--ship`).
-
+### Phase `Next M2` — Unified Orchestration Layer: Ultrawork, Ralph/Goal Loops & Boulder Plan → Execute (`v2-next` — *Implemented*)
+- Shipped IntentGate (`:ulw`, opt-in `OMP_ZSH_INTENT_GATE=1`, `@path#start-end` expansion, `Alt-S` `:stash-prompt`) and single `:stop` (`:stop-continuation`) kill switch (`src/next/intent-gate.ts`, `src/next/orch-state.ts`).
+- Upgraded `:goal` with `--bg`, `--loop` / `:ralph` (`--promise`, `--max`, `--verify-gate`, `--qa`, `--check`), independent verification gates (`code-reviewer` + `qa-executor` + `gate-reviewer`, `:verify`), and audit receipts under `.omp-zsh/ledger.jsonl` (`src/next/verify-gate.ts`, `src/next/orchestrator.ts`).
+- Shipped `:ulw-plan` + `:plan show|edit|list|save|review|approve` (`src/next/plan-workflow.ts`), `:ulw-execute` / `:boulder` (`.omp-zsh/boulder.json` cross-session resume, `.omp-zsh/notepads/<slug>/` wisdom accumulation, `--worktree` / `--make-pr` / `--ship`), live `:tan` workers, `:jobs`, 4-tab `:ops` Operations Center (`src/next/ops-center.ts`), orchestration extension tools & opt-in guards (`src/next/orch-ext.ts`), and OSC 9/777 notifications (`src/next/notify.ts`).
 ### Phase `Next M3` — Semantic Categories, Fallback Routing & Workflows (`v2-next`)
 - Ship `~/.omp-zsh/next.jsonc` schema for intent profiles (`:profile`), semantic delegation categories (`ultrabrain`, `deep-low`/`deep-high`, `architect`, `visual`, `quick`, `writing`), and automatic `429`/`5xx` runtime fallback chains.
 - Ship rich custom command loader (`.omp/commands/*.md` frontmatter `agent`/`model`/`subagent: true`, `$1..$N`, opt-in `` !`cmd` ``) and specialized workflows (`:refactor`, `:deslop`, `:init-deep`, `:research`).

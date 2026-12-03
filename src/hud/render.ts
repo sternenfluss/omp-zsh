@@ -125,13 +125,28 @@ export function renderHudLines(state: HudRenderState): string[] {
         : `${GREEN}● Idle${RESET}`;
   const elapsed = snap.status === "running" ? formatElapsed(snap.turnStartedAt, now) : "";
   const runningSubs = snap.subagents.filter((s) => s.status === "running");
+  const runningTans = (snap.tanWorkers || []).filter((w) => w.status === "running");
   const badges: string[] = [];
+  if (snap.orchestration && (snap.orchestration.status === "running" || snap.orchestration.status === "verifying")) {
+    const orch = snap.orchestration;
+    const icon = orch.kind === "ulw-execute" ? "🪨" : orch.kind === "goal" ? "◎" : "♾";
+    const lbl =
+      orch.kind === "ulw-execute" && typeof orch.planTotal === "number" && orch.planTotal > 0
+        ? `${orch.planDone ?? 0}/${orch.planTotal}`
+        : orch.maxIterations > 0
+          ? `${orch.iteration}/${orch.maxIterations}`
+          : orch.kind;
+    badges.push(`${BOLD_MAGENTA}${icon} ${lbl}${RESET}`);
+  }
   if (snap.todoTotal > 0) {
     const doneAll = snap.todoDone >= snap.todoTotal;
     badges.push(doneAll ? `${GREEN}✓ ${snap.todoDone}/${snap.todoTotal}${RESET}` : `${CYAN}☐ ${snap.todoDone}/${snap.todoTotal}${RESET}`);
   }
   if (runningSubs.length > 0) {
     badges.push(`${MAGENTA}⚡${runningSubs.length}${RESET}`);
+  }
+  if (runningTans.length > 0) {
+    badges.push(`${YELLOW}tan:${runningTans.length}${RESET}`);
   }
   const qTotal = snap.queuedMessages.steering.length + snap.queuedMessages.followUp.length;
   if (qTotal > 0) {
@@ -143,7 +158,6 @@ export function renderHudLines(state: HudRenderState): string[] {
   const modelShort = snap.model ? snap.model.replace(/^[^/]+\//, "") : "";
   const modelPart = modelShort ? ` ${DIM}${truncatePlain(modelShort, Math.max(10, Math.floor(width / 3)))}${RESET}` : "";
   lines.push(`${statusPart}${modelPart}${badges.length > 0 ? `  ${badges.join(" ")}` : ""}`);
-
   // Activity sub-header
   const actText = truncatePlain(snap.activityLabel || (snap.status === "running" ? "Working..." : "Ready"), width - 2);
   lines.push(`${DIM}${actText}${RESET}`);
@@ -160,6 +174,27 @@ export function renderHudLines(state: HudRenderState): string[] {
     const title = truncatePlain(first.title || first.message || first.method, width - 14);
     body.push(`${BOLD_RED}⚠ APPROVAL (${snap.pendingApprovals.length})${RESET} ${BOLD_YELLOW}${title}${RESET}`);
     body.push(`  ${YELLOW}Press Ctrl-A to respond here, or run :approve in shell${RESET}`);
+  }
+
+  // 2b. Active Orchestration Loop / Boulder Banner
+  if (snap.orchestration && (snap.orchestration.status === "running" || snap.orchestration.status === "verifying") && body.length < bodyBudget - 1) {
+    const orch = snap.orchestration;
+    const tag = orch.status === "verifying" ? `${YELLOW}verifying${RESET}` : `${CYAN}${orch.kind}${RESET}`;
+    const progress =
+      orch.kind === "ulw-execute" && typeof orch.planTotal === "number" && orch.planTotal > 0
+        ? ` (${orch.planDone ?? 0}/${orch.planTotal})`
+        : orch.maxIterations > 0
+          ? ` (${orch.iteration}/${orch.maxIterations})`
+          : "";
+    body.push(`${BOLD_MAGENTA}Orch${RESET} ${tag}${progress} ${DIM}${truncatePlain(orch.objective, Math.max(10, width - 26))}${RESET}`);
+  }
+
+  // 2c. Running Tan Workers summary
+  if (runningTans.length > 0 && body.length < bodyBudget - 1) {
+    for (const tw of runningTans.slice(0, 2)) {
+      if (body.length >= bodyBudget) break;
+      body.push(`  ${YELLOW}${spin} ${tw.id}${RESET} ${DIM}${truncatePlain(tw.prompt, width - 12)}${RESET}`);
+    }
   }
 
   // 3. Live Todos section

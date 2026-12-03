@@ -12,6 +12,9 @@ import {
 import { extractSessionIdFromFile, findSessionFile, readSessionModel } from "../session.ts";
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
+import { sendOrchestrationNotification } from "../next/notify.ts";
+import { readPlan, stopAllOrchestration } from "../next/orch-state.ts";
+import { runBoulderExecute, runRalphLoop } from "../next/orchestrator.ts";
 import {
   computeSpawnSignature,
   encodeFrame,
@@ -22,6 +25,8 @@ import {
   type DaemonClientRequest,
   type DaemonServerFrame,
   type OmpSpawnOptions,
+  type OrchestrationSummary,
+  type TanWorkerSummary,
 } from "./protocol.ts";
 import { DaemonStateStore } from "./state.ts";
 import { UiBroker } from "./ui-broker.ts";
@@ -38,6 +43,13 @@ interface PendingRpcCall {
   resolve: (frame: Record<string, unknown>) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+interface TanWorkerHandle {
+  summary: TanWorkerSummary;
+  proc: ReturnType<typeof Bun.spawn> | null;
+  stdinClosed: boolean;
+  decoder: RpcFrameDecoder;
+  fullText: string;
 }
 
 export interface DaemonOptions {
@@ -116,7 +128,13 @@ export function buildDaemonOmpCmd(
     ...(opts.scrollbackEnv || {}),
     ...(opts.termContextEnv || {}),
   };
-  if (effectiveEnv[ENV_TERM_COMMANDS] || detectScrollbackBackend(effectiveEnv) !== null) {
+  if (
+    effectiveEnv[ENV_TERM_COMMANDS] ||
+    effectiveEnv.OMP_ZSH_ORCH === "1" ||
+    effectiveEnv.OMP_ZSH_WRITE_GUARD === "1" ||
+    effectiveEnv.OMP_ZSH_RULES_INJECTOR === "1" ||
+    detectScrollbackBackend(effectiveEnv) !== null
+  ) {
     const extPath = fileURLToPath(new URL("../term-context-ext.ts", import.meta.url));
     cmd.push("-e", extPath);
   }
@@ -169,6 +187,10 @@ export class OmpZshDaemon {
   private shuttingDown = false;
   private reapTimer: ReturnType<typeof setInterval> | undefined;
   private stateBroadcastTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly tanWorkers = new Map<string, TanWorkerHandle>();
+  private tanSeq = 0;
+  private activeOrchAbort: AbortController | null = null;
+  private activeOrchPromise: Promise<void> | null = null;
 
   constructor(opts: DaemonOptions) {
     this.shellPid = opts.shellPid;
@@ -252,6 +274,11 @@ export class OmpZshDaemon {
     }
     this.clients.clear();
 
+    if (this.activeOrchAbort) {
+      this.activeOrchAbort.abort();
+      this.activeOrchAbort = null;
+    }
+    this.stopAllTanWorkers();
     await this.stopOmpChild();
 
     if (this.server) {
@@ -780,6 +807,311 @@ export class OmpZshDaemon {
           replyOk((resp.data as Record<string, unknown>) || { cancelled: true });
           return;
         }
+        case "get_subagent_messages": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyErr("No active omp process.", "not_running");
+            return;
+          }
+          const payload: Record<string, unknown> = {
+            id: this.nextRpcId("sub-msgs"),
+            type: "get_subagent_messages",
+          };
+          if (req.subagentId) payload.subagentId = req.subagentId;
+          if (req.sessionFile) payload.sessionFile = req.sessionFile;
+          if (typeof req.fromByte === "number") payload.fromByte = req.fromByte;
+          const resp = await this.sendRpcAndWait(payload, 10000);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" ? resp.error : "get_subagent_messages failed");
+            return;
+          }
+          replyOk((resp.data as Record<string, unknown>) || {});
+          return;
+        }
+
+        case "goal": {
+          if (this.leaseHeldByTui) {
+            replyErr("Session lease is currently held by :tui.", "tui_lease");
+            return;
+          }
+          const spawnOpts: OmpSpawnOptions = {
+            cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
+            ...req.spawn,
+          };
+          await this.ensureOmpChild(spawnOpts);
+          const goalFrame: Record<string, unknown> = {
+            id: this.nextRpcId("goal"),
+            type: "goal",
+            op: req.op,
+          };
+          if (req.objective) goalFrame.objective = req.objective;
+          if (typeof req.tokenBudget === "number" && req.tokenBudget > 0) {
+            goalFrame.token_budget = req.tokenBudget;
+          }
+          if (req.op === "create" || req.op === "resume") {
+            this.activePromptId = String(goalFrame.id);
+            this.promptResultSeen = false;
+            this.state.clearReplayForNewTurn();
+            this.state.setStatus("running", String(goalFrame.id));
+            this.state.setOrchestration({
+              kind: "goal",
+              id: String(goalFrame.id),
+              status: "running",
+              objective: req.objective || "goal",
+              iteration: 1,
+              maxIterations: 0,
+            });
+            this.writeStatusFile();
+            this.scheduleStateBroadcast(true);
+          }
+          const resp = await this.sendRpcAndWait(goalFrame, 15000);
+          if (resp.success === false) {
+            if (req.op === "create" || req.op === "resume") {
+              this.state.setStatus("idle");
+              this.state.setOrchestration(undefined);
+              this.writeStatusFile();
+              this.scheduleStateBroadcast(true);
+            }
+            replyErr(typeof resp.error === "string" ? resp.error : `goal ${req.op} failed`);
+            return;
+          }
+          if (req.op === "pause" || req.op === "drop") {
+            this.state.setOrchestration(undefined);
+            this.writeStatusFile();
+            this.scheduleStateBroadcast(true);
+          }
+          replyOk((resp.data as Record<string, unknown>) || { ok: true });
+          return;
+        }
+
+        case "tan_spawn": {
+          const prompt = req.prompt.trim();
+          if (!prompt) {
+            replyErr("tan_spawn requires a non-empty prompt.");
+            return;
+          }
+          const worker = this.spawnTanWorker(prompt, req.cwd || this.state.getSnapshot().cwd, req.model);
+          replyOk({ worker });
+          return;
+        }
+
+        case "tan_list": {
+          replyOk({ workers: this.listTanSummaries() });
+          return;
+        }
+
+        case "tan_show": {
+          const handle = this.tanWorkers.get(req.workerId);
+          if (!handle) {
+            replyErr(`Unknown tan worker '${req.workerId}'.`, "not_found");
+            return;
+          }
+          replyOk({ worker: { ...handle.summary }, output: handle.fullText || handle.summary.outputTail });
+          return;
+        }
+
+        case "tan_steer": {
+          const handle = this.tanWorkers.get(req.workerId);
+          if (!handle) {
+            replyErr(`Unknown tan worker '${req.workerId}'.`, "not_found");
+            return;
+          }
+          if (handle.summary.status !== "running" || !handle.proc || handle.stdinClosed) {
+            replyErr(`Tan worker '${req.workerId}' is not running (${handle.summary.status}).`, "not_running");
+            return;
+          }
+          try {
+            const stdin = handle.proc.stdin;
+            if (stdin && typeof stdin !== "number") {
+              stdin.write(`${JSON.stringify({ id: this.nextRpcId("tan-steer"), type: "steer", message: req.message })}\n`);
+            }
+            replyOk({ steered: true, workerId: req.workerId });
+          } catch (err) {
+            replyErr(err instanceof Error ? err.message : String(err));
+          }
+          return;
+        }
+
+        case "tan_inject": {
+          const handle = this.tanWorkers.get(req.workerId);
+          if (!handle) {
+            replyErr(`Unknown tan worker '${req.workerId}'.`, "not_found");
+            return;
+          }
+          const excerpt = (handle.fullText || handle.summary.outputTail || "").trim().slice(-4000);
+          if (!excerpt) {
+            replyErr(`Tan worker '${req.workerId}' has no output to inject yet.`);
+            return;
+          }
+          const injectedMsg = `[Tangential worker ${handle.summary.id} (${handle.summary.status}) result for: ${handle.summary.prompt}]\n${excerpt}`;
+          if (this.ompProc && !this.ompStdinClosed) {
+            const snap = this.state.getSnapshot();
+            const rpcType = snap.status === "running" ? "follow_up" : "prompt";
+            this.sendOmpFrame({ id: this.nextRpcId("tan-inject"), type: rpcType, message: injectedMsg });
+            replyOk({ injected: true, mode: rpcType, workerId: req.workerId });
+            return;
+          }
+          replyOk({ injected: false, text: injectedMsg, workerId: req.workerId });
+          return;
+        }
+
+        case "tan_cancel": {
+          const handle = this.tanWorkers.get(req.workerId);
+          if (!handle) {
+            replyErr(`Unknown tan worker '${req.workerId}'.`, "not_found");
+            return;
+          }
+          this.cancelTanWorker(handle);
+          replyOk({ cancelled: true, workerId: req.workerId });
+          return;
+        }
+
+        case "orch_start": {
+          if (this.activeOrchAbort) {
+            replyErr("An orchestration loop is already running in this daemon. Run :stop first.", "busy");
+            return;
+          }
+          const orchCwd = req.cwd || this.state.getSnapshot().cwd;
+          const controller = new AbortController();
+          this.activeOrchAbort = controller;
+
+          const initial: OrchestrationSummary = {
+            kind: req.kind,
+            id: `${req.kind}-${Date.now().toString(36)}`,
+            status: "running",
+            objective: req.objective || req.planSlug || req.kind,
+            iteration: 0,
+            maxIterations: req.maxIterations ?? 5,
+            planSlug: req.planSlug,
+          };
+          this.state.setOrchestration(initial);
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+
+          const snapSession = this.state.getSnapshot().sessionId;
+          const snapSessionFile = this.state.getSnapshot().sessionFile;
+
+          this.activeOrchPromise = (async () => {
+            try {
+              const onProgress = (rec: {
+                id: string;
+                kind: "ralph" | "goal" | "ulw-execute" | "autoresearch";
+                status: OrchestrationSummary["status"];
+                objective: string;
+                iteration: number;
+                maxIterations: number;
+                planSlug?: string;
+              }) => {
+                const plan = rec.planSlug ? readPlan(orchCwd, rec.planSlug) : null;
+                this.state.setOrchestration({
+                  kind: rec.kind,
+                  id: rec.id,
+                  status: rec.status,
+                  objective: rec.objective,
+                  iteration: rec.iteration,
+                  maxIterations: rec.maxIterations,
+                  planSlug: rec.planSlug,
+                  planDone: plan?.doneCount,
+                  planTotal: plan?.totalCount,
+                });
+                this.writeStatusFile();
+                this.scheduleStateBroadcast(true);
+              };
+
+              if (req.kind === "ralph") {
+                const res = await runRalphLoop({
+                  cwd: orchCwd,
+                  objective: req.objective || "Complete objective",
+                  completionPromise: req.completionPromise,
+                  maxIterations: req.maxIterations,
+                  verifyGate: req.verifyGate,
+                  includeQa: req.includeQa,
+                  checkCommands: req.checkCommands,
+                  model: req.model,
+                  sessionId: snapSession,
+                  streamOutput: false,
+                  signal: controller.signal,
+                  onProgress,
+                });
+                if (res.sessionId) {
+                  this.state.setSessionMeta({ sessionId: res.sessionId, sessionFile: res.sessionFile, model: res.model });
+                }
+              } else {
+                const res = await runBoulderExecute({
+                  cwd: orchCwd,
+                  planSlug: req.planSlug,
+                  worktreePath: req.worktreePath,
+                  verifyGate: req.verifyGate,
+                  includeQa: req.includeQa,
+                  checkCommands: req.checkCommands,
+                  makePr: req.makePr,
+                  ship: req.ship,
+                  maxIterations: req.maxIterations,
+                  model: req.model,
+                  sessionId: snapSession,
+                  sessionFile: snapSessionFile,
+                  streamOutput: false,
+                  signal: controller.signal,
+                  onProgress,
+                });
+                if (res.sessionId) {
+                  this.state.setSessionMeta({ sessionId: res.sessionId, sessionFile: res.sessionFile, model: res.model });
+                }
+              }
+            } finally {
+              if (this.activeOrchAbort === controller) {
+                this.activeOrchAbort = null;
+              }
+              this.activeOrchPromise = null;
+              this.writeStatusFile();
+              this.scheduleStateBroadcast(true);
+            }
+          })();
+
+          replyOk({ started: true, orchestration: this.state.getSnapshot().orchestration });
+          return;
+        }
+
+        case "orch_status": {
+          replyOk({
+            orchestration: this.state.getSnapshot().orchestration || null,
+            tanWorkers: this.listTanSummaries(),
+          });
+          return;
+        }
+
+        case "orch_stop": {
+          const reason = req.reason || "stop_command";
+          let abortedTurn = false;
+          if (this.state.getSnapshot().status === "running" && this.ompProc && !this.ompStdinClosed) {
+            this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
+            abortedTurn = true;
+          }
+          let stoppedLoop = false;
+          if (this.activeOrchAbort) {
+            this.activeOrchAbort.abort();
+            this.activeOrchAbort = null;
+            stoppedLoop = true;
+          }
+          if (this.ompProc && !this.ompStdinClosed && this.state.getSnapshot().orchestration?.kind === "goal") {
+            this.sendOmpFrame({ id: this.nextRpcId("goal-pause"), type: "goal", op: "pause" });
+          }
+          const cancelledTan = this.stopAllTanWorkers();
+          const fsStopped = stopAllOrchestration(this.state.getSnapshot().cwd, reason);
+          const curOrch = this.state.getSnapshot().orchestration;
+          if (curOrch && (curOrch.status === "running" || curOrch.status === "verifying")) {
+            this.state.setOrchestration({ ...curOrch, status: "stopped" });
+          }
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({
+            abortedTurn,
+            stoppedLoop,
+            cancelledTan,
+            stoppedLoops: fsStopped.stoppedLoops,
+            stoppedBoulder: fsStopped.stoppedBoulder || null,
+          });
+          return;
+        }
 
         case "ui_list": {
           replyOk({
@@ -886,24 +1218,28 @@ export class OmpZshDaemon {
   }
 
   private async ensureOmpChild(opts: OmpSpawnOptions): Promise<void> {
-    const nextSig = computeSpawnSignature(opts);
     const requestedSession = opts.sessionId || undefined;
     const activeSession = this.state.getSnapshot().sessionId || this.currentSpawnSessionId;
+    const explicitNewSession = opts.sessionId === "";
+    const effectiveOpts: OmpSpawnOptions =
+      !requestedSession && !explicitNewSession && activeSession
+        ? { ...opts, sessionId: activeSession }
+        : opts;
+    const nextSig = computeSpawnSignature(effectiveOpts);
 
     const needsRestart =
       !this.ompProc ||
       this.ompStdinClosed ||
       nextSig !== this.currentSpawnSig ||
-      Boolean(opts.termContextEnv?.[ENV_TERM_COMMANDS]) ||
+      Boolean(effectiveOpts.termContextEnv?.[ENV_TERM_COMMANDS]) ||
       (requestedSession !== undefined && activeSession !== undefined && requestedSession !== activeSession) ||
-      (requestedSession === undefined && activeSession !== undefined && this.currentSpawnSessionId !== undefined && opts.sessionId === "");
+      (explicitNewSession && activeSession !== undefined);
 
     if (needsRestart) {
       await this.stopOmpChild();
-      await this.spawnOmpChild(opts, nextSig);
+      await this.spawnOmpChild(effectiveOpts, nextSig);
       return;
     }
-
     // Warm resident reuse: apply dynamic model / thinking / tier changes over RPC
     if (opts.model && opts.model !== this.currentSpawnModel) {
       const { model, thinking } = splitModelSpec(opts.model);
@@ -1278,6 +1614,11 @@ export class OmpZshDaemon {
         pendingCount: this.uiBroker.getPendingCount(),
       });
       this.scheduleStateBroadcast(true);
+      sendOrchestrationNotification(
+        "omp-zsh approval needed",
+        req.title || req.message || req.method,
+        { env: this.env },
+      );
       return;
     }
 
@@ -1339,6 +1680,175 @@ export class OmpZshDaemon {
     if (projection.changed) {
       this.scheduleStateBroadcast(projection.todosChanged || projection.statusFileDirty);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Background `:tan` Tangential Workers (§2.4)
+  // ---------------------------------------------------------------------------
+
+  private listTanSummaries(): TanWorkerSummary[] {
+    return [...this.tanWorkers.values()].map((h) => ({ ...h.summary }));
+  }
+
+  private syncTanSnapshot(): void {
+    this.state.setTanWorkers(this.listTanSummaries());
+    this.writeStatusFile();
+    this.scheduleStateBroadcast(true);
+  }
+
+  private spawnTanWorker(prompt: string, cwd: string, model?: string): TanWorkerSummary {
+    const id = `tan-${++this.tanSeq}`;
+    const summary: TanWorkerSummary = {
+      id,
+      prompt: prompt.slice(0, 200),
+      status: "running",
+      startedAt: Date.now(),
+      outputTail: "",
+    };
+    const bin = this.ompBin || this.env.OMP_ZSH_OMP_BIN?.trim() || "omp";
+    const cmd = [bin, "--mode", "rpc", "--no-session"];
+    if (model) {
+      const { model: m, thinking } = splitModelSpec(model);
+      if (m) cmd.push("--model", m);
+      if (thinking) cmd.push("--thinking", thinking);
+    }
+    const proc = Bun.spawn(cmd, {
+      cwd,
+      env: this.env as Record<string, string>,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const handle: TanWorkerHandle = {
+      summary,
+      proc,
+      stdinClosed: false,
+      decoder: new RpcFrameDecoder(),
+      fullText: "",
+    };
+    this.tanWorkers.set(id, handle);
+    this.syncTanSnapshot();
+
+    const sendTanFrame = (frame: Record<string, unknown>) => {
+      if (!handle.proc || handle.stdinClosed) return;
+      try {
+        const stdin = handle.proc.stdin;
+        if (stdin && typeof stdin !== "number") {
+          stdin.write(`${JSON.stringify(frame)}\n`);
+        }
+      } catch {
+        handle.stdinClosed = true;
+      }
+    };
+
+    void (async () => {
+      const stdout = proc.stdout;
+      if (!stdout || typeof stdout === "number") return;
+      const reader = stdout.getReader();
+      const td = new TextDecoder();
+      let buf = "";
+      let promptSent = false;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += td.decode(value, { stream: true });
+          while (true) {
+            const nl = buf.indexOf("\n");
+            if (nl === -1) break;
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line || !line.startsWith("{")) continue;
+            let frame: Record<string, unknown> | null = null;
+            try {
+              frame = handle.decoder.push(JSON.parse(line) as Record<string, unknown>);
+            } catch {
+              continue;
+            }
+            if (!frame) continue;
+            if (frame.type === "ready" && !promptSent) {
+              promptSent = true;
+              sendTanFrame({ id: `${id}-p1`, type: "prompt", message: prompt });
+            } else if (frame.type === "message_update") {
+              const ev = frame.assistantMessageEvent as Record<string, unknown> | undefined;
+              if (ev && ev.type === "text_delta" && typeof ev.delta === "string") {
+                handle.fullText += ev.delta;
+                if (handle.fullText.length > 32768) {
+                  handle.fullText = handle.fullText.slice(-32768);
+                }
+                handle.summary.outputTail = handle.fullText.slice(-600);
+              }
+            } else if (frame.type === "prompt_result") {
+              if (frame.status === "aborted") {
+                handle.summary.status = "cancelled";
+              } else if (frame.status === "error") {
+                handle.summary.status = "failed";
+                handle.summary.error = extractPromptResultError(frame.error) || "tan worker failed";
+              } else {
+                handle.summary.status = "completed";
+              }
+              handle.summary.endedAt = Date.now();
+              handle.stdinClosed = true;
+              try {
+                const stdin = proc.stdin;
+                if (stdin && typeof stdin !== "number") stdin.end();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore closed pipe
+      }
+      const exitCode = await proc.exited;
+      handle.proc = null;
+      if (handle.summary.status === "running") {
+        handle.summary.status = exitCode === 0 ? "completed" : "failed";
+        handle.summary.endedAt = Date.now();
+        if (exitCode !== 0 && !handle.summary.error) {
+          handle.summary.error = `exited with code ${exitCode}`;
+        }
+      }
+      this.syncTanSnapshot();
+      sendOrchestrationNotification(`omp-zsh ${id} ${handle.summary.status}`, handle.summary.prompt, {
+        env: this.env,
+      });
+    })();
+
+    return { ...summary };
+  }
+
+  private cancelTanWorker(handle: TanWorkerHandle): void {
+    if (handle.summary.status !== "running") return;
+    handle.summary.status = "cancelled";
+    handle.summary.endedAt = Date.now();
+    if (handle.proc) {
+      try {
+        if (!handle.stdinClosed && handle.proc.stdin && typeof handle.proc.stdin !== "number") {
+          handle.proc.stdin.write(`${JSON.stringify({ id: "tan-abort", type: "abort" })}\n`);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        handle.proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+    this.syncTanSnapshot();
+  }
+
+  private stopAllTanWorkers(): number {
+    let count = 0;
+    for (const handle of this.tanWorkers.values()) {
+      if (handle.summary.status === "running") {
+        this.cancelTanWorker(handle);
+        count++;
+      }
+    }
+    return count;
   }
 }
 

@@ -184,7 +184,13 @@ export function buildRunnerOmpCmd(
       ompCmd.push("--plan-yolo-into", args.planYoloInto.trim());
     }
   }
-  if (env[ENV_TERM_COMMANDS] || detectScrollbackBackend(env) !== null) {
+  if (
+    env[ENV_TERM_COMMANDS] ||
+    env.OMP_ZSH_ORCH === "1" ||
+    env.OMP_ZSH_WRITE_GUARD === "1" ||
+    env.OMP_ZSH_RULES_INJECTOR === "1" ||
+    detectScrollbackBackend(env) !== null
+  ) {
     const extPath = fileURLToPath(new URL("./term-context-ext.ts", import.meta.url));
     ompCmd.push("-e", extPath);
   }

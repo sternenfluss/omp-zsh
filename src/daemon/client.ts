@@ -49,6 +49,7 @@ import {
   type OmpSpawnOptions,
 } from "./protocol.ts";
 import { summarizeToolArgs } from "./state.ts";
+import { stopAllOrchestration } from "../next/orch-state.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -1210,12 +1211,21 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     }
 
     const code = await donePromise;
-    if (opts.stateFile && latestSnapshot?.sessionId) {
-      writeStateFile(opts.stateFile, {
-        sessionId: latestSnapshot.sessionId,
-        sessionFile: latestSnapshot.sessionFile,
-        model: latestSnapshot.model,
-      });
+    if (opts.stateFile) {
+      let snapForState = latestSnapshot;
+      if (!snapForState?.sessionId || !snapForState?.sessionFile) {
+        const fresh = await conn.request({ type: "get_snapshot" }, 2000).catch(() => null);
+        if (fresh?.ok && fresh.data?.snapshot) {
+          snapForState = fresh.data.snapshot as DaemonSnapshot;
+        }
+      }
+      if (snapForState?.sessionId) {
+        writeStateFile(opts.stateFile, {
+          sessionId: snapForState.sessionId,
+          sessionFile: snapForState.sessionFile,
+          model: snapForState.model,
+        });
+      }
     }
     return code;
   } finally {
@@ -1353,6 +1363,13 @@ async function cmdSubmit(argv: string[]): Promise<number> {
       if (!steerRes.ok) {
         process.stderr.write(`${RED}${steerRes.error}${RESET}\n`);
         return 1;
+      }
+      if (stateFile && snap.sessionId) {
+        writeStateFile(stateFile, {
+          sessionId: snap.sessionId,
+          sessionFile: snap.sessionFile,
+          model: snap.model,
+        });
       }
       process.stderr.write(`${DIM_GREY}↪ Steered active turn (':q <msg>' queues follow-up · ':watch' attaches)${RESET}\n`);
       return 0;
@@ -1583,7 +1600,7 @@ async function main(): Promise<number> {
   const [subcmd, ...restArgv] = process.argv.slice(2);
   if (!subcmd || subcmd === "--help" || subcmd === "-h") {
     process.stdout.write(
-      "Usage: client.ts <ensure|start|stop|status|submit|watch|steer|queue|abort|btw|approve|hud|release-lease|acquire-lease|sync-session|subagents> [args]\n",
+      "Usage: client.ts <ensure|start|stop|status|submit|watch|steer|queue|abort|stop-all|btw|approve|hud|tan|goal-bg|orch-start|release-lease|acquire-lease|sync-session|subagents> [args]\n",
     );
     return 0;
   }
@@ -1650,6 +1667,14 @@ async function main(): Promise<number> {
         if (snap.todoTotal > 0) process.stdout.write(`todos:    ${snap.todoDone}/${snap.todoTotal}${snap.todoActive ? ` (${snap.todoActive})` : ""}\n`);
         if (runningSubs > 0) process.stdout.write(`subagents:${runningSubs} running\n`);
         if (snap.pendingApprovals.length > 0) process.stdout.write(`approvals:${snap.pendingApprovals.length} pending\n`);
+        if (snap.orchestration) {
+          const o = snap.orchestration;
+          process.stdout.write(`orch:     ${o.kind} [${o.status}] ${o.iteration}/${o.maxIterations} — ${o.objective}\n`);
+        }
+        const runTan = (snap.tanWorkers || []).filter((w) => w.status === "running").length;
+        if ((snap.tanWorkers || []).length > 0) {
+          process.stdout.write(`tan:      ${runTan} running / ${snap.tanWorkers!.length} total\n`);
+        }
         if (snap.hudPaneId) process.stdout.write(`hud pane: ${snap.hudPaneId}\n`);
       }
       return 0;
@@ -1725,6 +1750,280 @@ async function main(): Promise<number> {
         return 1;
       }
       if (!flags.quiet) process.stderr.write(`${DIM_GREY}Sent abort to active turn.${RESET}\n`);
+      return 0;
+    } finally {
+      conn.close();
+    }
+  }
+
+  if (subcmd === "stop-all") {
+    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+    const reason = rest.join(" ").trim() || "stop_command";
+    const parts: string[] = [];
+    if (await pingDaemon(socketPath)) {
+      const conn = await DaemonConnection.connect(socketPath);
+      try {
+        const res = await conn.request({ type: "orch_stop", reason }, 5000);
+        if (res.ok && res.data) {
+          if (res.data.abortedTurn) parts.push("active turn");
+          if (res.data.stoppedLoop) parts.push("daemon loop");
+          const tanN = Number(res.data.cancelledTan || 0);
+          if (tanN > 0) parts.push(`${tanN} tan worker(s)`);
+          const fsLoops = Array.isArray(res.data.stoppedLoops) ? res.data.stoppedLoops.length : 0;
+          if (fsLoops > 0) parts.push(`${fsLoops} persisted loop(s)`);
+          if (typeof res.data.stoppedBoulder === "string" && res.data.stoppedBoulder) {
+            parts.push(`boulder '${res.data.stoppedBoulder}'`);
+          }
+        }
+      } finally {
+        conn.close();
+      }
+    } else {
+      const fsStopped = stopAllOrchestration(cwd, reason);
+      if (fsStopped.stoppedLoops.length > 0) parts.push(`${fsStopped.stoppedLoops.length} loop(s)`);
+      if (fsStopped.stoppedBoulder) parts.push(`boulder '${fsStopped.stoppedBoulder}'`);
+    }
+    if (!flags.quiet) {
+      if (parts.length > 0) {
+        process.stderr.write(`${YELLOW}Stopped:${RESET} ${parts.join(", ")}\n`);
+      } else {
+        process.stderr.write(`${DIM_GREY}Nothing active to stop.${RESET}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (subcmd === "tan") {
+    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+    const action = (rest[0] || "list").toLowerCase();
+    if (action === "list" || action === "ls") {
+      if (!(await pingDaemon(socketPath))) {
+        process.stderr.write(`${DIM_GREY}No active :tan workers (omp-zshd stopped). Start one with ':tan <task>'.${RESET}\n`);
+        return 0;
+      }
+      const conn = await DaemonConnection.connect(socketPath);
+      try {
+        const res = await conn.request({ type: "tan_list" });
+        if (!res.ok) {
+          process.stderr.write(`${RED}${res.error}${RESET}\n`);
+          return 1;
+        }
+        const workers = (res.data?.workers as Array<Record<string, unknown>> | undefined) || [];
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify(workers, null, 2)}\n`);
+          return 0;
+        }
+        if (workers.length === 0) {
+          process.stderr.write(`${DIM_GREY}No :tan workers in this shell. Start one with ':tan <task>'.${RESET}\n`);
+          return 0;
+        }
+        for (const w of workers) {
+          const st = String(w.status || "running");
+          const icon = st === "running" ? `${YELLOW}⚡${RESET}` : st === "completed" ? `${GREEN}✓${RESET}` : `${RED}✗${RESET}`;
+          process.stdout.write(`${icon} ${w.id} [${st}] ${w.prompt}\n`);
+        }
+        return 0;
+      } finally {
+        conn.close();
+      }
+    }
+
+    if (action === "show" || action === "cancel" || action === "inject" || action === "steer") {
+      const workerId = rest[1];
+      if (!workerId) {
+        process.stderr.write(`${RED}Usage: :tan ${action} <worker-id>${action === "steer" ? " <message>" : ""}${RESET}\n`);
+        return 1;
+      }
+      if (!(await pingDaemon(socketPath))) {
+        process.stderr.write(`${RED}No omp-zshd daemon running.${RESET}\n`);
+        return 1;
+      }
+      const conn = await DaemonConnection.connect(socketPath);
+      try {
+        if (action === "show") {
+          const res = await conn.request({ type: "tan_show", workerId });
+          if (!res.ok) {
+            process.stderr.write(`${RED}${res.error}${RESET}\n`);
+            return 1;
+          }
+          process.stdout.write(`${String(res.data?.output || "(no output yet)")}\n`);
+          return 0;
+        }
+        if (action === "cancel") {
+          const res = await conn.request({ type: "tan_cancel", workerId });
+          if (!res.ok) {
+            process.stderr.write(`${RED}${res.error}${RESET}\n`);
+            return 1;
+          }
+          process.stderr.write(`${YELLOW}Cancelled ${workerId}.${RESET}\n`);
+          return 0;
+        }
+        if (action === "inject") {
+          const res = await conn.request({ type: "tan_inject", workerId });
+          if (!res.ok) {
+            process.stderr.write(`${RED}${res.error}${RESET}\n`);
+            return 1;
+          }
+          if (res.data?.injected) {
+            process.stderr.write(`${GREEN}Injected ${workerId} result into main session (${res.data.mode}).${RESET}\n`);
+          } else {
+            process.stdout.write(`${String(res.data?.text || "")}\n`);
+          }
+          return 0;
+        }
+        const msg = rest.slice(2).join(" ").trim();
+        if (!msg) {
+          process.stderr.write(`${RED}Usage: :tan steer <worker-id> <message>${RESET}\n`);
+          return 1;
+        }
+        const res = await conn.request({ type: "tan_steer", workerId, message: msg });
+        if (!res.ok) {
+          process.stderr.write(`${RED}${res.error}${RESET}\n`);
+          return 1;
+        }
+        process.stderr.write(`${DIM_GREY}↪ Steered ${workerId}: ${msg}${RESET}\n`);
+        return 0;
+      } finally {
+        conn.close();
+      }
+    }
+
+    // Spawn a new background :tan worker (auto-ensures daemon)
+    const prompt = (action === "spawn" ? rest.slice(1) : rest).join(" ").trim();
+    if (!prompt) {
+      process.stderr.write(`${RED}Usage: :tan <task> | :tan list|show|steer|inject|cancel <id>${RESET}\n`);
+      return 1;
+    }
+    const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
+    const conn = await DaemonConnection.connect(sock);
+    try {
+      const res = await conn.request({
+        type: "tan_spawn",
+        prompt,
+        cwd,
+        model: typeof flags.model === "string" ? flags.model : undefined,
+      });
+      if (!res.ok) {
+        process.stderr.write(`${RED}${res.error}${RESET}\n`);
+        return 1;
+      }
+      const worker = res.data?.worker as Record<string, unknown> | undefined;
+      process.stderr.write(
+        `${CYAN}⚡ Spawned ${worker?.id || "tan"} in background${RESET} — check with ':tan list', ':tan show ${worker?.id || ""}', or ':ops'\n`,
+      );
+      return 0;
+    } finally {
+      conn.close();
+    }
+  }
+
+  if (subcmd === "goal-bg") {
+    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+    const op = (rest[0] || "get") as "get" | "create" | "resume" | "pause" | "drop";
+    const objective = rest.slice(1).join(" ").trim() || undefined;
+    const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
+    const conn = await DaemonConnection.connect(sock);
+    try {
+      const res = await conn.request({
+        type: "goal",
+        op,
+        objective,
+        spawn: {
+          cwd,
+          sessionId: typeof flags.session === "string" ? flags.session : undefined,
+          model: typeof flags.model === "string" ? flags.model : undefined,
+          scrollbackEnv: collectScrollbackEnv(),
+        },
+      });
+      if (!res.ok) {
+        process.stderr.write(`${RED}${res.error}${RESET}\n`);
+        return 1;
+      }
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
+      } else {
+        process.stderr.write(
+          `${CYAN}◎ Goal '${op}' dispatched in background${RESET}${objective ? `: ${objective}` : ""} (':watch' to stream, ':stop' to pause)\n`,
+        );
+      }
+      return 0;
+    } finally {
+      conn.close();
+    }
+  }
+
+  if (subcmd === "orch-start") {
+    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+    const kind = (rest[0] === "ulw-execute" ? "ulw-execute" : "ralph") as "ralph" | "ulw-execute";
+    let planSlug: string | undefined;
+    let completionPromise: string | undefined;
+    let maxIterations: number | undefined;
+    let verifyGate: boolean | undefined;
+    let includeQa = false;
+    let worktreePath: string | boolean | undefined;
+    let makePr = false;
+    let ship = false;
+    const checkCommands: string[] = [];
+    const pos: string[] = [];
+    for (let i = 1; i < rest.length; i++) {
+      const tok = rest[i]!;
+      if ((tok === "--promise" || tok === "--completion-promise") && i + 1 < rest.length) {
+        completionPromise = rest[++i]!;
+      } else if (tok.startsWith("--promise=")) {
+        completionPromise = tok.slice("--promise=".length);
+      } else if (tok.startsWith("--completion-promise=")) {
+        completionPromise = tok.slice("--completion-promise=".length);
+      } else if ((tok === "--max" || tok === "--max-iterations") && i + 1 < rest.length) {
+        maxIterations = Number.parseInt(rest[++i]!, 10) || undefined;
+      } else if (tok === "--verify-gate" || tok === "--verify") {
+        verifyGate = true;
+      } else if (tok === "--no-verify-gate" || tok === "--no-verify") {
+        verifyGate = false;
+      } else if (tok === "--qa") {
+        includeQa = true;
+      } else if ((tok === "--check" || tok === "-c") && i + 1 < rest.length) {
+        checkCommands.push(rest[++i]!);
+      } else if (tok === "--worktree") {
+        const next = rest[i + 1];
+        worktreePath = next && !next.startsWith("-") ? rest[++i]! : true;
+      } else if (tok === "--make-pr") {
+        makePr = true;
+      } else if (tok === "--ship") {
+        ship = true;
+        makePr = true;
+      } else {
+        pos.push(tok);
+      }
+    }
+    const objective = kind === "ralph" ? pos.join(" ").trim() : undefined;
+    if (kind === "ulw-execute" && pos[0]) planSlug = pos[0];
+    const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
+    const conn = await DaemonConnection.connect(sock);
+    try {
+      const res = await conn.request({
+        type: "orch_start",
+        kind,
+        objective,
+        planSlug,
+        completionPromise,
+        maxIterations,
+        verifyGate,
+        includeQa,
+        checkCommands: checkCommands.length > 0 ? checkCommands : undefined,
+        worktreePath,
+        makePr: makePr || undefined,
+        ship: ship || undefined,
+        model: typeof flags.model === "string" ? flags.model : undefined,
+        cwd,
+      });
+      if (!res.ok) {
+        process.stderr.write(`${RED}${res.error}${RESET}\n`);
+        return 1;
+      }
+      const label = kind === "ulw-execute" ? `🪨 boulder '${planSlug || "active"}'` : `♾ ralph`;
+      process.stderr.write(
+        `${CYAN}${label} started in background${RESET} — inspect with ':boulder status', ':ops', or halt with ':stop'\n`,
+      );
       return 0;
     } finally {
       conn.close();

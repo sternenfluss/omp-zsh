@@ -15,6 +15,7 @@ import {
   type CommandExecutor,
   type ScrollbackScope,
 } from "./next/scrollback.ts";
+import { registerOrchestrationExtensions } from "./next/orch-ext.ts";
 
 export const ENV_TUI_EXIT_STATE_FILE = "_OMP_ZSH_TUI_EXIT_STATE_FILE";
 
@@ -87,6 +88,10 @@ export interface OmpExtensionAPI {
   getThinkingLevel?: () => string | undefined;
   zod?: {
     object: (shape: Record<string, unknown>) => unknown;
+    string: () => {
+      describe: (d: string) => unknown;
+      optional: () => { describe: (d: string) => unknown };
+    };
     number: () => {
       int: () => {
         min: (n: number) => {
@@ -97,6 +102,7 @@ export interface OmpExtensionAPI {
       };
     };
     enum: (values: [string, ...string[]]) => {
+      describe: (d: string) => unknown;
       optional: () => { describe: (d: string) => unknown };
     };
   };
@@ -104,6 +110,7 @@ export interface OmpExtensionAPI {
     Type: {
       Object: (props: Record<string, unknown>) => unknown;
       Optional: (schema: unknown) => unknown;
+      String: (opts?: Record<string, unknown>) => unknown;
       Integer: (opts?: Record<string, unknown>) => unknown;
       Union: (schemas: unknown[], opts?: Record<string, unknown>) => unknown;
       Literal: (val: string) => unknown;
@@ -116,6 +123,13 @@ export interface OmpExtensionAPI {
       event: BeforeAgentStartEvent,
       ctx: OmpExtensionContext,
     ) => BeforeAgentStartResult | undefined | Promise<BeforeAgentStartResult | undefined>,
+  ): void;
+  on(
+    event: "tool_call",
+    handler: (
+      event: unknown,
+      ctx: OmpExtensionContext,
+    ) => { block?: boolean; reason?: string } | undefined | Promise<{ block?: boolean; reason?: string } | undefined>,
   ): void;
   on(
     event: "agent_start",
@@ -286,6 +300,7 @@ export default function ompZshTermContext(
       },
     });
   }
+  registerOrchestrationExtensions(pi, env);
   pi.on("session_start", (_event, ctx) => {
     if (ctx?.agent?.kind && ctx.agent.kind !== "main") return;
     if (startCaptured) return;

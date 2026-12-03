@@ -62,6 +62,29 @@ export interface ParkedUiRequestSummary {
   claimedByClientId?: string;
   parkedAt: number;
 }
+export interface TanWorkerSummary {
+  id: string;
+  prompt: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  startedAt: number;
+  endedAt?: number;
+  sessionId?: string;
+  sessionFile?: string;
+  outputTail: string;
+  error?: string;
+}
+
+export interface OrchestrationSummary {
+  kind: "ralph" | "goal" | "ulw-execute" | "autoresearch";
+  id: string;
+  status: "running" | "verifying" | "paused" | "completed" | "stopped" | "max_iterations" | "failed";
+  objective: string;
+  iteration: number;
+  maxIterations: number;
+  planSlug?: string;
+  planDone?: number;
+  planTotal?: number;
+}
 
 export type DaemonRunStatus = "idle" | "running" | "tui_lease";
 
@@ -89,6 +112,8 @@ export interface DaemonSnapshot {
   btw?: BtwLiveState;
   hudPaneId?: string;
   streamTail: string[];
+  tanWorkers?: TanWorkerSummary[];
+  orchestration?: OrchestrationSummary;
   updatedAt: number;
 }
 
@@ -140,6 +165,40 @@ export type DaemonClientRequest =
   | { reqId: string; type: "get_subagents" }
   | { reqId: string; type: "steer_subagent"; subagentId: string; message: string }
   | { reqId: string; type: "cancel_subagent"; subagentId: string }
+  | { reqId: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
+  | {
+      reqId: string;
+      type: "goal";
+      op: "get" | "create" | "resume" | "pause" | "drop";
+      objective?: string;
+      tokenBudget?: number;
+      spawn?: OmpSpawnOptions;
+    }
+  | { reqId: string; type: "tan_spawn"; prompt: string; cwd?: string; model?: string }
+  | { reqId: string; type: "tan_list" }
+  | { reqId: string; type: "tan_show"; workerId: string }
+  | { reqId: string; type: "tan_steer"; workerId: string; message: string }
+  | { reqId: string; type: "tan_inject"; workerId: string }
+  | { reqId: string; type: "tan_cancel"; workerId: string }
+  | {
+      reqId: string;
+      type: "orch_start";
+      kind: "ralph" | "ulw-execute";
+      objective?: string;
+      planSlug?: string;
+      completionPromise?: string;
+      maxIterations?: number;
+      verifyGate?: boolean;
+      includeQa?: boolean;
+      checkCommands?: string[];
+      worktreePath?: string | boolean;
+      makePr?: boolean;
+      ship?: boolean;
+      model?: string;
+      cwd?: string;
+    }
+  | { reqId: string; type: "orch_status" }
+  | { reqId: string; type: "orch_stop"; reason?: string }
   | { reqId: string; type: "ui_list" }
   | { reqId: string; type: "ui_claim"; requestId: string }
   | { reqId: string; type: "ui_release"; requestId: string }
@@ -227,6 +286,16 @@ function sanitizeStatusValue(value: string | undefined): string {
  */
 export function formatStatusFile(snapshot: DaemonSnapshot): string {
   const subagentsRunning = snapshot.subagents.filter((s) => s.status === "running").length;
+  const tanRunning = (snapshot.tanWorkers || []).filter((w) => w.status === "running").length;
+  const orch = snapshot.orchestration;
+  let orchLabel = "";
+  if (orch && (orch.status === "running" || orch.status === "verifying")) {
+    if (orch.kind === "ulw-execute" && typeof orch.planTotal === "number" && orch.planTotal > 0) {
+      orchLabel = `${orch.planSlug || "plan"} ${orch.planDone ?? 0}/${orch.planTotal}`;
+    } else {
+      orchLabel = `${orch.iteration}/${orch.maxIterations}`;
+    }
+  }
   const lines = [
     `version=1`,
     `daemon_pid=${snapshot.daemonPid}`,
@@ -242,6 +311,10 @@ export function formatStatusFile(snapshot: DaemonSnapshot): string {
     `queue_steering=${snapshot.queuedMessages.steering.length}`,
     `queue_followup=${snapshot.queuedMessages.followUp.length}`,
     `subagents_running=${subagentsRunning}`,
+    `tan_running=${tanRunning}`,
+    `orch_kind=${sanitizeStatusValue(orch && (orch.status === "running" || orch.status === "verifying") ? orch.kind : "")}`,
+    `orch_status=${sanitizeStatusValue(orch?.status)}`,
+    `orch_label=${sanitizeStatusValue(orchLabel)}`,
     `pending_approvals=${snapshot.pendingApprovals.length}`,
     `hud_pane=${sanitizeStatusValue(snapshot.hudPaneId)}`,
     `updated_at=${Math.floor(snapshot.updatedAt / 1000)}`,
