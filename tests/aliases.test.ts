@@ -147,7 +147,7 @@ print -r -- "changemodel_rc=$?"
       const calls = readFileSync(logFile, "utf8");
       expect(calls).toMatch(/src\/settings\.ts --state-file .* -- list/);
       expect(calls).toMatch(/src\/rpc-cmd\.ts compact --session sess-1234 -- soft/);
-      expect(calls).toMatch(/src\/rpc-cmd\.ts handoff --session sess-1234 -- focus/);
+      expect(calls).toMatch(/src\/rpc-cmd\.ts handoff --session sess-1234 --state-file .* -- focus/);
       expect(calls).toMatch(/src\/rpc-cmd\.ts rename --session sess-1234 -- My Title/);
       expect(calls).toMatch(/src\/rpc-cmd\.ts tree --session sess-1234 --state-file .* -- -c/);
       expect(calls).toMatch(/src\/rpc-cmd\.ts branch --session sess-1234 --state-file/);
@@ -176,6 +176,50 @@ print -r -- "changemodel_rc=$?"
       expect(calls).toMatch(/src\/agents\.ts list --primary/);
       expect(calls).toMatch(/src\/cli\.ts sessions-resolve .* -- abc/);
       expect(calls).toContain("OMP:commit");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(":handoff switches active OMP_ZSH_SESSION_ID to the new handoff session and remembers previous", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-handoff-"));
+    const oldFile = join(root, "old.jsonl");
+    const newFile = join(root, "new.jsonl");
+    writeFileSync(oldFile, '{"type":"session","id":"sess-old-1"}\n', "utf8");
+    writeFileSync(newFile, '{"type":"session","id":"sess-new-2"}\n', "utf8");
+    try {
+      const script = `
+export OMP_ZSH_SESSION_ID="sess-old-1"
+export OMP_ZSH_SESSION_FILE=${JSON.stringify(oldFile)}
+export OMP_ZSH_BTW_ID="btw-old"
+bun() {
+  local sf=""
+  while (( $# > 0 )); do
+    if [[ "$1" == "--state-file" ]]; then
+      sf="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  if [[ -n "$sf" ]]; then
+    cat > "$sf" <<'EOF'
+OMP_ZSH_ACTION='handoff'
+OMP_ZSH_SESSION_ID='sess-new-2'
+OMP_ZSH_SESSION_FILE=${JSON.stringify(newFile)}
+OMP_ZSH_MODEL='openai/gpt-5.4:high'
+OMP_ZSH_SESSION_TITLE='Compacted Handoff'
+EOF
+  fi
+  return 0
+}
+_omp_zsh_dispatch ':handoff focus on tests' 2>/dev/null
+print -r -- "cur=$OMP_ZSH_SESSION_ID prev=$OMP_ZSH_PREV_SESSION_ID btw=$OMP_ZSH_BTW_ID"
+`;
+      const res = runZsh(script);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("Handed off to sess-new (openai/gpt-5.4:high): Compacted Handoff");
+      expect(res.stdout).toContain("cur=sess-new-2 prev=sess-old-1 btw=");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

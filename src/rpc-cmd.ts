@@ -5,8 +5,9 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
+import { splitModelSpec } from "./models.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
-import { discoverSessionFamily, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
+import { discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 import {
   buildUnifiedTreeModel,
   formatGraphFzfLines,
@@ -2261,6 +2262,8 @@ interface RpcSessionHandle {
 interface OpenRpcSessionOptions {
   sessionId?: string;
   noSession?: boolean;
+  model?: string;
+  serviceTier?: string;
 }
 
 async function openRpcSession(
@@ -2273,6 +2276,14 @@ async function openRpcSession(
     ompCmd.push("--no-session");
   } else {
     ompCmd.push("--resume", options.sessionId);
+  }
+  if (options.model) {
+    const { model, thinking } = splitModelSpec(options.model);
+    if (model) ompCmd.push("--model", model);
+    if (thinking) ompCmd.push("--thinking", thinking);
+  }
+  if (options.serviceTier) {
+    ompCmd.push("--service-tier", options.serviceTier);
   }
 
   const proc = Bun.spawn(ompCmd, {
@@ -2287,7 +2298,7 @@ async function openRpcSession(
     {
       resolve: (resp: RpcResponse) => void;
       reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
+      timer?: ReturnType<typeof setTimeout>;
     }
   >();
   const eventListeners = new Set<(frame: Record<string, unknown>) => void>();
@@ -2320,7 +2331,7 @@ async function openRpcSession(
     if (type === "response" && typeof frame.id === "string") {
       const waiter = pendingReqs.get(frame.id);
       if (waiter) {
-        clearTimeout(waiter.timer);
+        if (waiter.timer !== undefined) clearTimeout(waiter.timer);
         pendingReqs.delete(frame.id);
         waiter.resolve(frame as unknown as RpcResponse);
         return;
@@ -2367,7 +2378,7 @@ async function openRpcSession(
     const errMsg = stderrChunks.join("").trim() || "omp RPC process exited unexpectedly";
     readyDeferred.reject(new Error(errMsg));
     for (const [id, waiter] of pendingReqs) {
-      clearTimeout(waiter.timer);
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
       pendingReqs.delete(id);
       waiter.reject(new Error(errMsg));
     }
@@ -2377,10 +2388,13 @@ async function openRpcSession(
     request(cmd: Record<string, unknown>, timeoutMs = 120_000): Promise<RpcResponse> {
       const id = `cmd-${++reqSeq}`;
       const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
-      const timer = setTimeout(() => {
-        pendingReqs.delete(id);
-        reject(new Error(`RPC command '${String(cmd.type)}' timed out`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              pendingReqs.delete(id);
+              reject(new Error(`RPC command '${String(cmd.type)}' timed out`));
+            }, timeoutMs)
+          : undefined;
       pendingReqs.set(id, { resolve, reject, timer });
       sendRaw({ ...cmd, id });
       return promise;
@@ -2417,6 +2431,28 @@ async function openRpcSession(
           // ignore
         }
       }
+      const exitedCleanly = await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1500)),
+      ]);
+      if (!exitedCleanly) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        const exitedTerm = await Promise.race([
+          proc.exited.then(() => true),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
+        ]);
+        if (!exitedTerm) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
       await Promise.allSettled([stdoutPromise, stderrPromise, proc.exited]);
     },
   };
@@ -2437,6 +2473,8 @@ function parseCli(argv: string[]): {
   sessionFile?: string;
   stateFile?: string;
   activeBtwId?: string;
+  model?: string;
+  serviceTier?: string;
   rest: string[];
 } {
   const sub = argv[0] || "";
@@ -2444,6 +2482,8 @@ function parseCli(argv: string[]): {
   let sessionFile: string | undefined;
   let stateFile: string | undefined;
   let activeBtwId: string | undefined;
+  let model: string | undefined;
+  let serviceTier: string | undefined;
   const rest: string[] = [];
   let afterDash = false;
 
@@ -2463,11 +2503,100 @@ function parseCli(argv: string[]): {
       stateFile = argv[++i];
     } else if (a === "--active-btw" && i + 1 < argv.length) {
       activeBtwId = argv[++i];
+    } else if (a === "--model" && i + 1 < argv.length) {
+      model = argv[++i];
+    } else if (a === "--service-tier" && i + 1 < argv.length) {
+      serviceTier = argv[++i];
     } else {
       rest.push(a);
     }
   }
-  return { sub, sessionId, sessionFile, stateFile, activeBtwId, rest };
+  return { sub, sessionId, sessionFile, stateFile, activeBtwId, model, serviceTier, rest };
+}
+
+function parseEnvTimeoutMs(envKey: string): number {
+  const raw = process.env[envKey]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return 0;
+  const sec = Number(raw);
+  return Number.isSafeInteger(sec) && sec > 0 ? sec * 1_000 : 0;
+}
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+async function runMaintenanceRpc(
+  rpc: RpcSessionHandle,
+  cmd: Record<string, unknown>,
+  label: string,
+  timeoutMs: number,
+): Promise<{ aborted: true } | { aborted: false; resp: RpcResponse }> {
+  const isTTY = Boolean(process.stderr.isTTY);
+  const startedAt = Date.now();
+  let frameIdx = 0;
+  let statusDetail = "";
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let aborted = false;
+
+  const renderSpinner = () => {
+    if (!isTTY) return;
+    const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+    const suffix = statusDetail ? ` · ${statusDetail}` : "";
+    const timePart = elapsedSec > 0 ? ` (${elapsedSec}s · Ctrl-C to cancel)` : " (Ctrl-C to cancel)";
+    process.stderr.write(`\r\x1b[2K${DIM}${SPINNER_FRAMES[frameIdx]} ${label}${suffix}${timePart}${RESET}`);
+  };
+  const clearSpinner = () => {
+    if (timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+    if (isTTY) process.stderr.write("\r\x1b[2K");
+  };
+
+  if (isTTY) {
+    renderSpinner();
+    timer = setInterval(() => {
+      frameIdx = (frameIdx + 1) % SPINNER_FRAMES.length;
+      renderSpinner();
+    }, 100);
+  } else {
+    process.stderr.write(`${DIM}${label}${RESET}\n`);
+  }
+
+  const unsub = rpc.onEvent((frame) => {
+    if (frame.type === "extension_ui_request" && frame.method === "notify" && typeof frame.message === "string") {
+      const msg = frame.message.trim();
+      if (msg) {
+        statusDetail = msg.slice(0, 80);
+        if (!isTTY) process.stderr.write(`${DIM}${msg}${RESET}\n`);
+        else renderSpinner();
+      }
+    } else if (frame.type === "auto_retry_start") {
+      const attempt = typeof frame.attempt === "number" ? frame.attempt : "";
+      const delay = typeof frame.delayMs === "number" ? `${Math.ceil(frame.delayMs / 1000)}s` : "";
+      statusDetail = `retrying${attempt ? ` #${attempt}` : ""}${delay ? ` in ${delay}` : ""}`;
+      if (!isTTY) process.stderr.write(`${DIM}${label} (${statusDetail})${RESET}\n`);
+      else renderSpinner();
+    }
+  });
+
+  const abortDeferred = Promise.withResolvers<{ aborted: true }>();
+  const onSigint = () => {
+    if (aborted) return;
+    aborted = true;
+    void rpc.request({ type: "abort_compaction" }, 2000).catch(() => {});
+    abortDeferred.resolve({ aborted: true });
+  };
+  process.on("SIGINT", onSigint);
+
+  try {
+    const reqPromise = rpc
+      .request(cmd, timeoutMs)
+      .then((resp) => ({ aborted: false as const, resp }));
+    return await Promise.race([reqPromise, abortDeferred.promise]);
+  } finally {
+    process.off("SIGINT", onSigint);
+    unsub();
+    clearSpinner();
+  }
 }
 
 function extractCommandOutput(frame: Record<string, unknown>): string {
@@ -2676,7 +2805,7 @@ async function runLogoutFlow(
   return 0;
 }
 async function main(): Promise<number> {
-  const { sub, sessionId, sessionFile, stateFile, activeBtwId, rest } = parseCli(process.argv.slice(2));
+  const { sub, sessionId, sessionFile, stateFile, activeBtwId, model, serviceTier, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
       `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|branch|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
@@ -2896,8 +3025,8 @@ async function main(): Promise<number> {
       sub === "login" || sub === "logout"
         ? { noSession: true }
         : sessionId
-          ? { sessionId }
-          : { noSession: true };
+          ? { sessionId, model, serviceTier }
+          : { noSession: true, model, serviceTier };
     const showSpinner =
       (sub === "tools" || sub === "login") && Boolean(process.stderr.isTTY);
     if (showSpinner) {
@@ -2935,8 +3064,17 @@ async function main(): Promise<number> {
         if (cmd.type === "prompt") {
           return await runSlashPrompt(rpc, String(cmd.message));
         }
-        process.stderr.write(`${DIM}Compacting session context…${RESET}\n`);
-        const resp = await rpc.request(cmd, 180_000);
+        const compactResult = await runMaintenanceRpc(
+          rpc,
+          cmd,
+          "Compacting session context…",
+          parseEnvTimeoutMs("OMP_ZSH_COMPACT_TIMEOUT"),
+        );
+        if (compactResult.aborted) {
+          process.stderr.write(`${DIM}Compaction cancelled.${RESET}\n`);
+          return 130;
+        }
+        const resp = compactResult.resp;
         if (!resp.success) {
           process.stderr.write(`${RED}${resp.error || "Compaction failed"}${RESET}\n`);
           return 1;
@@ -2955,11 +3093,17 @@ async function main(): Promise<number> {
       }
       case "handoff": {
         const focus = rest.join(" ").trim();
-        process.stderr.write(`${DIM}Generating handoff summary…${RESET}\n`);
-        const resp = await rpc.request(
+        const handoffResult = await runMaintenanceRpc(
+          rpc,
           focus ? { type: "handoff", customInstructions: focus } : { type: "handoff" },
-          180_000,
+          "Generating handoff summary…",
+          parseEnvTimeoutMs("OMP_ZSH_HANDOFF_TIMEOUT"),
         );
+        if (handoffResult.aborted) {
+          process.stderr.write(`${DIM}Handoff cancelled.${RESET}\n`);
+          return 130;
+        }
+        const resp = handoffResult.resp;
         if (!resp.success) {
           process.stderr.write(`${RED}${resp.error || "Handoff failed"}${RESET}\n`);
           return 1;
@@ -2970,6 +3114,34 @@ async function main(): Promise<number> {
           return 0;
         }
         const saved = typeof data.savedPath === "string" ? data.savedPath : "";
+        const st = await rpc.request({ type: "get_state" }, 15_000).catch(() => null);
+        const sdata = st && st.success && st.data && typeof st.data === "object"
+          ? (st.data as Record<string, unknown>)
+          : {};
+        const savedSessionId = saved && saved.endsWith(".jsonl") ? extractSessionIdFromFile(saved) || "" : "";
+        const newId =
+          (typeof data.sessionId === "string" && data.sessionId) ||
+          (typeof sdata.sessionId === "string" && sdata.sessionId && sdata.sessionId !== sessionId ? sdata.sessionId : "") ||
+          savedSessionId ||
+          (typeof sdata.sessionId === "string" && sdata.sessionId) ||
+          "";
+        const newFile =
+          (typeof data.sessionFile === "string" && data.sessionFile) ||
+          (typeof sdata.sessionFile === "string" && sdata.sessionFile && sdata.sessionFile !== sessionFile ? sdata.sessionFile : "") ||
+          (saved && saved.endsWith(".jsonl") ? saved : "") ||
+          (newId ? findSessionFile(newId) || "" : "");
+        const switched = Boolean(newId && newId !== sessionId);
+        if (switched && stateFile) {
+          const model = (newFile && readSessionModel(newFile)) || "";
+          const title = typeof sdata.sessionName === "string" ? sdata.sessionName : "";
+          writeVars(stateFile, {
+            OMP_ZSH_ACTION: "handoff",
+            OMP_ZSH_SESSION_ID: newId,
+            OMP_ZSH_SESSION_FILE: newFile,
+            OMP_ZSH_MODEL: model,
+            OMP_ZSH_SESSION_TITLE: title,
+          });
+        }
         process.stdout.write(saved ? `${GREEN}✓${RESET} Handoff saved: ${saved}\n` : `${GREEN}✓${RESET} Handoff completed.\n`);
         return 0;
       }
