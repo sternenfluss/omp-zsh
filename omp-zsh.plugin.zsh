@@ -904,6 +904,17 @@ _omp_zsh_apply_session_state() {
         _omp_zsh_dim "Forked into ${short_id} (${OMP_ZSH_MODEL:-default})"
       fi
       ;;
+    handoff)
+      _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
+      export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
+      export OMP_ZSH_BTW_ID=""
+      local short_id="${OMP_ZSH_SESSION_ID[1,8]}"
+      if [[ -n "$OMP_ZSH_SESSION_TITLE" ]]; then
+        _omp_zsh_dim "Handed off to ${short_id} (${OMP_ZSH_MODEL:-default}): ${OMP_ZSH_SESSION_TITLE}"
+      else
+        _omp_zsh_dim "Handed off to ${short_id} (${OMP_ZSH_MODEL:-default})"
+      fi
+      ;;
     branch_fork)
       _omp_zsh_remember_prev_session "$prev_id" "$prev_file" "$OMP_ZSH_SESSION_ID"
       export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
@@ -1616,7 +1627,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      compact|co|handoff|ho|shake|rename|rn|context)
+      compact|co|shake|rename|rn|context)
         _omp_zsh_prune_stale_session || true
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
           _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
@@ -1625,7 +1636,6 @@ _omp_zsh_dispatch() {
         local rpc_sub="$cmd"
         case "$rpc_sub" in
           co) rpc_sub="compact" ;;
-          ho) rpc_sub="handoff" ;;
           rn) rpc_sub="rename" ;;
         esac
         local -a rpc_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID")
@@ -1635,6 +1645,27 @@ _omp_zsh_dispatch() {
         fi
         bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${rpc_args[@]}"
         return $?
+        ;;
+      handoff|ho)
+        _omp_zsh_prune_stale_session || true
+        if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
+          _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
+          return 1
+        fi
+        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+        local -a ho_args=(handoff --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        if [[ -n "$arg" ]]; then
+          local -a parsed_ho=("${(Q)${(z)arg}[@]}")
+          ho_args+=(-- "${parsed_ho[@]}")
+        fi
+        bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
+        rc=$?
+        if (( rc == 0 )); then
+          _omp_zsh_apply_session_state "$state_file"
+          rc=$?
+        fi
+        rm -f "$state_file"
+        return $rc
         ;;
       btw|';')
         _omp_zsh_prune_stale_session || true
