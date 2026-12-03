@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
-import { discoverSessionFamily, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
+import { discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 import {
   buildUnifiedTreeModel,
   formatGraphFzfLines,
@@ -2970,6 +2970,34 @@ async function main(): Promise<number> {
           return 0;
         }
         const saved = typeof data.savedPath === "string" ? data.savedPath : "";
+        const st = await rpc.request({ type: "get_state" }, 15_000).catch(() => null);
+        const sdata = st && st.success && st.data && typeof st.data === "object"
+          ? (st.data as Record<string, unknown>)
+          : {};
+        const savedSessionId = saved && saved.endsWith(".jsonl") ? extractSessionIdFromFile(saved) || "" : "";
+        const newId =
+          (typeof data.sessionId === "string" && data.sessionId) ||
+          (typeof sdata.sessionId === "string" && sdata.sessionId && sdata.sessionId !== sessionId ? sdata.sessionId : "") ||
+          savedSessionId ||
+          (typeof sdata.sessionId === "string" && sdata.sessionId) ||
+          "";
+        const newFile =
+          (typeof data.sessionFile === "string" && data.sessionFile) ||
+          (typeof sdata.sessionFile === "string" && sdata.sessionFile && sdata.sessionFile !== sessionFile ? sdata.sessionFile : "") ||
+          (saved && saved.endsWith(".jsonl") ? saved : "") ||
+          (newId ? findSessionFile(newId) || "" : "");
+        const switched = Boolean(newId && newId !== sessionId);
+        if (switched && stateFile) {
+          const model = (newFile && readSessionModel(newFile)) || "";
+          const title = typeof sdata.sessionName === "string" ? sdata.sessionName : "";
+          writeVars(stateFile, {
+            OMP_ZSH_ACTION: "handoff",
+            OMP_ZSH_SESSION_ID: newId,
+            OMP_ZSH_SESSION_FILE: newFile,
+            OMP_ZSH_MODEL: model,
+            OMP_ZSH_SESSION_TITLE: title,
+          });
+        }
         process.stdout.write(saved ? `${GREEN}✓${RESET} Handoff saved: ${saved}\n` : `${GREEN}✓${RESET} Handoff completed.\n`);
         return 0;
       }
