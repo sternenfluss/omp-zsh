@@ -1639,6 +1639,10 @@ _omp_zsh_dispatch() {
           rn) rpc_sub="rename" ;;
         esac
         local -a rpc_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID")
+        if [[ "$rpc_sub" == "compact" ]]; then
+          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && rpc_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && rpc_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+        fi
         if [[ -n "$arg" ]]; then
           local -a parsed_args=("${(Q)${(z)arg}[@]}")
           rpc_args+=(-- "${parsed_args[@]}")
@@ -1654,6 +1658,8 @@ _omp_zsh_dispatch() {
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
         local -a ho_args=(handoff --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+        [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
         if [[ -n "$arg" ]]; then
           local -a parsed_ho=("${(Q)${(z)arg}[@]}")
           ho_args+=(-- "${parsed_ho[@]}")
