@@ -2006,6 +2006,10 @@ _omp_zsh_dispatch() {
           rn) rpc_sub="rename" ;;
         esac
         local -a rpc_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID")
+        if [[ "$rpc_sub" == "compact" ]]; then
+          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && rpc_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && rpc_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+        fi
         if [[ -n "$arg" ]]; then
           local -a parsed_args=("${(Q)${(z)arg}[@]}")
           rpc_args+=(-- "${parsed_args[@]}")
@@ -2020,13 +2024,26 @@ _omp_zsh_dispatch() {
           return 1
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a ho_args=(handoff --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
-        if [[ -n "$arg" ]]; then
-          local -a parsed_ho=("${(Q)${(z)arg}[@]}")
-          ho_args+=(-- "${parsed_ho[@]}")
+        local -a parsed_ho=()
+        [[ -n "$arg" ]] && parsed_ho=("${(Q)${(z)arg}[@]}")
+        rc=75
+        if _omp_zsh_daemon_is_running; then
+          local -a d_ho_args=(handoff --shell-pid "$$" --cwd "$PWD" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+          [[ -n "$OMP_ZSH_SESSION_FILE" ]] && d_ho_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
+          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && d_ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && d_ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+          (( ${#parsed_ho[@]} > 0 )) && d_ho_args+=(-- "${parsed_ho[@]}")
+          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" "${d_ho_args[@]}"
+          rc=$?
         fi
-        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
-        rc=$?
+        if (( rc == 75 )); then
+          local -a ho_args=(handoff --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+          (( ${#parsed_ho[@]} > 0 )) && ho_args+=(-- "${parsed_ho[@]}")
+          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
+          rc=$?
+        fi
         if (( rc == 0 )); then
           _omp_zsh_apply_session_state "$state_file"
           rc=$?

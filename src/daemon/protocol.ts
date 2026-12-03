@@ -214,6 +214,8 @@ export type DaemonClientRequest =
       cwd?: string;
     }
   | { reqId: string; type: "sync_session"; sessionId?: string; sessionFile?: string; model?: string; cwd?: string }
+  | { reqId: string; type: "handoff"; customInstructions?: string; spawn?: OmpSpawnOptions }
+  | { reqId: string; type: "abort_compaction" }
   | { reqId: string; type: "shutdown" };
 
 export type DaemonServerFrame =

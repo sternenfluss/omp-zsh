@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ import {
   isFireAndForgetUiMethod,
   type RpcExtensionUIRequest,
 } from "../rpc-ui.ts";
-import { writeStateFile } from "../session.ts";
+import { extractSessionIdFromFile, findSessionFile, readSessionModel, writeStateFile } from "../session.ts";
 import {
   ENV_TERM_ACK_FILE,
   ENV_TERM_COMMANDS,
@@ -96,7 +96,7 @@ export class DaemonConnection {
     {
       resolve: (frame: Extract<DaemonServerFrame, { type: "response" }>) => void;
       reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
+      timer?: ReturnType<typeof setTimeout>;
     }
   >();
   private readonly listeners = new Set<(frame: DaemonServerFrame) => void>();
@@ -109,7 +109,7 @@ export class DaemonConnection {
       if (this.closed) return;
       this.closed = true;
       for (const [id, p] of this.pending) {
-        clearTimeout(p.timer);
+        if (p.timer !== undefined) clearTimeout(p.timer);
         p.reject(new Error("Daemon connection closed"));
         this.pending.delete(id);
       }
@@ -161,7 +161,7 @@ export class DaemonConnection {
       if (frame.type === "response") {
         const p = this.pending.get(frame.reqId);
         if (p) {
-          clearTimeout(p.timer);
+          if (p.timer !== undefined) clearTimeout(p.timer);
           this.pending.delete(frame.reqId);
           p.resolve(frame);
           continue;
@@ -183,15 +183,18 @@ export class DaemonConnection {
     const reqId = `req-${++this.reqSeq}`;
     const full = { ...payload, reqId } as DaemonClientRequest;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(reqId);
-        reject(new Error(`Daemon request timeout: ${full.type}`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(reqId);
+              reject(new Error(`Daemon request timeout: ${full.type}`));
+            }, timeoutMs)
+          : undefined;
       this.pending.set(reqId, { resolve, reject, timer });
       try {
         this.socket.write(encodeFrame(full));
       } catch (err) {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         this.pending.delete(reqId);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -476,6 +479,7 @@ class AttachSpinner {
   private active = false;
   private visible = false;
   private suspended = false;
+  private muted = false;
 
   constructor(enabled: boolean, hint = "") {
     this.enabled = enabled;
@@ -486,18 +490,44 @@ class AttachSpinner {
     return this.active;
   }
 
+  /**
+   * Hard-mutes the spinner while an interactive prompt or UI modal owns the
+   * active terminal line. State updates (`start`, `update`, `setTodoBadge`) are
+   * still recorded so unmuting resumes seamlessly with the latest status.
+   */
+  setMuted(flag: boolean): void {
+    if (this.muted === flag) return;
+    this.muted = flag;
+    if (flag) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+      this.clearLine();
+    } else if (this.enabled && this.active && !this.suspended) {
+      this.render();
+      this.ensureTimer();
+    }
+  }
+
+  private ensureTimer(): void {
+    if (!this.enabled || this.muted || this.timer) return;
+    this.timer = setInterval(() => {
+      this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
+      if (!this.suspended && !this.muted) this.render();
+    }, 80);
+  }
+
   setSuspended(flag: boolean): void {
     this.suspended = flag;
     if (flag) {
       this.clearLine();
-    } else if (this.active) {
+    } else if (this.active && !this.muted) {
       this.render();
     }
   }
 
   setTodoBadge(badge: string): void {
     this.todoBadge = badge;
-    if (this.active && !this.suspended) this.render();
+    if (this.active && !this.suspended && !this.muted) this.render();
   }
 
   start(label: string, italic = false): void {
@@ -505,21 +535,20 @@ class AttachSpinner {
     this.italic = italic;
     if (!this.enabled) return;
     this.active = true;
+    if (this.muted) return;
     if (!this.suspended) this.render();
-    if (!this.timer) {
-      this.timer = setInterval(() => {
-        this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
-        if (!this.suspended) this.render();
-      }, 80);
-    }
+    this.ensureTimer();
   }
 
   update(label: string, italic = false): void {
     this.label = label;
     this.italic = italic;
     if (!this.enabled) return;
-    if (!this.active) this.start(label, italic);
-    else this.render();
+    if (!this.active) {
+      this.start(label, italic);
+      return;
+    }
+    if (!this.suspended && !this.muted) this.render();
   }
 
   /** Temporarily clears the footer line without stopping the active spinner timer. */
@@ -532,7 +561,7 @@ class AttachSpinner {
 
   /** Redraws the active footer line immediately (e.g. right after a complete stdout line). */
   redraw(): void {
-    if (this.enabled && this.active) {
+    if (this.enabled && this.active && !this.muted && !this.suspended) {
       this.render();
     }
   }
@@ -549,7 +578,7 @@ class AttachSpinner {
   }
 
   private render(): void {
-    if (this.suspended) return;
+    if (this.suspended || this.muted) return;
     const cols = process.stderr.columns || 80;
     const line = formatStatusBarLine({
       cols,
@@ -564,91 +593,200 @@ class AttachSpinner {
   }
 }
 
+export interface InlinePromptResult {
+  mode: "steer" | "queue" | "btw";
+  text: string;
+}
+
+export interface InlinePromptInputStream {
+  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  pause?: () => void;
+  resume?: () => void;
+  setRawMode?: (mode: boolean) => void;
+  destroy?: () => void;
+}
+
+export interface InlinePromptOutputStream {
+  write(chunk: string): unknown;
+  columns?: number;
+  destroy?: () => void;
+}
+
+const INLINE_PROMPT_PREFIX = "steer (+queue, ;btw, Esc cancel)> ";
+
 /**
- * Prompts for a single inline steer/follow-up/btw line directly on `/dev/tty`
- * when the user presses `Alt-I` outside tmux (or in `inline` mode).
+ * Manages an interactive mid-turn inline steering prompt on `/dev/tty` that
+ * stays pinned below incoming turn output: `withOutput(fn)` cleanly clears the
+ * prompt (including wrapped lines), emits the new turn line(s), and immediately
+ * repaints the prompt with the user's in-progress text intact.
  */
-async function promptInlineMidTurnInput(): Promise<{ mode: "steer" | "queue" | "btw"; text: string } | null> {
-  let fdIn: number | null = null;
-  let fdOut: number | null = null;
-  let ttyIn: TtyReadStream | null = null;
-  let ttyOut: TtyWriteStream | null = null;
-  try {
-    fdIn = openSync("/dev/tty", "r");
-    fdOut = openSync("/dev/tty", "w");
-    ttyIn = new TtyReadStream(fdIn);
-    ttyOut = new TtyWriteStream(fdOut);
-  } catch {
-    if (fdIn !== null) closeSync(fdIn);
-    if (fdOut !== null) closeSync(fdOut);
-    return null;
-  }
+export class InlinePromptSession {
+  private readonly ttyIn: InlinePromptInputStream;
+  private readonly ttyOut: InlinePromptOutputStream;
+  private readonly owned: boolean;
+  private readonly onDataBound: (chunk: Buffer | string) => void;
+  private text = "";
+  private renderedExtraRows = 0;
+  private visible = false;
+  private closed = false;
+  private resolvePromise!: (val: InlinePromptResult | null) => void;
+  readonly promise: Promise<InlinePromptResult | null>;
 
-  return await new Promise((resolve) => {
-    let text = "";
-    const render = () => {
-      ttyOut!.write(`\r\x1b[2K${CYAN}steer (+queue, ;btw, Esc cancel)>${RESET} ${text}`);
-    };
-    const finish = (val: { mode: "steer" | "queue" | "btw"; text: string } | null) => {
-      ttyIn!.off("data", onData);
-      try {
-        ttyIn!.setRawMode?.(false);
-      } catch {
-        // ignore
-      }
-      ttyIn!.pause();
-      ttyOut!.write("\r\x1b[2K");
-      ttyIn!.destroy();
-      ttyOut!.destroy();
-      resolve(val);
-    };
-
-    const onData = (chunk: Buffer) => {
-      const str = chunk.toString("utf8");
-      if (str === "\x1b" || str === "\x03") {
-        finish(null);
-        return;
-      }
-      for (const ch of str) {
-        const code = ch.charCodeAt(0);
-        if (code === 13 || code === 10) {
-          const trimmed = text.trim();
-          if (!trimmed) {
-            finish(null);
-            return;
-          }
-          if (trimmed.startsWith("+ ")) {
-            finish({ mode: "queue", text: trimmed.slice(2).trim() });
-          } else if (trimmed.startsWith("; ")) {
-            finish({ mode: "btw", text: trimmed.slice(2).trim() });
-          } else {
-            finish({ mode: "steer", text: trimmed });
-          }
-          return;
-        }
-        if (code === 127 || code === 8) {
-          text = text.slice(0, -1);
-          continue;
-        }
-        if (code === 21) {
-          text = "";
-          continue;
-        }
-        if (code < 32) continue;
-        text += ch;
-      }
-      render();
-    };
+  constructor(opts: { ttyIn: InlinePromptInputStream; ttyOut: InlinePromptOutputStream; owned?: boolean }) {
+    this.ttyIn = opts.ttyIn;
+    this.ttyOut = opts.ttyOut;
+    this.owned = Boolean(opts.owned);
+    this.promise = new Promise<InlinePromptResult | null>((resolve) => {
+      this.resolvePromise = resolve;
+    });
+    this.onDataBound = (chunk: Buffer | string) => this.handleData(chunk);
 
     try {
-      ttyIn!.setRawMode?.(true);
+      this.ttyIn.setRawMode?.(true);
     } catch {
       // ignore
     }
-    ttyIn!.resume();
-    ttyIn!.on("data", onData);
-    render();
-  });
+    this.ttyIn.resume?.();
+    this.ttyIn.on("data", this.onDataBound);
+    this.render();
+  }
+
+  static openDevTty(): InlinePromptSession | null {
+    let fdIn: number | null = null;
+    let fdOut: number | null = null;
+    let ttyIn: TtyReadStream | null = null;
+    let ttyOut: TtyWriteStream | null = null;
+    try {
+      fdIn = openSync("/dev/tty", "r");
+      fdOut = openSync("/dev/tty", "w");
+      ttyIn = new TtyReadStream(fdIn);
+      ttyOut = new TtyWriteStream(fdOut);
+      return new InlinePromptSession({ ttyIn, ttyOut, owned: true });
+    } catch {
+      if (fdIn !== null) closeSync(fdIn);
+      if (fdOut !== null) closeSync(fdOut);
+    }
+    if (process.stdin.isTTY && process.stderr.isTTY) {
+      return new InlinePromptSession({
+        ttyIn: process.stdin,
+        ttyOut: process.stderr,
+        owned: false,
+      });
+    }
+    return null;
+  }
+  isOpen(): boolean {
+    return !this.closed;
+  }
+
+  getText(): string {
+    return this.text;
+  }
+
+  clearLine(): void {
+    if (!this.visible) return;
+    if (this.renderedExtraRows > 0) {
+      this.ttyOut.write(`\x1b[${this.renderedExtraRows}A`);
+    }
+    this.ttyOut.write("\r\x1b[J");
+    this.renderedExtraRows = 0;
+    this.visible = false;
+  }
+
+  render(): void {
+    if (this.closed) return;
+    if (this.visible && this.renderedExtraRows > 0) {
+      this.ttyOut.write(`\x1b[${this.renderedExtraRows}A`);
+    }
+    this.ttyOut.write(`\r\x1b[J${CYAN}${INLINE_PROMPT_PREFIX}${RESET}${this.text}`);
+    const cols = Math.max(20, this.ttyOut.columns || process.stderr.columns || 80);
+    const totalCols = INLINE_PROMPT_PREFIX.length + this.text.length;
+    this.renderedExtraRows = totalCols > 0 ? Math.floor((totalCols - 1) / cols) : 0;
+    this.visible = true;
+  }
+
+  /**
+   * Runs `emitFn` (writing complete newline-terminated output to stdout/stderr)
+   * safely above the inline prompt, then repaints the prompt right underneath.
+   */
+  withOutput(emitFn: () => void): void {
+    if (this.closed) {
+      emitFn();
+      return;
+    }
+    this.clearLine();
+    emitFn();
+    this.render();
+  }
+
+  cancel(): void {
+    this.finish(null);
+  }
+
+  private finish(val: InlinePromptResult | null): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.ttyIn.off("data", this.onDataBound);
+    try {
+      this.ttyIn.setRawMode?.(false);
+    } catch {
+      // ignore
+    }
+    this.ttyIn.pause?.();
+    this.clearLine();
+    if (this.owned) {
+      this.ttyIn.destroy?.();
+      this.ttyOut.destroy?.();
+    }
+    this.resolvePromise(val);
+  }
+
+  private handleData(chunk: Buffer | string): void {
+    if (this.closed) return;
+    const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (str === "\x1b" || str === "\x03") {
+      this.finish(null);
+      return;
+    }
+    // Ignore escape sequences (arrow keys, Alt-key chords, mouse reports, etc.)
+    if (str.startsWith("\x1b")) {
+      return;
+    }
+    for (const ch of str) {
+      const code = ch.charCodeAt(0);
+      if (code === 13 || code === 10) {
+        const trimmed = this.text.trim();
+        if (!trimmed) {
+          this.finish(null);
+          return;
+        }
+        if (trimmed.startsWith("+ ")) {
+          this.finish({ mode: "queue", text: trimmed.slice(2).trim() });
+        } else if (trimmed.startsWith("; ")) {
+          this.finish({ mode: "btw", text: trimmed.slice(2).trim() });
+        } else {
+          this.finish({ mode: "steer", text: trimmed });
+        }
+        return;
+      }
+      if (code === 127 || code === 8) {
+        this.text = this.text.slice(0, -1);
+        continue;
+      }
+      if (code === 21) {
+        this.text = "";
+        continue;
+      }
+      if (code === 23) {
+        this.text = this.text.replace(/\S+\s*$/, "");
+        continue;
+      }
+      if (code < 32) continue;
+      this.text += ch;
+    }
+    this.render();
+  }
 }
 
 interface AttachOptions {
@@ -697,6 +835,11 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   let lastPrintedTodoTotal = -1;
   let autoOpenTimer: ReturnType<typeof setTimeout> | undefined;
   let inlinePromptActive = false;
+  let activeInlinePrompt: InlinePromptSession | null = null;
+  let deferredStdoutBuf = "";
+  let deferredThinkingBuf = "";
+  let deferredBtwBuf = "";
+  let turnEnded = false;
 
   const activeUiAborts = new Map<string, AbortController>();
   let uiChain: Promise<void> = Promise.resolve();
@@ -711,7 +854,19 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     spinner.setSuspended(false);
   };
 
-  const writeStdout = (text: string) => {
+  const writeStderrLineSafe = (line: string) => {
+    if (!line) return;
+    if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+      activeInlinePrompt.withOutput(() => {
+        process.stderr.write(line);
+      });
+      return;
+    }
+    ensureCleanStderrLine();
+    process.stderr.write(line);
+  };
+
+  const writeStdoutDirect = (text: string) => {
     if (!text) return;
     const wasActive = spinner.isActive();
     if (wasActive) spinner.clearLine();
@@ -724,6 +879,42 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     }
   };
 
+  const writeStdout = (text: string) => {
+    if (!text) return;
+    if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+      deferredStdoutBuf += text;
+      const lastNl = deferredStdoutBuf.lastIndexOf("\n");
+      if (lastNl !== -1) {
+        const complete = deferredStdoutBuf.slice(0, lastNl + 1);
+        deferredStdoutBuf = deferredStdoutBuf.slice(lastNl + 1);
+        activeInlinePrompt.withOutput(() => {
+          process.stdout.write(complete);
+        });
+        emittedText = true;
+        lastStdoutEndedWithNewline = true;
+      }
+      return;
+    }
+    writeStdoutDirect(text);
+  };
+
+  const flushDeferredOutput = () => {
+    if (deferredThinkingBuf && isStderrTTY) {
+      const t = deferredThinkingBuf;
+      deferredThinkingBuf = "";
+      process.stderr.write(`${DIM_ITALIC}${t}${RESET}`);
+    }
+    if (deferredBtwBuf) {
+      const b = deferredBtwBuf;
+      deferredBtwBuf = "";
+      process.stderr.write(`${CYAN}${b}${RESET}`);
+    }
+    if (deferredStdoutBuf) {
+      const s = deferredStdoutBuf;
+      deferredStdoutBuf = "";
+      writeStdoutDirect(s);
+    }
+  };
   const maybeOpenHud = (force = false): string | undefined => {
     if (!inTmux || execMode !== "hybrid") return undefined;
     if (!force && tmuxTodoPolicy === "off") return undefined;
@@ -760,9 +951,8 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       ) {
         lastPrintedTodoDone = snap.todoDone;
         lastPrintedTodoTotal = snap.todoTotal;
-        ensureCleanStderrLine();
         const label = snap.todoActive ? ` · ${snap.todoActive}` : "";
-        process.stderr.write(`${DIM_GREY}  ${icon} todos ${snap.todoDone}/${snap.todoTotal}${label}${RESET}\n`);
+        writeStderrLineSafe(`${DIM_GREY}  ${icon} todos ${snap.todoDone}/${snap.todoTotal}${label}${RESET}\n`);
         if (snap.status === "running") spinner.start(snap.activityLabel || "Working...", snap.activityItalic);
       }
     } else {
@@ -830,9 +1020,16 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   const handleDetach = () => {
     if (detached) return;
     detached = true;
+    if (activeInlinePrompt) {
+      activeInlinePrompt.cancel();
+      activeInlinePrompt = null;
+      inlinePromptActive = false;
+    }
+    spinner.setMuted(false);
     spinner.stop();
+    flushDeferredOutput();
     const flushed = renderer.flush();
-    if (flushed) writeStdout(flushed);
+    if (flushed) writeStdoutDirect(flushed);
     if (emittedText && !lastStdoutEndedWithNewline) process.stdout.write("\n");
     for (const ctrl of activeUiAborts.values()) ctrl.abort();
     activeUiAborts.clear();
@@ -847,7 +1044,14 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   const handleInterrupt = () => {
     sigintCount++;
     interrupted = true;
+    if (activeInlinePrompt) {
+      activeInlinePrompt.cancel();
+      activeInlinePrompt = null;
+      inlinePromptActive = false;
+    }
+    spinner.setMuted(false);
     spinner.stop();
+    flushDeferredOutput();
     for (const ctrl of activeUiAborts.values()) ctrl.abort();
     activeUiAborts.clear();
     if (sigintCount === 1) {
@@ -868,14 +1072,29 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
         return;
       }
     }
-    if (inlinePromptActive || inUiModal) return;
+    if (inlinePromptActive || inUiModal || detached || turnEnded) return;
     inlinePromptActive = true;
     pauseTtyKeys();
-    spinner.stop();
+    spinner.setMuted(true);
     const flushed = renderer.flush();
-    if (flushed) writeStdout(flushed);
+    if (flushed) writeStdoutDirect(flushed);
+    if (emittedText && !lastStdoutEndedWithNewline) {
+      process.stdout.write("\n");
+      lastStdoutEndedWithNewline = true;
+      spinner.setSuspended(false);
+    }
+    const promptSession = InlinePromptSession.openDevTty();
+    if (!promptSession) {
+      inlinePromptActive = false;
+      spinner.setMuted(false);
+      if (!detached && !turnEnded) resumeTtyKeys();
+      return;
+    }
+    activeInlinePrompt = promptSession;
     try {
-      const entry = await promptInlineMidTurnInput();
+      const entry = await promptSession.promise;
+      activeInlinePrompt = null;
+      inlinePromptActive = false;
       if (entry && entry.text) {
         if (entry.mode === "queue") {
           await conn.request({ type: "follow_up", message: entry.text });
@@ -889,16 +1108,24 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
         }
       }
     } catch (err) {
+      activeInlinePrompt = null;
+      inlinePromptActive = false;
       process.stderr.write(`${RED}${err instanceof Error ? err.message : String(err)}${RESET}\n`);
     } finally {
+      activeInlinePrompt = null;
       inlinePromptActive = false;
-      if (!detached) {
+      flushDeferredOutput();
+      spinner.setMuted(false);
+      if (!detached && !turnEnded) {
         resumeTtyKeys();
-        spinner.start(latestSnapshot?.activityLabel || "Working...", latestSnapshot?.activityItalic);
+        if (!spinner.isActive()) {
+          spinner.start(latestSnapshot?.activityLabel || "Working...", latestSnapshot?.activityItalic);
+        } else {
+          spinner.redraw();
+        }
       }
     }
   };
-
   const onTtyKey = (chunk: Buffer) => {
     if (inUiModal || inlinePromptActive || detached) return;
     const action = parseMidTurnKey(chunk.toString("utf8"));
@@ -949,9 +1176,9 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       activeUiAborts.set(req.id, ctrl);
       inUiModal = true;
       pauseTtyKeys();
-      spinner.stop();
+      spinner.setMuted(true);
       const flushed = renderer.flush();
-      if (flushed) writeStdout(flushed);
+      if (flushed) writeStdoutDirect(flushed);
 
       try {
         const resp = await handleExtensionUiRequest(req, { signal: ctrl.signal });
@@ -965,9 +1192,14 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       } finally {
         activeUiAborts.delete(req.id);
         inUiModal = false;
-        if (!detached && !interrupted) {
+        spinner.setMuted(false);
+        if (!detached && !interrupted && !turnEnded) {
           resumeTtyKeys();
-          spinner.start(latestSnapshot?.activityLabel || "Working...", latestSnapshot?.activityItalic);
+          if (!spinner.isActive()) {
+            spinner.start(latestSnapshot?.activityLabel || "Working...", latestSnapshot?.activityItalic);
+          } else {
+            spinner.redraw();
+          }
         }
       }
     });
@@ -1004,9 +1236,8 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       if (msg && msg.role === "assistant" && msg.stopReason === "error" && typeof msg.errorMessage === "string") {
         const flushed = renderer.flush();
         if (flushed) writeStdout(flushed);
-        ensureCleanStderrLine();
         spinner.stop();
-        process.stderr.write(`${RED}${msg.errorMessage}${RESET}\n`);
+        writeStderrLineSafe(`${RED}${msg.errorMessage}${RESET}\n`);
         printedError = true;
       }
       return;
@@ -1021,13 +1252,23 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
         if (showFullThinking && isStderrTTY) {
           spinner.stop();
           inThinkingStream = true;
-          process.stderr.write(`${DIM_ITALIC}Thinking…\n${RESET}`);
+          writeStderrLineSafe(`${DIM_ITALIC}Thinking…\n${RESET}`);
         } else {
           spinner.update("Thinking...", true);
         }
       } else if (et === "thinking_delta" && typeof ev.delta === "string") {
         if (showFullThinking && isStderrTTY) {
-          process.stderr.write(`${DIM_ITALIC}${ev.delta}${RESET}`);
+          if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+            deferredThinkingBuf += ev.delta;
+            const lastNl = deferredThinkingBuf.lastIndexOf("\n");
+            if (lastNl !== -1) {
+              const complete = deferredThinkingBuf.slice(0, lastNl + 1);
+              deferredThinkingBuf = deferredThinkingBuf.slice(lastNl + 1);
+              writeStderrLineSafe(`${DIM_ITALIC}${complete}${RESET}`);
+            }
+          } else {
+            process.stderr.write(`${DIM_ITALIC}${ev.delta}${RESET}`);
+          }
         } else {
           thinkingLineBuf += ev.delta;
           const lines = thinkingLineBuf.split("\n");
@@ -1042,19 +1283,37 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
         }
       } else if (et === "thinking_end") {
         if (inThinkingStream && isStderrTTY) {
-          process.stderr.write("\n");
+          if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+            const rem = deferredThinkingBuf;
+            deferredThinkingBuf = "";
+            writeStderrLineSafe(`${DIM_ITALIC}${rem}${RESET}\n`);
+          } else {
+            process.stderr.write("\n");
+          }
           inThinkingStream = false;
         }
         spinner.update("Working...");
       } else if (et === "toolcall_start") {
         if (inThinkingStream && isStderrTTY) {
-          process.stderr.write("\n");
+          if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+            const rem = deferredThinkingBuf;
+            deferredThinkingBuf = "";
+            writeStderrLineSafe(`${DIM_ITALIC}${rem}${RESET}\n`);
+          } else {
+            process.stderr.write("\n");
+          }
           inThinkingStream = false;
         }
         spinner.update("Preparing tool...");
       } else if (et === "text_start") {
         if (inThinkingStream && isStderrTTY) {
-          process.stderr.write("\n");
+          if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+            const rem = deferredThinkingBuf;
+            deferredThinkingBuf = "";
+            writeStderrLineSafe(`${DIM_ITALIC}${rem}${RESET}\n`);
+          } else {
+            process.stderr.write("\n");
+          }
           inThinkingStream = false;
         }
         spinner.update("Responding...");
@@ -1070,11 +1329,10 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       const summary = summarizeToolArgs(toolName, obj.args);
       const flushed = renderer.flush();
       if (flushed) writeStdout(flushed);
-      ensureCleanStderrLine();
       spinner.stop();
       if (isStderrTTY) {
         const detail = summary ? `  ${summary}` : "";
-        process.stderr.write(`${DIM_GREY}  ↳ ${toolName}${detail}${RESET}\n`);
+        writeStderrLineSafe(`${DIM_GREY}  ↳ ${toolName}${detail}${RESET}\n`);
       }
       spinner.start(`Running ${toolName}...`);
       return;
@@ -1083,9 +1341,8 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     if (type === "tool_execution_end") {
       const toolName = typeof obj.toolName === "string" ? obj.toolName : "tool";
       if (obj.isError === true && isStderrTTY) {
-        ensureCleanStderrLine();
         spinner.stop();
-        process.stderr.write(`${DIM_RED}  ✗ ${toolName} failed${RESET}\n`);
+        writeStderrLineSafe(`${DIM_RED}  ✗ ${toolName} failed${RESET}\n`);
       }
       spinner.start("Working...");
       return;
@@ -1093,13 +1350,29 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
 
     if (type === "btw_delta" && typeof obj.delta === "string") {
       spinner.stop();
-      process.stderr.write(`${CYAN}${obj.delta}${RESET}`);
+      if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+        deferredBtwBuf += obj.delta;
+        const lastNl = deferredBtwBuf.lastIndexOf("\n");
+        if (lastNl !== -1) {
+          const complete = deferredBtwBuf.slice(0, lastNl + 1);
+          deferredBtwBuf = deferredBtwBuf.slice(lastNl + 1);
+          writeStderrLineSafe(`${CYAN}${complete}${RESET}`);
+        }
+      } else {
+        process.stderr.write(`${CYAN}${obj.delta}${RESET}`);
+      }
       return;
     }
     if (type === "btw_record") {
       const rec = obj.record as Record<string, unknown> | undefined;
       if (rec?.status === "complete") {
-        process.stderr.write("\n");
+        if (activeInlinePrompt && activeInlinePrompt.isOpen()) {
+          const rem = deferredBtwBuf;
+          deferredBtwBuf = "";
+          writeStderrLineSafe(`${CYAN}${rem}${RESET}\n`);
+        } else {
+          process.stderr.write("\n");
+        }
         spinner.start(latestSnapshot?.activityLabel || "Working...", latestSnapshot?.activityItalic);
       }
       return;
@@ -1143,9 +1416,23 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
         return;
       }
       if (!frame.sessionSettled) return;
+      turnEnded = true;
+      let unsentDraft = "";
+      if (activeInlinePrompt) {
+        unsentDraft = activeInlinePrompt.getText().trim();
+        activeInlinePrompt.cancel();
+        activeInlinePrompt = null;
+        inlinePromptActive = false;
+      }
+      spinner.setMuted(false);
       spinner.stop();
+      flushDeferredOutput();
       const tail = renderer.flush();
-      if (tail) writeStdout(tail);
+      if (tail) writeStdoutDirect(tail);
+      if (unsentDraft && isStderrTTY) {
+        ensureCleanStderrLine();
+        process.stderr.write(`${DIM_GREY}  (turn ended while composing steer: ${unsentDraft})${RESET}\n`);
+      }
       if (frame.status === "error" && frame.error && !printedError) {
         process.stderr.write(`${RED}${frame.error}${RESET}\n`);
         printedError = true;
@@ -1162,7 +1449,15 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       return;
     }
     if (frame.type === "daemon_shutdown") {
+      turnEnded = true;
+      if (activeInlinePrompt) {
+        activeInlinePrompt.cancel();
+        activeInlinePrompt = null;
+        inlinePromptActive = false;
+      }
+      spinner.setMuted(false);
       spinner.stop();
+      flushDeferredOutput();
       finishLoop(interrupted ? 130 : 0);
     }
   });
@@ -1234,14 +1529,21 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   } finally {
     if (autoOpenTimer) clearTimeout(autoOpenTimer);
     unsub();
+    if (activeInlinePrompt) {
+      activeInlinePrompt.cancel();
+      activeInlinePrompt = null;
+      inlinePromptActive = false;
+    }
     closeTtyKeys();
     for (const ctrl of activeUiAborts.values()) ctrl.abort();
     activeUiAborts.clear();
     await uiChain;
+    spinner.setMuted(false);
     spinner.stop();
+    flushDeferredOutput();
     process.off("SIGINT", onSigint);
     const tail = renderer.flush();
-    if (tail) writeStdout(tail);
+    if (tail) writeStdoutDirect(tail);
     if (emittedText && !lastStdoutEndedWithNewline) {
       process.stdout.write("\n");
     }
@@ -1581,6 +1883,7 @@ function parseCommonFlags(argv: string[]): {
     else if (a === "--session" && i + 1 < argv.length) flags.session = argv[++i];
     else if (a === "--session-file" && i + 1 < argv.length) flags.sessionFile = argv[++i];
     else if (a === "--model" && i + 1 < argv.length) flags.model = argv[++i];
+    else if (a === "--service-tier" && i + 1 < argv.length) flags.serviceTier = argv[++i];
     else if (a === "--cwd" && i + 1 < argv.length) flags.cwd = argv[++i];
     else if (a === "--position" && i + 1 < argv.length) flags.position = argv[++i];
     else if (a === "--autoclose" && i + 1 < argv.length) flags.autoclose = argv[++i];
@@ -2143,6 +2446,156 @@ async function main(): Promise<number> {
       });
       return 0;
     } finally {
+      conn.close();
+    }
+  }
+
+  if (subcmd === "handoff") {
+    if (!(await pingDaemon(socketPath))) return 75;
+    const conn = await DaemonConnection.connect(socketPath);
+    const isTTY = Boolean(process.stderr.isTTY);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let unsub: (() => void) | undefined;
+    let aborted = false;
+    const onSigint = () => {
+      if (aborted) return;
+      aborted = true;
+      void conn.request({ type: "abort_compaction" }, 2000).catch(() => {});
+      conn.close();
+    };
+    try {
+      const pingRes = await conn.request({ type: "ping" }, 2000);
+      const caps = Array.isArray(pingRes.ok ? pingRes.data?.capabilities : undefined)
+        ? (pingRes.data!.capabilities as unknown[])
+        : [];
+      if (!caps.includes("handoff")) {
+        return 75;
+      }
+
+      await conn.request({ type: "subscribe", replay: false, role: "attach" }, 5000).catch(() => {});
+
+      const startedAt = Date.now();
+      let frameIdx = 0;
+      let statusDetail = "";
+      const renderSpin = () => {
+        if (!isTTY) return;
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        const suffix = statusDetail ? ` · ${statusDetail}` : "";
+        const timePart = elapsed > 0 ? ` (${elapsed}s · Ctrl-C to cancel)` : " (Ctrl-C to cancel)";
+        process.stderr.write(`\r\x1b[2K${DIM_GREY}${SPINNER_FRAMES[frameIdx]} Generating handoff summary…${suffix}${timePart}${RESET}`);
+      };
+      if (isTTY) {
+        renderSpin();
+        timer = setInterval(() => {
+          frameIdx = (frameIdx + 1) % SPINNER_FRAMES.length;
+          renderSpin();
+        }, 100);
+      } else {
+        process.stderr.write(`${DIM_GREY}Generating handoff summary…${RESET}\n`);
+      }
+
+      unsub = conn.onFrame((frame) => {
+        if (frame.type !== "rpc_event") return;
+        const ev = frame.event;
+        if (ev.type === "extension_ui_request" && ev.method === "notify" && typeof ev.message === "string") {
+          const msg = ev.message.trim();
+          if (msg) {
+            statusDetail = msg.slice(0, 80);
+            if (!isTTY) process.stderr.write(`${DIM_GREY}${msg}${RESET}\n`);
+            else renderSpin();
+          }
+        } else if (ev.type === "auto_retry_start") {
+          const attempt = typeof ev.attempt === "number" ? ev.attempt : "";
+          const delay = typeof ev.delayMs === "number" ? `${Math.ceil(ev.delayMs / 1000)}s` : "";
+          statusDetail = `retrying${attempt ? ` #${attempt}` : ""}${delay ? ` in ${delay}` : ""}`;
+          if (!isTTY) process.stderr.write(`${DIM_GREY}Generating handoff summary… (${statusDetail})${RESET}\n`);
+          else renderSpin();
+        }
+      });
+
+      process.on("SIGINT", onSigint);
+      const rawTimeout = process.env.OMP_ZSH_HANDOFF_TIMEOUT?.trim();
+      const timeoutSec = rawTimeout && /^\d+$/.test(rawTimeout) ? Number(rawTimeout) : 0;
+      const timeoutMs = Number.isSafeInteger(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : 0;
+      const focus = rest.join(" ").trim();
+      const reqSession = typeof flags.session === "string" ? flags.session : undefined;
+      const spawnOpts: OmpSpawnOptions = {
+        cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+        sessionId: reqSession,
+        model: typeof flags.model === "string" && flags.model ? flags.model : undefined,
+        serviceTier: typeof flags.serviceTier === "string" && flags.serviceTier ? flags.serviceTier : undefined,
+      };
+
+      const res = await conn.request(
+        {
+          type: "handoff",
+          customInstructions: focus || undefined,
+          spawn: spawnOpts,
+        },
+        timeoutMs,
+      );
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      if (isTTY) process.stderr.write("\r\x1b[2K");
+
+      if (!res.ok) {
+        process.stderr.write(`${RED}${res.error || "Handoff failed"}${RESET}\n`);
+        return 1;
+      }
+
+      const data = (res.data?.data && typeof res.data.data === "object"
+        ? res.data.data
+        : {}) as Record<string, unknown>;
+      const snap = (res.data?.snapshot && typeof res.data.snapshot === "object"
+        ? res.data.snapshot
+        : undefined) as DaemonSnapshot | undefined;
+      const saved = typeof data.savedPath === "string" ? data.savedPath : "";
+      const savedId = saved && saved.endsWith(".jsonl") ? extractSessionIdFromFile(saved) || "" : "";
+      const newId =
+        (typeof data.sessionId === "string" && data.sessionId) ||
+        (snap?.sessionId && snap.sessionId !== reqSession ? snap.sessionId : "") ||
+        savedId ||
+        snap?.sessionId ||
+        "";
+      const newFile =
+        (typeof data.sessionFile === "string" && data.sessionFile) ||
+        (snap?.sessionFile && snap.sessionFile !== flags.sessionFile ? snap.sessionFile : "") ||
+        (saved && saved.endsWith(".jsonl") ? saved : "") ||
+        (newId ? findSessionFile(newId) || "" : "");
+      if (newId && reqSession && newId !== reqSession && typeof flags.stateFile === "string" && flags.stateFile) {
+        const model = (newFile && readSessionModel(newFile)) || snap?.model || "";
+        const esc = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
+        writeFileSync(
+          flags.stateFile,
+          [
+            `OMP_ZSH_ACTION=${esc("handoff")}`,
+            `OMP_ZSH_SESSION_ID=${esc(newId)}`,
+            `OMP_ZSH_SESSION_FILE=${esc(newFile)}`,
+            `OMP_ZSH_MODEL=${esc(model)}`,
+          ].join("\n") + "\n",
+          "utf8",
+        );
+      }
+      process.stdout.write(saved ? `${GREEN}✓${RESET} Handoff saved: ${saved}\n` : `${GREEN}✓${RESET} Handoff completed.\n`);
+      return 0;
+    } catch (err) {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      if (isTTY) process.stderr.write("\r\x1b[2K");
+      if (aborted) {
+        process.stderr.write(`${DIM_GREY}Handoff cancelled.${RESET}\n`);
+        return 130;
+      }
+      process.stderr.write(`${RED}${err instanceof Error ? err.message : String(err)}${RESET}\n`);
+      return 1;
+    } finally {
+      process.off("SIGINT", onSigint);
+      unsub?.();
+      if (timer !== undefined) clearInterval(timer);
       conn.close();
     }
   }

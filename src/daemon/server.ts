@@ -49,7 +49,7 @@ interface ConnectedClient {
 interface PendingRpcCall {
   resolve: (frame: Record<string, unknown>) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 }
 interface TanWorkerHandle {
   summary: TanWorkerSummary;
@@ -425,7 +425,12 @@ export class OmpZshDaemon {
     try {
       switch (req.type) {
         case "ping": {
-          replyOk({ daemonPid: process.pid, shellPid: this.shellPid, status: this.state.getSnapshot().status });
+          replyOk({
+            daemonPid: process.pid,
+            shellPid: this.shellPid,
+            status: this.state.getSnapshot().status,
+            capabilities: ["handoff", "abort_compaction"],
+          });
           return;
         }
 
@@ -692,6 +697,48 @@ export class OmpZshDaemon {
           }
           this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
           replyOk({ aborted: true });
+          return;
+        }
+
+        case "abort_compaction": {
+          if (!this.ompProc || this.ompStdinClosed) {
+            replyOk({ aborted: false });
+            return;
+          }
+          this.sendOmpFrame({ id: this.nextRpcId("abort-compact"), type: "abort_compaction" });
+          replyOk({ aborted: true });
+          return;
+        }
+
+        case "handoff": {
+          if (this.leaseHeldByTui) {
+            replyErr("Session lease is currently held by :tui.", "tui_lease");
+            return;
+          }
+          if (this.state.getSnapshot().status === "running") {
+            replyErr("A turn is already running in omp-zshd. Wait for it to finish or run :abort before :handoff.", "busy");
+            return;
+          }
+          const spawnOpts: OmpSpawnOptions = {
+            cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
+            ...req.spawn,
+          };
+          await this.ensureOmpChild(spawnOpts);
+          const cmd: Record<string, unknown> = req.customInstructions
+            ? { id: this.nextRpcId("handoff"), type: "handoff", customInstructions: req.customInstructions }
+            : { id: this.nextRpcId("handoff"), type: "handoff" };
+          const resp = await this.sendRpcAndWait(cmd, 0);
+          if (resp.success === false) {
+            replyErr(typeof resp.error === "string" && resp.error ? resp.error : "Handoff failed");
+            return;
+          }
+          await this.refreshStateFromOmp();
+          this.writeStatusFile();
+          this.scheduleStateBroadcast(true);
+          replyOk({
+            data: (resp.data && typeof resp.data === "object" ? resp.data : {}) as Record<string, unknown>,
+            snapshot: this.state.getSnapshot(),
+          });
           return;
         }
         case "abort_and_prompt": {
@@ -1239,10 +1286,13 @@ export class OmpZshDaemon {
     const id = typeof frame.id === "string" && frame.id ? frame.id : this.nextRpcId("rpc");
     frame.id = id;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpcCalls.delete(id);
-        reject(new Error(`RPC timeout waiting for response to ${String(frame.type)}`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pendingRpcCalls.delete(id);
+              reject(new Error(`RPC timeout waiting for response to ${String(frame.type)}`));
+            }, timeoutMs)
+          : undefined;
       this.pendingRpcCalls.set(id, { resolve, reject, timer });
       this.sendOmpFrame(frame);
     });
@@ -1374,7 +1424,7 @@ export class OmpZshDaemon {
     this.ompReady = false;
 
     for (const [id, pending] of this.pendingRpcCalls) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
       pending.reject(new Error("omp RPC process stopped"));
       this.pendingRpcCalls.delete(id);
     }
@@ -1433,7 +1483,7 @@ export class OmpZshDaemon {
     this.ompReadyWaiters = [];
 
     for (const [id, pending] of this.pendingRpcCalls) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
       pending.reject(new Error(`omp --mode rpc exited (code ${exitCode})`));
       this.pendingRpcCalls.delete(id);
     }
@@ -1702,7 +1752,7 @@ export class OmpZshDaemon {
     if (type === "response" && typeof frame.id === "string") {
       const pending = this.pendingRpcCalls.get(frame.id);
       if (pending) {
-        clearTimeout(pending.timer);
+        if (pending.timer !== undefined) clearTimeout(pending.timer);
         this.pendingRpcCalls.delete(frame.id);
         pending.resolve(frame);
       }

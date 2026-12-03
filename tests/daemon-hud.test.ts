@@ -18,7 +18,7 @@ import {
 } from "../src/daemon/state.ts";
 import { UiBroker } from "../src/daemon/ui-broker.ts";
 import { OmpZshDaemon } from "../src/daemon/server.ts";
-import { DaemonConnection, formatStatusBarLine, parseMidTurnKey, resolveExecMode } from "../src/daemon/client.ts";
+import { DaemonConnection, InlinePromptSession, formatStatusBarLine, parseMidTurnKey, resolveExecMode } from "../src/daemon/client.ts";
 import {
   chooseHudSplit,
   shouldAutocloseHud,
@@ -1168,5 +1168,159 @@ rl.on("line", (line) => {
       conn.close();
       await daemon.shutdown("test_end");
     }
+  });
+
+  test("warm daemon handoff reuses resident omp child without cold respawn or client timeout", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-warm-handoff-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const spawnLog = join(dir, "spawns.log");
+    const mockOmp = join(dir, "mock-omp-handoff.mjs");
+    writeFileSync(
+      mockOmp,
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+appendFileSync(${JSON.stringify(spawnLog)}, "spawn\\n");
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+emit({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2] });
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === "negotiate_protocol") {
+    emit({ id: cmd.id, type: "response", command: "negotiate_protocol", success: true, data: { protocolVersion: 2 } });
+    return;
+  }
+  if (cmd.type === "set_subagent_subscription") {
+    emit({ id: cmd.id, type: "response", command: "set_subagent_subscription", success: true, data: { level: cmd.level } });
+    return;
+  }
+  if (cmd.type === "get_state") {
+    emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-warm-1", isStreaming: false, isSettled: true } });
+    return;
+  }
+  if (cmd.type === "prompt") {
+    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+    emit({ type: "prompt_result", id: cmd.id, status: "completed", sessionSettled: true });
+    return;
+  }
+  if (cmd.type === "handoff") {
+    setTimeout(() => {
+      emit({ id: cmd.id, type: "response", command: "handoff", success: true, data: { instructions: cmd.customInstructions || "" } });
+    }, 80);
+  }
+});
+`,
+      "utf8",
+    );
+    chmodSync(mockOmp, 0o755);
+
+    const socketPath = join(dir, "shell.sock");
+    const statusPath = join(dir, "shell.status");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid,
+      cwd: dir,
+      socketPath,
+      statusPath,
+      ompBin: mockOmp,
+      reapIntervalMs: 0,
+    });
+    await daemon.start();
+    const conn = await DaemonConnection.connect(socketPath);
+    try {
+      const pingRes = await conn.request({ type: "ping" });
+      expect(pingRes.ok).toBe(true);
+      expect(pingRes.data?.capabilities).toContain("handoff");
+
+      await conn.request({ type: "subscribe", role: "attach" });
+      const doneTurn = new Promise<void>((resolve) => {
+        const unsub = conn.onFrame((f) => {
+          if (f.type === "turn_ended" && f.sessionSettled) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      await conn.request({ type: "submit", prompt: "warm up", spawn: { cwd: dir } });
+      await doneTurn;
+
+      // Run warm handoff over the same resident child (timeoutMs=0 = no artificial client timeout)
+      const hoRes = await conn.request(
+        { type: "handoff", customInstructions: "focus on tests", spawn: { cwd: dir, sessionId: "sess-warm-1" } },
+        0,
+      );
+      expect(hoRes.ok).toBe(true);
+      expect((hoRes.data?.data as Record<string, unknown>)?.instructions).toBe("focus on tests");
+      // Resident omp child was reused (only 1 spawn total!)
+      expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+    } finally {
+      conn.close();
+      await daemon.shutdown("test_end");
+    }
+  });
+
+  test("InlinePromptSession repaints steer prompt cleanly beneath incoming turn lines and handles wrap/escape/cancel", async () => {
+    const { EventEmitter } = await import("node:events");
+    const fakeIn = Object.assign(new EventEmitter(), {
+      rawModes: [] as boolean[],
+      setRawMode(mode: boolean) {
+        this.rawModes.push(mode);
+      },
+      pause() {},
+      resume() {},
+    });
+    const writes: string[] = [];
+    const fakeOut = {
+      columns: 50,
+      write(chunk: string) {
+        writes.push(chunk);
+      },
+    };
+
+    const session = new InlinePromptSession({ ttyIn: fakeIn, ttyOut: fakeOut });
+    // User types partial text
+    fakeIn.emit("data", Buffer.from("check parser"));
+    expect(session.getText()).toBe("check parser");
+
+    // Arrow key escape sequence must NOT cancel the prompt
+    fakeIn.emit("data", Buffer.from("\x1b[A"));
+    expect(session.isOpen()).toBe(true);
+    expect(session.getText()).toBe("check parser");
+
+    // New turn line arrives while composing -> prompt clears, output prints, prompt immediately repaints with text intact!
+    writes.length = 0;
+    session.withOutput(() => {
+      writes.push("  ↳ read  src/foo.ts\n");
+    });
+    expect(writes[0]).toBe("\r\x1b[J");
+    expect(writes[1]).toBe("  ↳ read  src/foo.ts\n");
+    expect(writes[2]).toContain("steer (+queue, ;btw, Esc cancel)> ");
+    expect(writes[2]).toContain("check parser");
+
+    // Long wrapped text (>50 cols) moves cursor up before clearing on next output
+    fakeIn.emit("data", Buffer.from(" and also verify edge cases in daemon"));
+    writes.length = 0;
+    session.withOutput(() => {
+      writes.push("Assistant line\n");
+    });
+    expect(writes[0]).toMatch(/^\x1b\[\d+A$/);
+    expect(writes[1]).toBe("\r\x1b[J");
+    expect(writes[2]).toBe("Assistant line\n");
+    expect(writes[3]).toContain("check parser and also verify edge cases in daemon");
+
+    // Submit with Enter
+    fakeIn.emit("data", Buffer.from("\r"));
+    const res = await session.promise;
+    expect(res).toEqual({ mode: "steer", text: "check parser and also verify edge cases in daemon" });
+    expect(session.isOpen()).toBe(false);
+    expect(fakeIn.rawModes).toEqual([true, false]);
+
+    // Cancel mid-typing (e.g. when turn_ended arrives) clears cleanly and resolves null
+    const s2 = new InlinePromptSession({ ttyIn: fakeIn, ttyOut: fakeOut });
+    fakeIn.emit("data", Buffer.from("+ queued msg"));
+    expect(s2.getText()).toBe("+ queued msg");
+    s2.cancel();
+    expect(await s2.promise).toBeNull();
+    expect(s2.isOpen()).toBe(false);
   });
 });
