@@ -875,4 +875,19 @@ describe("Wave 1 slash command helpers", () => {
     expect(formatBranchMessageRow(branchItems[0]!, false)).toContain("#1");
     expect(formatBranchMessagePreview(branchItems[0]!, false)).toContain("first reply");
   });
+
+  test("formatTreePreview and formatBranchMessagePreview wrap user and assistant text to preview width", () => {
+    const longPrompt = Array.from({ length: 20 }, (_, i) => `promptword${i}`).join(" ");
+    const longReply = Array.from({ length: 20 }, (_, i) => `replyword${i}`).join(" ");
+    const preview = formatBranchMessagePreview(
+      { entryId: "u12345678", text: longPrompt, index: 1, replyPreview: longReply },
+      false,
+      42,
+    );
+    expect(preview).toContain("promptword19");
+    expect(preview).toContain("replyword19");
+    for (const line of preview.trimEnd().split("\n")) {
+      expect(Bun.stringWidth(line)).toBeLessThanOrEqual(42);
+    }
+  });
 });

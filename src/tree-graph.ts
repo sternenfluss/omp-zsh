@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { formatFzfHeader, getFzfPaneWidth } from "./fzf.ts";
+import { formatFzfHeader, getFzfPaneWidth, getPreviewWidth } from "./fzf.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import {
   normalizeParentSessionId,
@@ -219,7 +219,7 @@ export function classifyRawEntry(
         visibleByDefault: true,
         kind: "user",
         roleLabel: "user",
-        summary: truncateText(body.replace(/\s+/g, " "), 56),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: true,
       };
@@ -232,7 +232,7 @@ export function classifyRawEntry(
         visibleByDefault: true,
         kind: "assistant",
         roleLabel: "asst",
-        summary: truncateText(body.replace(/\s+/g, " "), 56),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -245,7 +245,7 @@ export function classifyRawEntry(
         visibleByDefault: true,
         kind: "bash",
         roleLabel: "bash",
-        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 56),
+        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -256,7 +256,7 @@ export function classifyRawEntry(
       visibleByDefault: Boolean(label),
       kind: "other",
       roleLabel: toolName,
-      summary: truncateText((text || toolName).replace(/\s+/g, " "), 52),
+      summary: truncateText((text || toolName).replace(/\s+/g, " "), 200),
       fullText: text || JSON.stringify(entry, null, 2),
       isUserMessage: false,
     };
@@ -270,7 +270,7 @@ export function classifyRawEntry(
       visibleByDefault: true,
       kind: "summary",
       roleLabel: "summary",
-      summary: truncateText(body.replace(/\s+/g, " "), 56),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -284,7 +284,7 @@ export function classifyRawEntry(
       visibleByDefault: true,
       kind: "compact",
       roleLabel: "compact",
-      summary: truncateText(body.replace(/\s+/g, " "), 56),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -345,6 +345,7 @@ export function parseSessionFileTree(
   const labels: Record<string, string> = {};
   const rawEntries: Array<Record<string, unknown>> = [];
   let leafId: string | null = null;
+  let lastSelfSelectedId: string | null = null;
 
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
@@ -359,7 +360,7 @@ export function parseSessionFileTree(
       if (typeof obj.id === "string" && obj.id) id = obj.id;
       if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
       if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
-      const parent = normalizeParentSessionId(obj.parentSession);
+      const parent = normalizeParentSessionId(obj.parentSession, obj.forkTrigger);
       if (parent) {
         parentSessionId = parent.id;
         parentSessionKind = parent.kind;
@@ -402,11 +403,21 @@ export function parseSessionFileTree(
 
     if (typeof obj.id === "string" && obj.id) {
       rawEntries.push(obj);
-      leafId = obj.id;
+      if (Object.hasOwn(obj, "activeLeafId")) {
+        const active = typeof obj.activeLeafId === "string" && obj.activeLeafId ? obj.activeLeafId : null;
+        leafId = active;
+        if (active === obj.id) lastSelfSelectedId = obj.id;
+      } else {
+        leafId = obj.id;
+        lastSelfSelectedId = obj.id;
+      }
     }
   }
 
   if (!id) return null;
+  if (leafId !== null && !rawEntries.some((raw) => raw.id === leafId)) {
+    leafId = lastSelfSelectedId;
+  }
 
   const entries: ParsedEntry[] = [];
   const seenIds = new Set<string>();
@@ -1387,7 +1398,7 @@ export function formatTreeHeader(
 export function formatGraphRow(
   row: GraphRow,
   maxGraphWidth: number,
-  opts: { useColor?: boolean; multiSession?: boolean; prevSessionId?: string } = {},
+  opts: { useColor?: boolean; multiSession?: boolean; prevSessionId?: string; maxRowWidth?: number } = {},
 ): string {
   const useColor = opts.useColor ?? true;
   const multiSession = opts.multiSession ?? false;
@@ -1453,7 +1464,18 @@ export function formatGraphRow(
           : `${LIGHT_GRAY}[${row.roleLabel}]${RESET}`;
   parts.push(roleTag);
 
-  const summaryText = truncateText(row.summary, multiSession ? 44 : 52);
+  const rowBudget = opts.maxRowWidth ?? getFzfPaneWidth(52);
+  const prefixPlainLen =
+    row.graphWidth +
+    pad.length +
+    (row.isActive ? 5 : 0) +
+    (showSessionTag ? row.sessionTagId.length + 1 : 0) +
+    (row.forkMeta ? 8 : 0) +
+    (row.label ? row.label.length + 2 : 0) +
+    row.roleLabel.length +
+    3;
+  const summaryCap = Math.max(multiSession ? 44 : 52, rowBudget - prefixPlainLen);
+  const summaryText = truncateText(row.summary, summaryCap);
   const renderedSummary = !useColor
     ? summaryText
     : row.kind === "user" || row.isActive
@@ -1513,7 +1535,7 @@ export function formatGraphPreview(
       const prefix = useColor
         ? `${rColor}[${n.roleLabel}]${RESET} ${DIM}${n.entryId.slice(0, 6)}${RESET}`
         : `[${n.roleLabel}] ${n.entryId.slice(0, 6)}`;
-      lines.push(`${prefix}  ${truncateText(n.fullText.replace(/\s+/g, " "), 120)}`);
+      lines.push(`${prefix}  ${truncateText(n.fullText.replace(/\s+/g, " "), Math.max(120, getPreviewWidth() * 2))}`);
     }
     if (runNodes.length > maxShown) {
       const more = `… +${runNodes.length - maxShown} more entries`;
@@ -1567,14 +1589,14 @@ export function formatGraphPreview(
     } else {
       lineage.push("Root session");
     }
-    if (sess.title) lineage.push(truncateText(sess.title, 48));
+    if (sess.title) lineage.push(truncateText(sess.title, Math.max(48, Math.floor(getPreviewWidth() * 0.6))));
     if (sess.model) lineage.push(sess.model);
     lines.push(useColor ? `${DIM}${lineage.join("  ·  ")}${RESET}` : lineage.join("  ·  "));
   }
 
   lines.push("");
   if (useColor) {
-    const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width: getPreviewWidth() });
     lines.push((md.push(row.fullText + "\n") + md.flush()).trimEnd());
   } else {
     lines.push(row.fullText);
@@ -1590,7 +1612,7 @@ export function formatGraphPreview(
       const badge = child.forkMeta
         ? `${cSess?.tagId ?? child.ownerSessionId.slice(0, 4)} [${child.forkMeta.kind}]`
         : `[${child.roleLabel}] ${child.entryId.slice(0, 6)}`;
-      const line = `  → ${badge}  ${truncateText(child.summary, 52)}`;
+      const line = `  → ${badge}  ${truncateText(child.summary, Math.max(52, getPreviewWidth() - 16))}`;
       lines.push(useColor ? `${DIM}${line}${RESET}` : line);
     }
   }

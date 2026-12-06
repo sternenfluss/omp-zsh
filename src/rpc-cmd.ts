@@ -3,8 +3,8 @@ import { spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
-import { StreamingMarkdownRenderer } from "./markdown.ts";
+import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, getPreviewWidth } from "./fzf.ts";
+import { StreamingMarkdownRenderer, wrapAnsiLine } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
 import { discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
@@ -832,7 +832,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "user",
         roleLabel: "user",
-        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: true,
       };
@@ -844,7 +844,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "assistant",
         roleLabel: "asst",
-        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -857,7 +857,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "bash",
         roleLabel: "bash",
-        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 76),
+        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -868,7 +868,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: Boolean(label),
       kind: "other",
       roleLabel: toolName,
-      summary: truncateText((text || toolName).replace(/\s+/g, " "), 72),
+      summary: truncateText((text || toolName).replace(/\s+/g, " "), 200),
       fullText: text || JSON.stringify(entry, null, 2),
       isUserMessage: false,
     };
@@ -879,7 +879,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: true,
       kind: "summary",
       roleLabel: "summary",
-      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -890,7 +890,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: true,
       kind: "compact",
       roleLabel: "compact",
-      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -910,7 +910,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
     visibleByDefault: Boolean(label),
     kind: "other",
     roleLabel: labelText,
-    summary: truncateText(labelText, 72),
+    summary: truncateText(labelText, 200),
     fullText: JSON.stringify(entry, null, 2),
     isUserMessage: false,
   };
@@ -1040,11 +1040,20 @@ export function formatTreeRow(row: FlatTreeRow, useColor = true): string {
   const labelBadge = row.label
     ? (useColor ? ` ${YELLOW}#${row.label}${RESET}` : ` #${row.label}`)
     : "";
-  const summary = row.isActive && useColor ? `${BOLD}${row.summary}${RESET}` : row.summary;
+  const plainPrefixLen =
+    2 +
+    (row.treePrefix ? row.treePrefix.length + 1 : 0) +
+    row.roleLabel.length +
+    2 +
+    (row.label ? row.label.length + 2 : 0) +
+    1;
+  const summaryCap = Math.max(52, getFzfPaneWidth(52) - plainPrefixLen);
+  const clipped = truncateText(row.summary, summaryCap);
+  const summary = row.isActive && useColor ? `${BOLD}${clipped}${RESET}` : clipped;
   return `${marker} ${prefix}${tag}${labelBadge} ${summary}`;
 }
 
-export function formatTreePreview(row: FlatTreeRow, useColor = true): string {
+export function formatTreePreview(row: FlatTreeRow, useColor = true, width = getPreviewWidth()): string {
   const lines: string[] = [];
   const title = `${row.roleLabel.toUpperCase()}  ${row.id.slice(0, 8)}`;
   lines.push(useColor ? `${BOLD}${CYAN}${title}${RESET}` : title);
@@ -1057,10 +1066,12 @@ export function formatTreePreview(row: FlatTreeRow, useColor = true): string {
   if (meta.length) lines.push(useColor ? `${DIM}${meta.join("  ·  ")}${RESET}` : meta.join("  ·  "));
   lines.push("");
   if (useColor) {
-    const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width });
     lines.push((md.push(row.fullText + "\n") + md.flush()).trimEnd());
   } else {
-    lines.push(row.fullText);
+    for (const rawLine of row.fullText.split("\n")) {
+      lines.push(...wrapAnsiLine(rawLine, width));
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1101,12 +1112,19 @@ export function formatBranchMessageRow(item: BranchMessageItem, useColor = true)
   const idx = `#${item.index}`.padEnd(3);
   const id = item.entryId.slice(0, 8);
   const age = item.timestamp ? formatRelativeTime(item.timestamp).padStart(7) : "";
-  const summary = truncateText(item.text.replace(/\s+/g, " ").trim() || "(empty)", 74);
+  const summary = truncateText(
+    item.text.replace(/\s+/g, " ").trim() || "(empty)",
+    Math.max(74, getFzfPaneWidth(52) - 22),
+  );
   if (!useColor) return `${idx} ${id}${age ? ` ${age}` : ""}  ${summary}`;
   return `${CYAN}${idx}${RESET} ${DIM}${id}${age ? ` ${age}` : ""}${RESET}  ${summary}`;
 }
 
-export function formatBranchMessagePreview(item: BranchMessageItem, useColor = true): string {
+export function formatBranchMessagePreview(
+  item: BranchMessageItem,
+  useColor = true,
+  width = getPreviewWidth(),
+): string {
   const lines: string[] = [];
   const head = `Message #${item.index} (${item.entryId.slice(0, 8)})`;
   lines.push(useColor ? `${BOLD}${CYAN}${head}${RESET}` : head);
@@ -1115,14 +1133,24 @@ export function formatBranchMessagePreview(item: BranchMessageItem, useColor = t
     lines.push(useColor ? `${DIM}${rel}${RESET}` : rel);
   }
   lines.push("", useColor ? `${BOLD}User prompt:${RESET}` : "User prompt:");
-  lines.push(item.text || "(empty)");
+  const promptText = item.text || "(empty)";
+  if (useColor) {
+    const mdPrompt = new StreamingMarkdownRenderer({ isTTY: true, width, osc8: false });
+    lines.push((mdPrompt.push(promptText + "\n") + mdPrompt.flush()).trimEnd());
+  } else {
+    for (const rawLine of promptText.split("\n")) {
+      lines.push(...wrapAnsiLine(rawLine, width));
+    }
+  }
   if (item.replyPreview) {
     lines.push("", useColor ? `${DIM}Following assistant reply:${RESET}` : "Following assistant reply:");
     if (useColor) {
-      const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+      const md = new StreamingMarkdownRenderer({ isTTY: true, width });
       lines.push((md.push(item.replyPreview + "\n") + md.flush()).trimEnd());
     } else {
-      lines.push(item.replyPreview);
+      for (const rawLine of item.replyPreview.split("\n")) {
+        lines.push(...wrapAnsiLine(rawLine, width));
+      }
     }
   }
   return `${lines.join("\n")}\n`;
@@ -3288,8 +3316,8 @@ async function main(): Promise<number> {
             return 1;
           }
           const ndata = (nav.data || {}) as Record<string, unknown>;
-          if (ndata.cancelled === true) {
-            process.stderr.write(`${DIM}Navigation cancelled.${RESET}\n`);
+          if (ndata.cancelled === true || ndata.aborted === true) {
+            process.stderr.write(`${DIM}Navigation ${ndata.aborted === true ? "aborted" : "cancelled"}.${RESET}\n`);
             return 0;
           }
           const editorText = typeof ndata.editorText === "string" ? ndata.editorText : "";
@@ -3575,6 +3603,10 @@ async function main(): Promise<number> {
               return 1;
             }
             const ndata = (nav.data || {}) as Record<string, unknown>;
+            if (ndata.cancelled === true || ndata.aborted === true) {
+              process.stderr.write(`${DIM}Rewind ${ndata.aborted === true ? "aborted" : "cancelled"}.${RESET}\n`);
+              return 0;
+            }
             const editorText = typeof ndata.editorText === "string" ? ndata.editorText : item.text;
             writeVars(stateFile, {
               OMP_ZSH_ACTION: "tree_nav",

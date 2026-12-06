@@ -73,9 +73,18 @@ function visibleWidth(text: string): number {
   return Bun.stringWidth(text);
 }
 
-function defaultTermWidth(): number {
-  const cols = process.stdout.columns;
-  return typeof cols === "number" && cols >= 40 ? cols : 80;
+function liveTermWidth(): number {
+  const candidates = [
+    process.stdout.columns,
+    process.stderr.columns,
+    Number(process.env.COLUMNS),
+  ];
+  for (const cols of candidates) {
+    if (typeof cols === "number" && Number.isFinite(cols) && cols >= 24) {
+      return Math.floor(cols);
+    }
+  }
+  return 80;
 }
 
 export interface FormatInlineOptions {
@@ -208,6 +217,43 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
     }
   };
 
+  const splitOversizedAtom = (atomText: string): void => {
+    let idx = 0;
+    let leadingAnsi = "";
+    while (idx < atomText.length) {
+      const sub = atomText.slice(idx);
+      const m = sub.match(/^\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/);
+      if (!m) break;
+      leadingAnsi += m[0];
+      idx += m[0].length;
+    }
+    if (leadingAnsi) {
+      cur += leadingAnsi;
+      updateSgr(leadingAnsi);
+    }
+    let trailingAnsi = "";
+    let body = atomText.slice(idx);
+    const tailMatch = body.match(/((?:\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]))+)$/);
+    if (tailMatch) {
+      trailingAnsi = tailMatch[1];
+      body = body.slice(0, body.length - trailingAnsi.length);
+    }
+    for (const ch of body) {
+      const cw = visibleWidth(ch);
+      if (curW > 0 && curW + cw > maxWidth) {
+        lines.push(cur + (activeSgr ? RESET : ""));
+        cur = activeSgr;
+        curW = 0;
+      }
+      cur += ch;
+      curW += cw;
+    }
+    if (trailingAnsi) {
+      cur += trailingAnsi;
+      updateSgr(trailingAnsi);
+    }
+  };
+
   for (const atom of atoms) {
     if (curW === 0 && atom.isSpace) {
       // Carry any ANSI codes attached to dropped leading whitespace
@@ -227,9 +273,11 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
         curW = 0;
         continue;
       }
-      cur = activeSgr + atom.text;
-      curW = atom.width;
-      updateSgr(atom.text);
+      cur = activeSgr;
+      curW = 0;
+    }
+    if (!atom.isSpace && atom.width > maxWidth) {
+      splitOversizedAtom(atom.text);
       continue;
     }
     cur += atom.text;
@@ -378,7 +426,7 @@ export interface StreamingMarkdownOptions {
 export class StreamingMarkdownRenderer {
   private readonly isTTY: boolean;
   private readonly highlightCode: CodeHighlighter;
-  private readonly width: number;
+  private readonly fixedWidth?: number;
   private readonly osc8: boolean;
   private lineBuffer = "";
   private inFence = false;
@@ -391,8 +439,12 @@ export class StreamingMarkdownRenderer {
   constructor(options: StreamingMarkdownOptions) {
     this.isTTY = options.isTTY;
     this.highlightCode = options.highlightCode ?? highlightWithBat;
-    this.width = options.width ?? defaultTermWidth();
+    this.fixedWidth = options.width;
     this.osc8 = options.osc8 ?? true;
+  }
+
+  private getWidth(): number {
+    return this.fixedWidth ?? liveTermWidth();
   }
 
   push(delta: string): string {
@@ -430,7 +482,7 @@ export class StreamingMarkdownRenderer {
   }
 
   private frameWidth(): number {
-    return Math.max(24, Math.min(this.width, 80));
+    return Math.max(24, this.getWidth());
   }
 
   private resetFence(): void {
@@ -444,10 +496,14 @@ export class StreamingMarkdownRenderer {
   private emitFenceBody(): string {
     const rawCode = this.fenceLines.join("\n");
     const highlighted = rawCode.length > 0 ? this.highlightCode(rawCode, this.fenceLang) : "";
+    const avail = Math.max(20, this.getWidth() - 2);
     let out = "";
     if (highlighted.length > 0) {
       for (const l of highlighted.split("\n")) {
-        out += `${GREY}│${RESET} ${l}${RESET}\n`;
+        const wrapped = visibleWidth(l) > avail ? wrapAnsiLine(l, avail) : [l];
+        for (const wl of wrapped) {
+          out += `${GREY}│${RESET} ${wl}${RESET}\n`;
+        }
       }
     }
     out += `${GREY}╰${"─".repeat(Math.max(20, this.frameWidth() - 1))}${RESET}\n`;
@@ -457,7 +513,7 @@ export class StreamingMarkdownRenderer {
   private flushTable(): string {
     const lines = this.tableLines;
     this.tableLines = [];
-    const box = renderBoxTable(lines, this.width, this.osc8);
+    const box = renderBoxTable(lines, this.getWidth(), this.osc8);
     if (box !== null) return box;
     return lines.map((l) => this.renderNonTableLine(l)).join("");
   }
@@ -496,7 +552,7 @@ export class StreamingMarkdownRenderer {
 
   private renderWrapped(prefix: string, contPrefix: string, body: string): string {
     const prefixW = visibleWidth(prefix);
-    const avail = Math.max(20, this.width - prefixW);
+    const avail = Math.max(20, this.getWidth() - prefixW);
     const wrapped = wrapAnsiLine(body, avail);
     return wrapped
       .map((line, idx) => `${idx === 0 ? prefix : contPrefix}${line}\n`)
@@ -512,7 +568,7 @@ export class StreamingMarkdownRenderer {
       this.fenceLang = openMatch[2] || "";
       this.fenceLines = [];
       const label = this.fenceLang ? ` ${this.fenceLang} ` : "";
-      const dashes = Math.max(12, this.frameWidth() - 3 - label.length);
+      const dashes = Math.max(2, this.frameWidth() - 3 - label.length);
       return `${GREY}╭──${label}${"─".repeat(dashes)}${RESET}\n`;
     }
 
@@ -527,12 +583,12 @@ export class StreamingMarkdownRenderer {
       const level = headingMatch[1].length;
       const color = level <= 2 ? BRIGHT_CYAN : level === 3 ? BRIGHT_BLUE : `${BOLD}${MAGENTA}`;
       const rendered = formatInline(headingMatch[2], { osc8: this.osc8, baseStyle: color });
-      const headLine = `${color}${rendered}${RESET}\n`;
+      const headWrapped = this.renderWrapped("", "", `${color}${rendered}${RESET}`);
       if (level === 1) {
         const ruleLen = Math.min(Math.max(visibleWidth(rendered), 12), this.frameWidth());
-        return `${headLine}${GREY}${"─".repeat(ruleLen)}${RESET}\n`;
+        return `${headWrapped}${GREY}${"─".repeat(ruleLen)}${RESET}\n`;
       }
-      return headLine;
+      return headWrapped;
     }
 
     // Nested blockquotes (> > ...)
