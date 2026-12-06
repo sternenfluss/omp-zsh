@@ -4019,7 +4019,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'shake\tPrune heavy history (elide|images|thinking)'
   print -r -- $'rename\tRename current session (alias: :rn)'
   print -r -- $'fork\tFork current session into a new session (alias: :clone)'
-  print -r -- $'tree\tInteractive fzf session tree browser (switch branches, Ctrl-V log, label; alias: :tr)'
+  print -r -- $'tree\tInteractive fzf session tree browser (switch branches, Ctrl-T log, label; alias: :tr)'
   print -r -- $'log\tSearchable chronological log view of the active conversation (Ctrl-T :tree)'
   print -r -- $'branch\tRewind to a previous message in a new session (Ctrl-I in-place; aliases: :rewind, :rw)'
   print -r -- $'rewind\tRewind to a previous message in a new session (alias for :branch)'

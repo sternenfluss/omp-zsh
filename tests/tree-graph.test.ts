@@ -13,6 +13,7 @@ import {
 import {
   buildConversationLog,
   buildUnifiedTreeModel,
+  filterConversationLogEntries,
   formatConversationLogFzfLines,
   formatConversationLogPreview,
   formatGraphFzfLines,
@@ -672,6 +673,9 @@ describe("Unified git-graph :tree and session family lineage", () => {
     const parsed = fam.map((h) => parseSessionFileTree(h.file, h)!);
     const compactModel = buildUnifiedTreeModel(parsed, fx.rootId, { showAll: false });
     const rawModel = buildUnifiedTreeModel(parsed, fx.rootId, { showAll: true });
+    for (const model of [compactModel, rawModel]) {
+      model.nodesByKey[`${fx.rootId}:a1`]!.fullText += "\nHidden_Needle_xyz --model -- user's detail";
+    }
 
     const log = buildConversationLog(compactModel);
     expect(log.length).toBeGreaterThanOrEqual(4);
@@ -683,13 +687,19 @@ describe("Unified git-graph :tree and session family lineage", () => {
     const reversed = buildConversationLog(compactModel, { reverse: true });
     expect(reversed[0]!.index).toBe(log[log.length - 1]!.index);
 
-    // Searchable text keeps full untruncated content for fzf --nth=2,3
+    // Searchable lines keep 2 tab fields for fzf --with-nth=2 and filterConversationLogEntries searches full body
     const fzfLines = formatConversationLogFzfLines(log, false, 70);
-    expect(fzfLines[0]!.split("\t")).toHaveLength(3);
+    expect(fzfLines[0]!.split("\t")).toHaveLength(2);
+    expect(filterConversationLogEntries(log, "scaffolded auth.ts")).toHaveLength(1);
+    expect(filterConversationLogEntries(log, "nonexistent_token_xyz")).toHaveLength(0);
+    const hiddenMatch = filterConversationLogEntries(log, "HIDDEN_NEEDLE_XYZ scaffolded");
+    expect(hiddenMatch.map((entry) => entry.entryId)).toEqual(["a1"]);
+    expect(hiddenMatch[0]!.summary).not.toContain("Hidden_Needle_xyz");
+    expect(filterConversationLogEntries(log, "  \t ")).toBe(log);
+    expect(filterConversationLogEntries(log, "#2 a1").map((entry) => entry.entryId)).toEqual(["a1"]);
 
-    // formatTreeHeader advertises ^V log integration
-    expect(formatTreeHeader(2, { useColor: false })).toContain("^V log");
-
+    // formatTreeHeader advertises ^T log integration (avoiding Ctrl-V paste collision)
+    expect(formatTreeHeader(2, { useColor: false })).toContain("^T log");
     const preview = formatConversationLogPreview(log[0]!, false, 40);
     expect(preview).toContain("#1");
     for (const line of preview.trimEnd().split("\n")) {
@@ -708,7 +718,7 @@ describe("Unified git-graph :tree and session family lineage", () => {
 
     const rpcScript = resolve(import.meta.dir, "../src/rpc-cmd.ts");
     const runSub = (...args: string[]) =>
-      Bun.spawnSync(["bun", rpcScript, ...args], { stdout: "pipe", stderr: "pipe" });
+      Bun.spawnSync(["bun", rpcScript, args[0]!, "--", ...args.slice(1)], { stdout: "pipe", stderr: "pipe" });
 
     expect(runSub("log-toggle-all", stateFile).exitCode).toBe(0);
     expect(runSub("log-toggle-order", stateFile).exitCode).toBe(0);
@@ -719,6 +729,23 @@ describe("Unified git-graph :tree and session family lineage", () => {
     const renderRes = runSub("log-render", stateFile);
     expect(renderRes.exitCode).toBe(0);
     expect(renderRes.stdout.toString().trim().split("\n").length).toBeGreaterThanOrEqual(log.length);
+    const filteredRender = runSub("log-render", stateFile, "scaffolded auth.ts");
+    expect(filteredRender.exitCode).toBe(0);
+    expect(filteredRender.stdout.toString().trim().split("\n")).toHaveLength(1);
+    const emptyFilterReset = runSub("log-render", stateFile, "");
+    expect(emptyFilterReset.exitCode).toBe(0);
+    expect(emptyFilterReset.stdout.toString().trim().split("\n").length).toBeGreaterThanOrEqual(log.length);
+    for (const query of ["HIDDEN_NEEDLE_XYZ scaffolded", "--model", "--", "user's detail"]) {
+      const result = runSub("log-render", stateFile, query);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString().trim().split("\n").map((line) => line.split("\t")[0]))
+        .toEqual([`${fx.rootId}:a1`]);
+    }
+    const noMatch = runSub("log-render", stateFile, "nonexistent_token_xyz");
+    expect(noMatch.exitCode).toBe(0);
+    expect(noMatch.stdout.toString()).toBe("");
+    expect(runSub("log-prompt", stateFile, "hidden_needle_xyz").stdout.toString()).toContain("Newest · +raw · 1");
+    expect(runSub("log-header", stateFile, "hidden_needle_xyz").stdout.toString()).toContain("1 entry");
     const prevRes = runSub("log-preview", stateFile, log[0]!.key);
     expect(prevRes.exitCode).toBe(0);
     expect(prevRes.stdout.toString()).toContain("#1");

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, getPreviewWidth } from "./fzf.ts";
@@ -11,6 +11,7 @@ import { copyToClipboard, discoverSessionFamily, extractSessionIdFromFile, findS
 import {
   buildConversationLog,
   buildUnifiedTreeModel,
+  filterConversationLogEntries,
   formatConversationLogFzfLines,
   formatConversationLogHeader,
   formatConversationLogPlain,
@@ -1277,31 +1278,33 @@ function pickConversationLogWithFzf(
     };
     writeFileSync(stateFile, JSON.stringify(initialState), "utf8");
 
-    const lines = formatConversationLogFzfLines(initialEntries, true);
+    const visibleEntries = filterConversationLogEntries(initialEntries, opts.initialQuery);
+    const lines = formatConversationLogFzfLines(visibleEntries, true);
     const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
     const quotedSelf = shellQuoteDouble(selfScript);
     const quotedState = shellQuoteDouble(stateFile);
     const previewCmd = `bun ${quotedSelf} log-preview ${quotedState} {1}`;
-    const renderCmd = `bun ${quotedSelf} log-render ${quotedState}`;
+    const renderCmd = `bun ${quotedSelf} log-render -- ${quotedState}`;
     const toggleAllCmd = `bun ${quotedSelf} log-toggle-all ${quotedState}`;
     const toggleOrderCmd = `bun ${quotedSelf} log-toggle-order ${quotedState}`;
-    const promptCmd = `bun ${quotedSelf} log-prompt ${quotedState}`;
-    const headerCmd = `bun ${quotedSelf} log-header ${quotedState}`;
+    const promptCmd = `bun ${quotedSelf} log-prompt -- ${quotedState}`;
+    const headerCmd = `bun ${quotedSelf} log-header -- ${quotedState}`;
 
     const fzfArgs = [
       "--ansi",
+      "--disabled",
       "--no-sort",
       "--layout=reverse",
       "--height=85%",
       "--border=rounded",
       "--delimiter=\t",
       "--with-nth=2",
-      "--nth=2,3",
-      `--prompt=${formatConversationLogPrompt(opts.showAll, opts.reverse, initialEntries.length)}`,
-      `--header=${formatConversationLogHeader(initialEntries.length, { showAll: opts.showAll, reverse: opts.reverse })}`,
+      `--prompt=${formatConversationLogPrompt(opts.showAll, opts.reverse, visibleEntries.length)}`,
+      `--header=${formatConversationLogHeader(visibleEntries.length, { showAll: opts.showAll, reverse: opts.reverse })}`,
       "--expect=ctrl-y,ctrl-n,ctrl-t,ctrl-o",
-      `--bind=ctrl-a:execute-silent(${toggleAllCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})+transform-header(${headerCmd})`,
-      `--bind=ctrl-r:execute-silent(${toggleOrderCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})+transform-header(${headerCmd})`,
+      `--bind=change:reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
+      `--bind=ctrl-a:execute-silent(${toggleAllCmd})+reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
+      `--bind=ctrl-r:execute-silent(${toggleOrderCmd})+reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
       `--preview=${previewCmd}`,
       `--preview-window=${getFzfPreviewWindow(52)}`,
     ];
@@ -1394,7 +1397,7 @@ function pickUnifiedTreeWithFzf(
       "--with-nth=2",
       `--prompt=${formatTreePrompt(opts.mode, sessionCount, model.showAll)}`,
       `--header=${formatTreeHeader(sessionCount, { showAll: model.showAll })}`,
-      "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o,ctrl-v",
+      "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o,ctrl-t",
       `--bind=ctrl-g:execute-silent(${cycleCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})`,
       `--bind=tab:execute-silent(${toggleRunCmd})+reload(${renderCmd})`,
       `--preview=${previewCmd}`,
@@ -1424,7 +1427,7 @@ function pickUnifiedTreeWithFzf(
     if (key === "ctrl-o") {
       return { action: "tui", mode: latestState.mode, expandedRuns: latestState.expandedRuns };
     }
-    if (key === "ctrl-v") {
+    if (key === "ctrl-t") {
       return { action: "log", mode: latestState.mode, expandedRuns: latestState.expandedRuns };
     }
     const selectedKey = selectedLine.split("\t")[0];
@@ -3206,15 +3209,12 @@ async function main(): Promise<number> {
   }
 
   if (sub === "log-render") {
-    const [dataFile] = rest;
+    const [dataFile, ...qParts] = rest;
     if (!dataFile) return 1;
     try {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
-      const activeModel = state.showAll ? state.rawModel : state.compactModel;
-      const entries = buildConversationLog(activeModel, { reverse: state.reverse });
-      state.entries = entries;
-      writeFileSync(dataFile, JSON.stringify(state), "utf8");
-      const lines = formatConversationLogFzfLines(entries, true);
+      const filtered = filterConversationLogEntries(state.entries, qParts.join(" "));
+      const lines = formatConversationLogFzfLines(filtered, true);
       process.stdout.write(lines.join("\n") + (lines.length ? "\n" : ""));
       return 0;
     } catch {
@@ -3230,7 +3230,8 @@ async function main(): Promise<number> {
       state.showAll = !state.showAll;
       const activeModel = state.showAll ? state.rawModel : state.compactModel;
       state.entries = buildConversationLog(activeModel, { reverse: state.reverse });
-      writeFileSync(dataFile, JSON.stringify(state), "utf8");
+      writeFileSync(`${dataFile}.tmp`, JSON.stringify(state), "utf8");
+      renameSync(`${dataFile}.tmp`, dataFile);
       return 0;
     } catch {
       return 1;
@@ -3245,7 +3246,8 @@ async function main(): Promise<number> {
       state.reverse = !state.reverse;
       const activeModel = state.showAll ? state.rawModel : state.compactModel;
       state.entries = buildConversationLog(activeModel, { reverse: state.reverse });
-      writeFileSync(dataFile, JSON.stringify(state), "utf8");
+      writeFileSync(`${dataFile}.tmp`, JSON.stringify(state), "utf8");
+      renameSync(`${dataFile}.tmp`, dataFile);
       return 0;
     } catch {
       return 1;
@@ -3253,11 +3255,12 @@ async function main(): Promise<number> {
   }
 
   if (sub === "log-prompt") {
-    const [dataFile] = rest;
+    const [dataFile, ...qParts] = rest;
     if (!dataFile) return 1;
     try {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
-      process.stdout.write(formatConversationLogPrompt(state.showAll, state.reverse, state.entries.length));
+      const matched = filterConversationLogEntries(state.entries, qParts.join(" "));
+      process.stdout.write(formatConversationLogPrompt(state.showAll, state.reverse, matched.length));
       return 0;
     } catch {
       return 1;
@@ -3265,12 +3268,13 @@ async function main(): Promise<number> {
   }
 
   if (sub === "log-header") {
-    const [dataFile] = rest;
+    const [dataFile, ...qParts] = rest;
     if (!dataFile) return 1;
     try {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      const matched = filterConversationLogEntries(state.entries, qParts.join(" "));
       process.stdout.write(
-        formatConversationLogHeader(state.entries.length, { showAll: state.showAll, reverse: state.reverse }),
+        formatConversationLogHeader(matched.length, { showAll: state.showAll, reverse: state.reverse }),
       );
       return 0;
     } catch {
@@ -3694,10 +3698,8 @@ async function main(): Promise<number> {
 
         if (activeView === "log" && (op === "list" || op === "ls" || !isTTY || !commandExists("fzf"))) {
           const logEntries = buildConversationLog(model, { reverse: logReverse });
-          const needle = op && op !== "list" && op !== "ls" ? positional.join(" ").toLowerCase() : "";
-          const filtered = needle
-            ? logEntries.filter((e) => e.searchableText.toLowerCase().includes(needle))
-            : logEntries;
+          const query = (op === "list" || op === "ls" ? positional.slice(1) : positional).join(" ");
+          const filtered = filterConversationLogEntries(logEntries, query);
           process.stdout.write(formatConversationLogPlain(filtered, isTTY));
           return 0;
         }

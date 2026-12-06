@@ -1411,7 +1411,7 @@ export function formatTreeHeader(
       ["^B", "sum"],
       ["^L", "label"],
       ["^O", "tui"],
-      ["^V", "log"],
+      ["^T", "log"],
     ],
     {
       maxWidth: opts.maxWidth ?? getFzfPaneWidth(52),
@@ -1705,6 +1705,22 @@ export function buildConversationLog(
   return opts.reverse ? [...entries].reverse() : entries;
 }
 
+export function filterConversationLogEntries(
+  entries: ConversationLogEntry[],
+  query?: string,
+): ConversationLogEntry[] {
+  const tokens = (query ?? "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return entries;
+  return entries.filter((entry) => {
+    const hay = `#${entry.index} ${entry.entryId} ${entry.searchableText}`.toLowerCase();
+    return tokens.every((t) => hay.includes(t));
+  });
+}
+
 export function formatConversationLogPrompt(
   showAll = false,
   reverse = false,
@@ -1802,7 +1818,7 @@ export function formatConversationLogFzfLines(
 ): string[] {
   return entries.map((entry) => {
     const display = formatConversationLogRow(entry, useColor, maxRowWidth);
-    return `${entry.key}\t${display}\t${entry.searchableText}`;
+    return `${entry.key}\t${display}`;
   });
 }
 
