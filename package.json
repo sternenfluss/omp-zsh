@@ -1,6 +1,6 @@
 {
   "name": "omp-zsh",
-  "version": "1.0.3",
+  "version": "2.0.0-next.0",
   "description": "Zsh inline ':' command integration, interactive fzf model/session pickers, and Starship prompt indicator for Oh My Pi (omp)",
   "type": "module",
   "license": "MIT",

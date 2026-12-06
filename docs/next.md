@@ -37,6 +37,8 @@ omp-zsh-next doctor       # check branch, commit, tmux, and daemon files
 omp-zsh-next uninstall    # removes ~/.local/share/omp-zsh-next & omp-zsh-next symlink only
 ```
 
+The next branch uses package version `2.0.0-next.0`, not a stable `2.0.0` release. Git installs display `next(<short-sha>)`; an update started by an older stable updater may instead report the package version.
+
 From a local `v2-next` checkout, you can also link side-by-side:
 
 ```sh
