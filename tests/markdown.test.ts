@@ -114,4 +114,55 @@ describe("StreamingMarkdownRenderer", () => {
     expect(renderedLines.length).toBeGreaterThan(1);
     expect(renderedLines[1].startsWith("  ")).toBe(true);
   });
+
+  test("adapts dynamically to terminal widths above 80 and below 40 without hardcoding 80", () => {
+    const prevCols = process.stdout.columns;
+    const prevEnvCols = process.env.COLUMNS;
+    try {
+      Object.defineProperty(process.stdout, "columns", { value: 132, configurable: true });
+      const rWide = new StreamingMarkdownRenderer({ isTTY: true, osc8: false });
+      const wideOut = rWide.push("---\n") + rWide.flush();
+      const wideRule = wideOut.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+      expect(wideRule.length).toBe(132);
+
+      Object.defineProperty(process.stdout, "columns", { value: 32, configurable: true });
+      const rNarrow = new StreamingMarkdownRenderer({ isTTY: true, osc8: false });
+      const narrowOut = rNarrow.push("---\n") + rNarrow.flush();
+      const narrowRule = narrowOut.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
+      expect(narrowRule.length).toBe(32);
+    } finally {
+      Object.defineProperty(process.stdout, "columns", { value: prevCols, configurable: true });
+      if (prevEnvCols === undefined) delete process.env.COLUMNS;
+      else process.env.COLUMNS = prevEnvCols;
+    }
+  });
+
+  test("wraps long headings, code fence lines, and oversized unspaced URLs/tokens", () => {
+    const longUrl = "https://example.com/" + "segment/".repeat(12);
+    const wrappedUrl = wrapAnsiLine(longUrl, 30);
+    expect(wrappedUrl.length).toBeGreaterThan(2);
+    for (const part of wrappedUrl) {
+      expect(Bun.stringWidth(part)).toBeLessThanOrEqual(30);
+    }
+    expect(wrappedUrl.join("")).toBe(longUrl);
+
+    const r = new StreamingMarkdownRenderer({
+      isTTY: true,
+      width: 40,
+      osc8: false,
+      highlightCode: (code) => code,
+    });
+    const md = [
+      "## " + "headingword ".repeat(6),
+      "```ts",
+      "const value = " + "\"x\"".repeat(20) + ";",
+      "```",
+      `Check ${longUrl} now.`,
+    ].join("\n") + "\n";
+    const rendered = r.push(md) + r.flush();
+    for (const line of rendered.trimEnd().split("\n")) {
+      const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+      expect(Bun.stringWidth(plain)).toBeLessThanOrEqual(40);
+    }
+  });
 });

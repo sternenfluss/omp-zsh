@@ -609,4 +609,56 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(parseYesNoConfirm("")).toBe(false);
     expect(parseYesNoConfirm(undefined)).toBe(false);
   });
+
+  test("respects activeLeafId off-branch markers and dynamic FZF_PREVIEW_COLUMNS width", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-activeleaf-"));
+    const prevPreviewCols = process.env.FZF_PREVIEW_COLUMNS;
+    try {
+      const file = join(dir, "2026-12-05T12-00-00-000Z_eee55555-0000.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "session", version: 3, id: "eee55555-0000", cwd: dir }),
+          JSON.stringify({
+            type: "message",
+            id: "u1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: "alpha prompt" }] },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "a1",
+            parentId: "u1",
+            message: { role: "assistant", content: [{ type: "text", text: Array.from({ length: 24 }, (_, i) => `token${i}`).join(" ") }] },
+          }),
+          JSON.stringify({
+            type: "custom",
+            customType: "model_usage",
+            id: "mu1",
+            parentId: "a1",
+            activeLeafId: "u1",
+            data: {},
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsed = parseSessionFileTree(file);
+      expect(parsed?.leafId).toBe("u1");
+
+      // Wide FZF_PREVIEW_COLUMNS allows long lines without wrapping at 72
+      process.env.FZF_PREVIEW_COLUMNS = "160";
+      const model = buildUnifiedTreeModel([parsed!], "eee55555-0000");
+      const rows = renderUnifiedTreeRows(model, { mode: "current-full", expandedRuns: [] });
+      const a1Row = rows.find((r) => r.entryId === "a1")!;
+      const widePreview = formatGraphPreview(a1Row, model, true).replace(/\x1b\[[0-9;]*m/g, "");
+      expect(widePreview).toContain("token0 token1 token2");
+      // Fits on fewer lines at width 160 than at width 40
+      process.env.FZF_PREVIEW_COLUMNS = "40";
+      const narrowPreview = formatGraphPreview(a1Row, model, true).replace(/\x1b\[[0-9;]*m/g, "");
+      expect(narrowPreview.split("\n").length).toBeGreaterThan(widePreview.split("\n").length);
+    } finally {
+      if (prevPreviewCols === undefined) delete process.env.FZF_PREVIEW_COLUMNS;
+      else process.env.FZF_PREVIEW_COLUMNS = prevPreviewCols;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

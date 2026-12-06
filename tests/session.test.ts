@@ -13,11 +13,14 @@ import {
   readConfigDefaultModel,
   readConfigDefaultModelFromFile,
   readConfigModelRole,
+  normalizeParentSessionId,
   readConfigModelRoleFromFile,
   readSessionModel,
   readTerminalBreadcrumb,
   reconcileTuiExitState,
   renderSessionPreview,
+  readSessionHeader,
+  readSessionSummary,
   resolveConfigPath,
   updateConfigDefaultModel,
 } from "../src/session.ts";
@@ -842,5 +845,78 @@ describe("session helpers", () => {
       "--plan-yolo-into",
       "openai/gpt-5-mini",
     ]);
+  });
+
+  test("handles omp 19.4.5 forkTrigger, chrome origin exclusion, and full wrapped session previews", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-1945-compat-"));
+    try {
+      const sessDir = join(dir, "sessions", "-workspace");
+      mkdirSync(sessDir, { recursive: true });
+
+      expect(normalizeParentSessionId("parent-uuid-1", "rewind")).toEqual({ id: "parent-uuid-1", kind: "rewind" });
+      expect(normalizeParentSessionId("parent-uuid-1", "edit")).toEqual({ id: "parent-uuid-1", kind: "rewind" });
+      expect(normalizeParentSessionId("parent-uuid-1", "retry")).toEqual({ id: "parent-uuid-1", kind: "rewind" });
+      expect(normalizeParentSessionId("parent-uuid-1", "btw")).toEqual({ id: "parent-uuid-1", kind: "fork" });
+
+      const chromeFile = join(sessDir, "2026-12-05T10-00-00-000Z_ccc33333-0000.jsonl");
+      writeFileSync(
+        chromeFile,
+        [
+          JSON.stringify({ type: "session", version: 3, id: "ccc33333-0000", cwd: "/proj/a", origin: "chrome" }),
+          JSON.stringify({
+            type: "message",
+            id: "u1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: "Side panel prompt" }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const longMsg = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ") + " tailmarker";
+      const termFile = join(sessDir, "2026-12-05T11-00-00-000Z_ddd44444-0000.jsonl");
+      writeFileSync(
+        termFile,
+        [
+          JSON.stringify({
+            type: "session",
+            version: 3,
+            id: "ddd44444-0000",
+            cwd: "/proj/a",
+            parentSession: "ccc33333-0000",
+            forkTrigger: "retry",
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "u1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: longMsg }] },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const hdr = readSessionHeader(termFile);
+      expect(hdr?.parentSessionId).toBe("ccc33333-0000");
+      expect(hdr?.parentSessionKind).toBe("rewind");
+      const sum = readSessionSummary(termFile);
+      expect(sum?.parentSessionKind).toBe("rewind");
+
+      // Chrome-origin sessions stay hidden from terminal listSessions(), while explicit header/summary reads still work
+      const listed = listSessions({ agentDir: dir });
+      expect(listed.map((s) => s.id)).toEqual(["ddd44444-0000"]);
+      expect(readSessionSummary(chromeFile)?.origin).toBe("chrome");
+
+      // renderSessionPreview renders the complete message (past 220 chars) and wraps to the given width
+      const preview = renderSessionPreview(termFile, 8, 50);
+      const plainPreview = preview.replace(/\x1b\[[0-9;]*m/g, "");
+      expect(plainPreview).toContain("tailmarker");
+      const messageLines = plainPreview.split("\n").slice(4).filter(Boolean);
+      expect(messageLines.length).toBeGreaterThan(2);
+      for (const line of messageLines) {
+        if (line.startsWith("id:") || line.startsWith("cwd:")) continue;
+        expect(Bun.stringWidth(line)).toBeLessThanOrEqual(50);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
