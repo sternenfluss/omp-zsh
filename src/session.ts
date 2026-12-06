@@ -1,3 +1,5 @@
+import { getPreviewWidth } from "./fzf.ts";
+import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -419,6 +421,7 @@ export interface SessionSummary {
   pinned?: boolean;
   parentSessionId?: string;
   parentSessionKind?: ParentSessionKind;
+  origin?: string;
 }
 
 export interface SessionHeaderInfo {
@@ -429,21 +432,31 @@ export interface SessionHeaderInfo {
   mtimeMs: number;
   parentSessionId?: string;
   parentSessionKind?: ParentSessionKind;
+  origin?: string;
   cacheKeySessionId?: string;
   firstEntryId?: string;
   firstMessageId?: string;
 }
 /**
  * Normalizes `parentSession` from an omp session JSONL header.
- * - `fork` writes a bare parent session UUID -> kind: `"fork"`.
- * - `branch` (`/rewind`) writes a `.jsonl` path (`.../<ts>_<uuid>.jsonl`) -> kind: `"rewind"`.
+ * - Explicit `forkTrigger` (`"rewind" | "edit" | "retry"`) resolves to `"rewind"`;
+ *   other triggers (`"fork"`, `"btw"`, etc.) resolve to `"fork"`.
+ * - Legacy fallback: `.jsonl` path -> `"rewind"`, bare UUID -> `"fork"`.
  */
 export function normalizeParentSessionId(
   raw: unknown,
+  forkTrigger?: unknown,
 ): { id: string; kind: ParentSessionKind } | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  const trigger = typeof forkTrigger === "string" ? forkTrigger.trim() : "";
+  const explicitKind: ParentSessionKind | undefined =
+    trigger === "rewind" || trigger === "edit" || trigger === "retry"
+      ? "rewind"
+      : trigger
+        ? "fork"
+        : undefined;
   const looksLikePath =
     trimmed.endsWith(".jsonl") || trimmed.includes("/") || trimmed.includes("\\");
   if (looksLikePath) {
@@ -452,9 +465,9 @@ export function normalizeParentSessionId(
     const stem = base.endsWith(".jsonl") ? base.slice(0, -".jsonl".length) : base;
     const underscoreIdx = stem.lastIndexOf("_");
     const extracted = underscoreIdx !== -1 ? stem.slice(underscoreIdx + 1) : stem;
-    return extracted ? { id: extracted, kind: "rewind" } : null;
+    return extracted ? { id: extracted, kind: explicitKind ?? "rewind" } : null;
   }
-  return { id: trimmed, kind: "fork" };
+  return { id: trimmed, kind: explicitKind ?? "fork" };
 }
 
 function readHeadChunkFast(filePath: string, maxBytes = 16384): string {
@@ -509,6 +522,7 @@ export function readSessionHeader(
   let timestamp: string | undefined;
   let parentSessionId: string | undefined;
   let parentSessionKind: ParentSessionKind | undefined;
+  let origin: string | undefined;
   let cacheKeySessionId: string | undefined;
   let firstEntryId: string | undefined;
   let firstMessageId: string | undefined;
@@ -531,7 +545,8 @@ export function readSessionHeader(
       if (typeof obj.id === "string" && obj.id) id = obj.id;
       if (typeof obj.cwd === "string") cwd = obj.cwd;
       if (typeof obj.timestamp === "string" && obj.timestamp) timestamp = obj.timestamp;
-      const parent = normalizeParentSessionId(obj.parentSession);
+      if (typeof obj.origin === "string" && obj.origin) origin = obj.origin;
+      const parent = normalizeParentSessionId(obj.parentSession, obj.forkTrigger);
       if (parent) {
         parentSessionId = parent.id;
         parentSessionKind = parent.kind;
@@ -574,6 +589,7 @@ export function readSessionHeader(
     ...(timestamp ? { timestamp } : {}),
     mtimeMs: resolvedMtime,
     ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    ...(origin ? { origin } : {}),
     ...(cacheKeySessionId ? { cacheKeySessionId } : {}),
     ...(firstEntryId ? { firstEntryId } : {}),
     ...(firstMessageId ? { firstMessageId } : {}),
@@ -755,6 +771,7 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
   let turnCount = 0;
   let parentSessionId: string | undefined;
   let parentSessionKind: ParentSessionKind | undefined;
+  let origin: string | undefined;
   for (const line of content.split("\n")) {
     if (!line.trim()) continue;
     let obj: Record<string, unknown>;
@@ -769,7 +786,8 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     } else if (type === "session") {
       if (typeof obj.id === "string" && obj.id) id = obj.id;
       if (typeof obj.cwd === "string" && obj.cwd) cwd = obj.cwd;
-      const parent = normalizeParentSessionId(obj.parentSession);
+      if (typeof obj.origin === "string" && obj.origin) origin = obj.origin;
+      const parent = normalizeParentSessionId(obj.parentSession, obj.forkTrigger);
       if (parent) {
         parentSessionId = parent.id;
         parentSessionKind = parent.kind;
@@ -820,6 +838,7 @@ export function readSessionSummary(sessionFile: string, mtimeMs?: number): Sessi
     mtimeMs: resolvedMtime,
     turnCount,
     ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    ...(origin ? { origin } : {}),
   };
 }
 
@@ -876,6 +895,7 @@ export function listSessions(opts: ListSessionsOptions = {}): SessionSummary[] {
   for (const cand of candidates) {
     const summary = readSessionSummary(cand.file, cand.mtimeMs);
     if (!summary) continue;
+    if (summary.origin === "chrome") continue;
     if (pinnedIds.has(summary.id)) summary.pinned = true;
 
     if (targetCwd) {
@@ -960,7 +980,11 @@ export function formatSessionDisplay(
   return `${badge} ${DIM}${age}${RESET}  ${isActive ? BOLD + GREEN : CYAN}${s.shortId}${RESET}  ${DIM}${cwdShort}${RESET}  ${isActive ? BOLD : ""}${title}${RESET}  ${MAGENTA}${modelShort}${RESET}`;
 }
 
-export function renderSessionPreview(sessionFile: string, maxMessages = 8): string {
+export function renderSessionPreview(
+  sessionFile: string,
+  maxMessages = 8,
+  width = getPreviewWidth(),
+): string {
   const summary = readSessionSummary(sessionFile);
   if (!summary) return "Unable to read session.";
 
@@ -979,7 +1003,7 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
   lines.push(
     `${DIM}cwd:${RESET} ${shortenPath(summary.cwd)}   ${DIM}model:${RESET} ${MAGENTA}${summary.model ?? "default"}${RESET}   ${DIM}turns:${RESET} ${summary.turnCount}`,
   );
-  lines.push(`${DIM}${"─".repeat(72)}${RESET}`);
+  lines.push(`${DIM}${"─".repeat(Math.max(24, width))}${RESET}`);
 
   const messages: Array<{ role: "user" | "assistant"; text: string }> = [];
   try {
@@ -991,7 +1015,7 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
         if (obj.type === "message" && obj.message && typeof obj.message === "object") {
           const role = obj.message.role;
           if (role === "user" || role === "assistant") {
-            const text = extractMessageText(obj.message.content);
+            const text = extractRichText(obj.message.content);
             if (text) messages.push({ role, text });
           }
         }
@@ -1010,10 +1034,18 @@ export function renderSessionPreview(sessionFile: string, maxMessages = 8): stri
     if (messages.length > recent.length) {
       lines.push(`${DIM}… ${messages.length - recent.length} earlier messages …${RESET}`);
     }
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width, osc8: false });
     for (const m of recent) {
       const tag =
         m.role === "user" ? `${BOLD}${GREEN}You:${RESET}` : `${BOLD}${CYAN}omp:${RESET}`;
-      lines.push(`${tag} ${truncateText(m.text, 220)}`);
+      const rendered = (md.push(`${m.text}\n`) + md.flush()).trimEnd();
+      const bodyLines = rendered ? rendered.split("\n") : [m.text];
+      if (bodyLines.length === 1 && Bun.stringWidth(bodyLines[0]!) + 5 <= width) {
+        lines.push(`${tag} ${bodyLines[0]}`);
+      } else {
+        lines.push(tag);
+        lines.push(...bodyLines);
+      }
     }
   }
 

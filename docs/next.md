@@ -128,6 +128,8 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 | `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shell restarts, view accumulated notepads, or inspect `.omp-zsh/ledger.jsonl` receipts |
 | `:verify [--plan slug] [--qa] [--check CMD] [objective]` | Run standalone deterministic + `code-reviewer` / `qa-executor` / `gate-reviewer` verification audit |
 | `:stash-prompt [push\|pop\|list\|clear]` *(`Alt-S`)* | OpenCode-style prompt stash stack for saving and restoring half-written `:` prompts across shell turns |
+| `:log [-a\|-r\|list] [query]` | Searchable chronological conversation log view of the active branch (`Ctrl-T` swaps to `:tree`, `Ctrl-V` in `:tree` swaps back; searches full message bodies) |
+| `:redo [N] [-n\|--no-prefill]` | Go back `N` turns (default `1`) in-place within the current session (`navigate_tree`, no fork, no new session) and preload the prompt into ZLE |
 ### Keybindings
 
 **During foreground streaming (`hybrid` / `inline` / `:watch`):**

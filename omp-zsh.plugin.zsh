@@ -234,8 +234,10 @@ _omp_zsh_print_help() {
     ":shake [mode]"                   "Prune heavy history (elide|images|thinking)"
     ":rename [title]"                 "Rename current session (omit title to auto-generate; alias: :rn)"
     ":fork"                           "Fork current session into a new session and switch to it (alias: :clone)"
-    ":tree [-a|-e|-c] [id]"           "Interactive git-graph family tree (-a raw, -e expanded, -c current; alias: :tr)"
+    ":tree [-a|-e|-c|--log] [id]"     "Interactive git-graph family tree (-a raw, -e expanded, -c current, --log; alias: :tr)"
+    ":log [-a|-r|list] [query]"       "Searchable chronological log of the current conversation (Ctrl-T: :tree)"
     ":branch [-i] [id|#N]"            "Rewind to a previous message in a new session (Ctrl-I in-place; aliases: :rewind, :rw)"
+    ":redo [N] [-n]"                  "Go back N turns (default 1) in the same session without forking"
     ":btw [q|+ q|list|@id]"           "Side question, follow-up ('+'), or interactive topic picker (alias: :;[q])"
     ":goal [--budget N] <obj>"        "Foreground autonomous goal loop (status|resume|pause|drop; alias: :>[obj])"
     ":todo [subcmd]"                  "Interactive fzf task board (Enter start/done, Ctrl-D/X/R/N/E) or subcmd (alias: :td)"
@@ -1082,7 +1084,7 @@ _omp_zsh_apply_session_state() {
       fi
       _omp_zsh_daemon_sync_session_if_running
       ;;
-    tree_nav)
+    redo|tree_nav)
       export OMP_ZSH_BTW_ID=""
       [[ -n "$OMP_ZSH_TREE_MSG" ]] && _omp_zsh_dim "$OMP_ZSH_TREE_MSG"
       if [[ -n "$OMP_ZSH_PREFILL" && -o interactive ]]; then
@@ -2092,7 +2094,7 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      tree|tr|branch|rewind|rw)
+      tree|tr|log|branch|rewind|rw|redo)
         _omp_zsh_prune_stale_session || true
         if [[ -z "$OMP_ZSH_SESSION_ID" ]]; then
           _omp_zsh_err "No active session in this shell."
@@ -2103,6 +2105,8 @@ _omp_zsh_dispatch() {
         case "$rpc_sub" in
           tr) rpc_sub="tree" ;;
           rewind|rw) rpc_sub="branch" ;;
+          log) rpc_sub="log" ;;
+          redo) rpc_sub="redo" ;;
         esac
         local -a tb_args=("$rpc_sub" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
         [[ -n "$OMP_ZSH_SESSION_FILE" ]] && tb_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
@@ -4015,9 +4019,11 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'shake\tPrune heavy history (elide|images|thinking)'
   print -r -- $'rename\tRename current session (alias: :rn)'
   print -r -- $'fork\tFork current session into a new session (alias: :clone)'
-  print -r -- $'tree\tInteractive fzf session tree browser (switch branches, summarize, label; alias: :tr)'
+  print -r -- $'tree\tInteractive fzf session tree browser (switch branches, Ctrl-V log, label; alias: :tr)'
+  print -r -- $'log\tSearchable chronological log view of the active conversation (Ctrl-T :tree)'
   print -r -- $'branch\tRewind to a previous message in a new session (Ctrl-I in-place; aliases: :rewind, :rw)'
   print -r -- $'rewind\tRewind to a previous message in a new session (alias for :branch)'
+  print -r -- $'redo\tGo back N turns (default 1) in-place in the same session without forking'
   print -r -- $'btw\tSide question, follow-up (\x27+\x27), or topic picker (alias: :;[q])'
   print -r -- $'goal\tForeground autonomous goal loop (status|resume|pause|drop|--budget; alias: :>[obj])'
   print -r -- $'todo\tInteractive fzf task board or /todo subcommands (alias: :td)'
@@ -4779,7 +4785,7 @@ _omp_zsh_highlight_paint() {
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
-        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|branch|rewind|rw|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
+        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|log|branch|rewind|rw|redo|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)

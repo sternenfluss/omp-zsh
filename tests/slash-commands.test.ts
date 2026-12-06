@@ -26,6 +26,7 @@ import {
   formatToolsTable,
   formatTreePreview,
   formatTreeRow,
+  getActiveBranchUserTurns,
   getLatestBtwTurn,
   mergeToolDetails,
   normalizeBranchMessages,
@@ -35,6 +36,7 @@ import {
   normalizeTodoPhases,
   parseBtwInvocation,
   parseMountedCommandDocs,
+  parseRedoArgs,
   parseRunArgs,
   parseToolsCommandOutput,
   resolveBtwRecord,
@@ -874,5 +876,101 @@ describe("Wave 1 slash command helpers", () => {
     expect(branchItems[0]?.replyPreview).toBe("first reply");
     expect(formatBranchMessageRow(branchItems[0]!, false)).toContain("#1");
     expect(formatBranchMessagePreview(branchItems[0]!, false)).toContain("first reply");
+  });
+
+  test("formatTreePreview and formatBranchMessagePreview wrap user and assistant text to preview width", () => {
+    const longPrompt = Array.from({ length: 20 }, (_, i) => `promptword${i}`).join(" ");
+    const longReply = Array.from({ length: 20 }, (_, i) => `replyword${i}`).join(" ");
+    const preview = formatBranchMessagePreview(
+      { entryId: "u12345678", text: longPrompt, index: 1, replyPreview: longReply },
+      false,
+      42,
+    );
+    expect(preview).toContain("promptword19");
+    expect(preview).toContain("replyword19");
+    for (const line of preview.trimEnd().split("\n")) {
+      expect(Bun.stringWidth(line)).toBeLessThanOrEqual(42);
+    }
+  });
+
+  test("getActiveBranchUserTurns and parseRedoArgs handle active branch, reset boundaries, and counts", () => {
+    expect(parseRedoArgs([])).toEqual({ steps: 1, noPrefill: false });
+    expect(parseRedoArgs(["2", "--no-prefill"])).toEqual({ steps: 2, noPrefill: true });
+    expect(parseRedoArgs(["0"]).error).toBeDefined();
+    expect(parseRedoArgs(["--bogus"]).error).toBeDefined();
+
+    const rawTree = {
+      leafId: "exit2",
+      tree: [
+        {
+          entry: {
+            type: "message",
+            id: "u_old",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: "pre clear" }] },
+          },
+          children: [
+            {
+              entry: { type: "reset_boundary", id: "clr1", parentId: "u_old" },
+              children: [
+                {
+                  entry: {
+                    type: "message",
+                    id: "u1",
+                    parentId: "clr1",
+                    message: { role: "user", content: [{ type: "text", text: "turn one" }] },
+                  },
+                  children: [
+                    {
+                      entry: {
+                        type: "message",
+                        id: "a1",
+                        parentId: "u1",
+                        message: { role: "assistant", content: [{ type: "text", text: "reply one" }] },
+                      },
+                      children: [
+                        {
+                          entry: {
+                            type: "message",
+                            id: "u2_sibling",
+                            parentId: "a1",
+                            message: { role: "user", content: [{ type: "text", text: "sibling turn" }] },
+                          },
+                          children: [],
+                        },
+                        {
+                          entry: {
+                            type: "message",
+                            id: "u2",
+                            parentId: "a1",
+                            message: { role: "user", content: [{ type: "text", text: "turn two" }] },
+                          },
+                          children: [
+                            {
+                              entry: {
+                                type: "custom",
+                                customType: "session_exit",
+                                id: "exit2",
+                                parentId: "u2",
+                              },
+                              children: [],
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const turns = getActiveBranchUserTurns(rawTree);
+    expect(turns).toEqual([
+      { entryId: "u1", text: "turn one", index: 1 },
+      { entryId: "u2", text: "turn two", index: 2 },
+    ]);
   });
 });

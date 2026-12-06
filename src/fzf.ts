@@ -61,6 +61,21 @@ export function getTerminalColumns(): number {
   return Number.isFinite(cols) && cols > 20 ? cols : 100;
 }
 
+export function getPreviewWidth(fallback = 80): number {
+  const candidates = [
+    Number(process.env.FZF_PREVIEW_COLUMNS),
+    process.stdout.columns,
+    process.stderr.columns,
+    Number(process.env.COLUMNS),
+  ];
+  for (const cols of candidates) {
+    if (typeof cols === "number" && Number.isFinite(cols) && cols >= 24) {
+      return Math.floor(cols);
+    }
+  }
+  return Math.max(24, fallback);
+}
+
 /**
  * Chooses a responsive `--preview-window` spec: side-by-side `right:<pct>%:wrap` on
  * terminals >= 100 columns, or stacked `down:45%:wrap` on narrow terminals so the

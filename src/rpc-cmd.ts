@@ -3,13 +3,19 @@ import { spawnSync } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow } from "./fzf.ts";
-import { StreamingMarkdownRenderer } from "./markdown.ts";
+import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, getPreviewWidth } from "./fzf.ts";
+import { StreamingMarkdownRenderer, wrapAnsiLine } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
-import { discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
+import { copyToClipboard, discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 import {
+  buildConversationLog,
   buildUnifiedTreeModel,
+  formatConversationLogFzfLines,
+  formatConversationLogHeader,
+  formatConversationLogPlain,
+  formatConversationLogPreview,
+  formatConversationLogPrompt,
   formatGraphFzfLines,
   formatGraphPreview,
   formatGraphRow,
@@ -19,6 +25,8 @@ import {
   overlayRpcTree,
   parseSessionFileTree,
   renderUnifiedTreeRows,
+  type ConversationLogEntry,
+  type ConversationLogPickerState,
   type GraphRow,
   type ParsedSessionTree,
   type TreePickerState,
@@ -832,7 +840,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "user",
         roleLabel: "user",
-        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: true,
       };
@@ -844,7 +852,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "assistant",
         roleLabel: "asst",
-        summary: truncateText(body.replace(/\s+/g, " "), 76),
+        summary: truncateText(body.replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -857,7 +865,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
         visibleByDefault: true,
         kind: "bash",
         roleLabel: "bash",
-        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 76),
+        summary: truncateText((cmd ? `$ ${cmd}` : "(bash)").replace(/\s+/g, " "), 240),
         fullText: body,
         isUserMessage: false,
       };
@@ -868,7 +876,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: Boolean(label),
       kind: "other",
       roleLabel: toolName,
-      summary: truncateText((text || toolName).replace(/\s+/g, " "), 72),
+      summary: truncateText((text || toolName).replace(/\s+/g, " "), 200),
       fullText: text || JSON.stringify(entry, null, 2),
       isUserMessage: false,
     };
@@ -879,7 +887,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: true,
       kind: "summary",
       roleLabel: "summary",
-      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -890,7 +898,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
       visibleByDefault: true,
       kind: "compact",
       roleLabel: "compact",
-      summary: truncateText(body.replace(/\s+/g, " "), 76),
+      summary: truncateText(body.replace(/\s+/g, " "), 240),
       fullText: body,
       isUserMessage: false,
     };
@@ -910,7 +918,7 @@ function classifyTreeEntry(entry: Record<string, unknown>, label?: string): {
     visibleByDefault: Boolean(label),
     kind: "other",
     roleLabel: labelText,
-    summary: truncateText(labelText, 72),
+    summary: truncateText(labelText, 200),
     fullText: JSON.stringify(entry, null, 2),
     isUserMessage: false,
   };
@@ -1040,11 +1048,20 @@ export function formatTreeRow(row: FlatTreeRow, useColor = true): string {
   const labelBadge = row.label
     ? (useColor ? ` ${YELLOW}#${row.label}${RESET}` : ` #${row.label}`)
     : "";
-  const summary = row.isActive && useColor ? `${BOLD}${row.summary}${RESET}` : row.summary;
+  const plainPrefixLen =
+    2 +
+    (row.treePrefix ? row.treePrefix.length + 1 : 0) +
+    row.roleLabel.length +
+    2 +
+    (row.label ? row.label.length + 2 : 0) +
+    1;
+  const summaryCap = Math.max(52, getFzfPaneWidth(52) - plainPrefixLen);
+  const clipped = truncateText(row.summary, summaryCap);
+  const summary = row.isActive && useColor ? `${BOLD}${clipped}${RESET}` : clipped;
   return `${marker} ${prefix}${tag}${labelBadge} ${summary}`;
 }
 
-export function formatTreePreview(row: FlatTreeRow, useColor = true): string {
+export function formatTreePreview(row: FlatTreeRow, useColor = true, width = getPreviewWidth()): string {
   const lines: string[] = [];
   const title = `${row.roleLabel.toUpperCase()}  ${row.id.slice(0, 8)}`;
   lines.push(useColor ? `${BOLD}${CYAN}${title}${RESET}` : title);
@@ -1057,10 +1074,12 @@ export function formatTreePreview(row: FlatTreeRow, useColor = true): string {
   if (meta.length) lines.push(useColor ? `${DIM}${meta.join("  ·  ")}${RESET}` : meta.join("  ·  "));
   lines.push("");
   if (useColor) {
-    const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+    const md = new StreamingMarkdownRenderer({ isTTY: true, width });
     lines.push((md.push(row.fullText + "\n") + md.flush()).trimEnd());
   } else {
-    lines.push(row.fullText);
+    for (const rawLine of row.fullText.split("\n")) {
+      lines.push(...wrapAnsiLine(rawLine, width));
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1101,12 +1120,19 @@ export function formatBranchMessageRow(item: BranchMessageItem, useColor = true)
   const idx = `#${item.index}`.padEnd(3);
   const id = item.entryId.slice(0, 8);
   const age = item.timestamp ? formatRelativeTime(item.timestamp).padStart(7) : "";
-  const summary = truncateText(item.text.replace(/\s+/g, " ").trim() || "(empty)", 74);
+  const summary = truncateText(
+    item.text.replace(/\s+/g, " ").trim() || "(empty)",
+    Math.max(74, getFzfPaneWidth(52) - 22),
+  );
   if (!useColor) return `${idx} ${id}${age ? ` ${age}` : ""}  ${summary}`;
   return `${CYAN}${idx}${RESET} ${DIM}${id}${age ? ` ${age}` : ""}${RESET}  ${summary}`;
 }
 
-export function formatBranchMessagePreview(item: BranchMessageItem, useColor = true): string {
+export function formatBranchMessagePreview(
+  item: BranchMessageItem,
+  useColor = true,
+  width = getPreviewWidth(),
+): string {
   const lines: string[] = [];
   const head = `Message #${item.index} (${item.entryId.slice(0, 8)})`;
   lines.push(useColor ? `${BOLD}${CYAN}${head}${RESET}` : head);
@@ -1115,24 +1141,218 @@ export function formatBranchMessagePreview(item: BranchMessageItem, useColor = t
     lines.push(useColor ? `${DIM}${rel}${RESET}` : rel);
   }
   lines.push("", useColor ? `${BOLD}User prompt:${RESET}` : "User prompt:");
-  lines.push(item.text || "(empty)");
+  const promptText = item.text || "(empty)";
+  if (useColor) {
+    const mdPrompt = new StreamingMarkdownRenderer({ isTTY: true, width, osc8: false });
+    lines.push((mdPrompt.push(promptText + "\n") + mdPrompt.flush()).trimEnd());
+  } else {
+    for (const rawLine of promptText.split("\n")) {
+      lines.push(...wrapAnsiLine(rawLine, width));
+    }
+  }
   if (item.replyPreview) {
     lines.push("", useColor ? `${DIM}Following assistant reply:${RESET}` : "Following assistant reply:");
     if (useColor) {
-      const md = new StreamingMarkdownRenderer({ isTTY: true, width: 72 });
+      const md = new StreamingMarkdownRenderer({ isTTY: true, width });
       lines.push((md.push(item.replyPreview + "\n") + md.flush()).trimEnd());
     } else {
-      lines.push(item.replyPreview);
+      for (const rawLine of item.replyPreview.split("\n")) {
+        lines.push(...wrapAnsiLine(rawLine, width));
+      }
     }
   }
   return `${lines.join("\n")}\n`;
+}
+
+export interface ActiveBranchUserTurn {
+  entryId: string;
+  text: string;
+  index: number;
+}
+
+export function getActiveBranchUserTurns(rawTreeData: unknown): ActiveBranchUserTurn[] {
+  const { roots, leafId } = normalizeSessionTree(rawTreeData);
+  if (!leafId || roots.length === 0) return [];
+
+  const byId = new Map<string, SessionTreeNode>();
+  const visit = (nodes: SessionTreeNode[]) => {
+    for (const node of nodes) {
+      const id = typeof node.entry?.id === "string" ? node.entry.id : "";
+      if (id) byId.set(id, node);
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        visit(node.children);
+      }
+    }
+  };
+  visit(roots);
+
+  const activeReversed: SessionTreeNode[] = [];
+  let cursor: string | null = leafId;
+  const seen = new Set<string>();
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node = byId.get(cursor);
+    if (!node) break;
+    activeReversed.push(node);
+    cursor = typeof node.entry.parentId === "string" && node.entry.parentId ? node.entry.parentId : null;
+  }
+  const activePath = activeReversed.reverse();
+
+  // Restrict to turns since the latest /clear (reset_boundary) on the active branch.
+  let startIdx = 0;
+  for (let i = activePath.length - 1; i >= 0; i--) {
+    if (activePath[i]!.entry?.type === "reset_boundary") {
+      startIdx = i + 1;
+      break;
+    }
+  }
+
+  const turns: ActiveBranchUserTurn[] = [];
+  for (let i = startIdx; i < activePath.length; i++) {
+    const entry = activePath[i]!.entry;
+    if (!entry || entry.type !== "message") continue;
+    const msg = entry.message && typeof entry.message === "object" ? (entry.message as Record<string, unknown>) : null;
+    if (!msg || msg.role !== "user") continue;
+    const entryId = typeof entry.id === "string" ? entry.id : "";
+    if (!entryId) continue;
+    const { text } = extractContentText(msg.content);
+    turns.push({ entryId, text, index: turns.length + 1 });
+  }
+  return turns;
+}
+
+export interface RedoArgs {
+  steps: number;
+  noPrefill: boolean;
+  error?: string;
+}
+
+export function parseRedoArgs(args: string[]): RedoArgs {
+  let steps = 1;
+  let sawSteps = false;
+  let noPrefill = false;
+  for (const arg of args) {
+    if (arg === "-n" || arg === "--no-prefill") {
+      noPrefill = true;
+    } else if (arg === "-y" || arg === "--yes") {
+      // accepted for scripting symmetry
+    } else if (/^\d+$/.test(arg)) {
+      const n = Number.parseInt(arg, 10);
+      if (!Number.isFinite(n) || n < 1) {
+        return { steps: 1, noPrefill, error: `Invalid turn count '${arg}'. Expected a positive integer.` };
+      }
+      if (sawSteps) {
+        return { steps: 1, noPrefill, error: "Expected at most one turn count argument." };
+      }
+      steps = n;
+      sawSteps = true;
+    } else {
+      return { steps: 1, noPrefill, error: `Unknown argument '${arg}'. Usage: :redo [N] [--no-prefill|-n]` };
+    }
+  }
+  return { steps, noPrefill };
+}
+
+function pickConversationLogWithFzf(
+  compactModel: UnifiedTreeModel,
+  rawModel: UnifiedTreeModel,
+  opts: { showAll: boolean; reverse: boolean; initialQuery?: string },
+): {
+  action: "print" | "copy" | "navigate" | "tree" | "tui" | "cancel";
+  entry?: ConversationLogEntry;
+  showAll: boolean;
+  reverse: boolean;
+} {
+  const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-log-"));
+  const stateFile = join(tmpDir, "log-state.json");
+  try {
+    const activeModel = opts.showAll ? rawModel : compactModel;
+    const initialEntries = buildConversationLog(activeModel, { reverse: opts.reverse });
+    const initialState: ConversationLogPickerState = {
+      showAll: opts.showAll,
+      reverse: opts.reverse,
+      compactModel,
+      rawModel,
+      entries: initialEntries,
+    };
+    writeFileSync(stateFile, JSON.stringify(initialState), "utf8");
+
+    const lines = formatConversationLogFzfLines(initialEntries, true);
+    const selfScript = resolve(import.meta.dir, "rpc-cmd.ts");
+    const quotedSelf = shellQuoteDouble(selfScript);
+    const quotedState = shellQuoteDouble(stateFile);
+    const previewCmd = `bun ${quotedSelf} log-preview ${quotedState} {1}`;
+    const renderCmd = `bun ${quotedSelf} log-render ${quotedState}`;
+    const toggleAllCmd = `bun ${quotedSelf} log-toggle-all ${quotedState}`;
+    const toggleOrderCmd = `bun ${quotedSelf} log-toggle-order ${quotedState}`;
+    const promptCmd = `bun ${quotedSelf} log-prompt ${quotedState}`;
+    const headerCmd = `bun ${quotedSelf} log-header ${quotedState}`;
+
+    const fzfArgs = [
+      "--ansi",
+      "--no-sort",
+      "--layout=reverse",
+      "--height=85%",
+      "--border=rounded",
+      "--delimiter=\t",
+      "--with-nth=2",
+      "--nth=2,3",
+      `--prompt=${formatConversationLogPrompt(opts.showAll, opts.reverse, initialEntries.length)}`,
+      `--header=${formatConversationLogHeader(initialEntries.length, { showAll: opts.showAll, reverse: opts.reverse })}`,
+      "--expect=ctrl-y,ctrl-n,ctrl-t,ctrl-o",
+      `--bind=ctrl-a:execute-silent(${toggleAllCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})+transform-header(${headerCmd})`,
+      `--bind=ctrl-r:execute-silent(${toggleOrderCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})+transform-header(${headerCmd})`,
+      `--preview=${previewCmd}`,
+      `--preview-window=${getFzfPreviewWindow(52)}`,
+    ];
+    if (opts.initialQuery) fzfArgs.push("--query", opts.initialQuery);
+    const res = spawnSync("fzf", fzfArgs, {
+      input: lines.join("\n"),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+
+    let latestState: ConversationLogPickerState = initialState;
+    try {
+      latestState = JSON.parse(readFileSync(stateFile, "utf8")) as ConversationLogPickerState;
+    } catch {
+      // keep initialState
+    }
+
+    if (res.status !== 0 || !res.stdout) {
+      return { action: "cancel", showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    const outLines = res.stdout.replace(/\r?\n$/, "").split("\n");
+    const key = (outLines[0] || "").trim();
+    const selectedLine = outLines[1] || "";
+    if (key === "ctrl-t") {
+      return { action: "tree", showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    if (key === "ctrl-o") {
+      return { action: "tui", showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    const selectedKey = selectedLine.split("\t")[0];
+    const entry = latestState.entries.find((e) => e.key === selectedKey);
+    if (!entry) {
+      return { action: "cancel", showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    if (key === "ctrl-y") {
+      return { action: "copy", entry, showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    if (key === "ctrl-n") {
+      return { action: "navigate", entry, showAll: latestState.showAll, reverse: latestState.reverse };
+    }
+    return { action: "print", entry, showAll: latestState.showAll, reverse: latestState.reverse };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function pickUnifiedTreeWithFzf(
   model: UnifiedTreeModel,
   opts: { mode: TreeViewMode; expandedRuns: string[]; initialQuery?: string },
 ): {
-  action: "select" | "summarize" | "fork" | "label" | "tui" | "cancel";
+  action: "select" | "summarize" | "fork" | "label" | "tui" | "log" | "cancel";
   row?: GraphRow;
   mode: TreeViewMode;
   expandedRuns: string[];
@@ -1174,7 +1394,7 @@ function pickUnifiedTreeWithFzf(
       "--with-nth=2",
       `--prompt=${formatTreePrompt(opts.mode, sessionCount, model.showAll)}`,
       `--header=${formatTreeHeader(sessionCount, { showAll: model.showAll })}`,
-      "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o",
+      "--expect=ctrl-b,ctrl-f,ctrl-l,ctrl-o,ctrl-v",
       `--bind=ctrl-g:execute-silent(${cycleCmd})+reload(${renderCmd})+transform-prompt(${promptCmd})`,
       `--bind=tab:execute-silent(${toggleRunCmd})+reload(${renderCmd})`,
       `--preview=${previewCmd}`,
@@ -1203,6 +1423,9 @@ function pickUnifiedTreeWithFzf(
     const selectedLine = outLines[1] || "";
     if (key === "ctrl-o") {
       return { action: "tui", mode: latestState.mode, expandedRuns: latestState.expandedRuns };
+    }
+    if (key === "ctrl-v") {
+      return { action: "log", mode: latestState.mode, expandedRuns: latestState.expandedRuns };
     }
     const selectedKey = selectedLine.split("\t")[0];
     const row = latestState.rows.find((r) => r.key === selectedKey);
@@ -2808,7 +3031,7 @@ async function main(): Promise<number> {
   const { sub, sessionId, sessionFile, stateFile, activeBtwId, model, serviceTier, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|branch|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|log|branch|redo|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
     );
     return 1;
   }
@@ -2961,6 +3184,94 @@ async function main(): Promise<number> {
         state.expandedRuns = [...set];
         writeFileSync(dataFile, JSON.stringify(state), "utf8");
       }
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-preview") {
+    const [dataFile, targetKey] = rest;
+    if (!dataFile || !targetKey) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      const entry = state.entries.find((e) => e.key === targetKey);
+      process.stdout.write(
+        entry ? formatConversationLogPreview(entry, true) : `${DIM}Entry not found.${RESET}\n`,
+      );
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-render") {
+    const [dataFile] = rest;
+    if (!dataFile) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      const activeModel = state.showAll ? state.rawModel : state.compactModel;
+      const entries = buildConversationLog(activeModel, { reverse: state.reverse });
+      state.entries = entries;
+      writeFileSync(dataFile, JSON.stringify(state), "utf8");
+      const lines = formatConversationLogFzfLines(entries, true);
+      process.stdout.write(lines.join("\n") + (lines.length ? "\n" : ""));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-toggle-all") {
+    const [dataFile] = rest;
+    if (!dataFile) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      state.showAll = !state.showAll;
+      const activeModel = state.showAll ? state.rawModel : state.compactModel;
+      state.entries = buildConversationLog(activeModel, { reverse: state.reverse });
+      writeFileSync(dataFile, JSON.stringify(state), "utf8");
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-toggle-order") {
+    const [dataFile] = rest;
+    if (!dataFile) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      state.reverse = !state.reverse;
+      const activeModel = state.showAll ? state.rawModel : state.compactModel;
+      state.entries = buildConversationLog(activeModel, { reverse: state.reverse });
+      writeFileSync(dataFile, JSON.stringify(state), "utf8");
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-prompt") {
+    const [dataFile] = rest;
+    if (!dataFile) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      process.stdout.write(formatConversationLogPrompt(state.showAll, state.reverse, state.entries.length));
+      return 0;
+    } catch {
+      return 1;
+    }
+  }
+
+  if (sub === "log-header") {
+    const [dataFile] = rest;
+    if (!dataFile) return 1;
+    try {
+      const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
+      process.stdout.write(
+        formatConversationLogHeader(state.entries.length, { showAll: state.showAll, reverse: state.reverse }),
+      );
       return 0;
     } catch {
       return 1;
@@ -3210,12 +3521,15 @@ async function main(): Promise<number> {
         return 0;
       }
 
-      case "tree": {
+      case "tree":
+      case "log": {
         const isTTY = Boolean(process.stdout.isTTY);
         const showAll = rest.includes("--all") || rest.includes("-a");
         const summarizeFlag = rest.includes("--summarize") || rest.includes("-s");
         const expandedFlag = rest.includes("--expanded") || rest.includes("-e");
         const yesFlag = rest.includes("--yes") || rest.includes("-y");
+        const reverseFlag = rest.includes("--reverse") || rest.includes("-r");
+        const logFlag = rest.includes("--log");
         const currentOnlyFlag =
           rest.includes("--current") || rest.includes("--session-only") || rest.includes("-c");
         const treeFlags = new Set([
@@ -3227,6 +3541,9 @@ async function main(): Promise<number> {
           "-e",
           "--yes",
           "-y",
+          "--reverse",
+          "-r",
+          "--log",
           "--current",
           "--session-only",
           "-c",
@@ -3288,8 +3605,8 @@ async function main(): Promise<number> {
             return 1;
           }
           const ndata = (nav.data || {}) as Record<string, unknown>;
-          if (ndata.cancelled === true) {
-            process.stderr.write(`${DIM}Navigation cancelled.${RESET}\n`);
+          if (ndata.cancelled === true || ndata.aborted === true) {
+            process.stderr.write(`${DIM}Navigation ${ndata.aborted === true ? "aborted" : "cancelled"}.${RESET}\n`);
             return 0;
           }
           const editorText = typeof ndata.editorText === "string" ? ndata.editorText : "";
@@ -3339,7 +3656,7 @@ async function main(): Promise<number> {
           return 0;
         };
 
-        const fetchUnifiedModel = async (): Promise<UnifiedTreeModel | null> => {
+        const fetchUnifiedModel = async (includeAll = showAll): Promise<UnifiedTreeModel | null> => {
           const resp = await rpc!.request({ type: "get_tree" }, 20_000);
           if (!resp.success) {
             process.stderr.write(`${RED}${resp.error || "Failed to load session tree"}${RESET}\n`);
@@ -3365,11 +3682,25 @@ async function main(): Promise<number> {
             cwd: process.cwd(),
           });
           parsedSessions.push(authoritativeActive);
-          return buildUnifiedTreeModel(parsedSessions, authoritativeActive.id, { showAll });
+          return buildUnifiedTreeModel(parsedSessions, authoritativeActive.id, { showAll: includeAll });
         };
 
-        let model = await fetchUnifiedModel();
+        let activeView: "tree" | "log" = sub === "log" || logFlag ? "log" : "tree";
+        let logShowAll = showAll;
+        let logReverse = reverseFlag;
+
+        let model = await fetchUnifiedModel(showAll);
         if (!model) return 1;
+
+        if (activeView === "log" && (op === "list" || op === "ls" || !isTTY || !commandExists("fzf"))) {
+          const logEntries = buildConversationLog(model, { reverse: logReverse });
+          const needle = op && op !== "list" && op !== "ls" ? positional.join(" ").toLowerCase() : "";
+          const filtered = needle
+            ? logEntries.filter((e) => e.searchableText.toLowerCase().includes(needle))
+            : logEntries;
+          process.stdout.write(formatConversationLogPlain(filtered, isTTY));
+          return 0;
+        }
 
         let mode: TreeViewMode = currentOnlyFlag
           ? "current-full"
@@ -3381,7 +3712,7 @@ async function main(): Promise<number> {
         let expandedRuns: string[] = [];
 
         const initialRows = renderUnifiedTreeRows(model, { mode, expandedRuns });
-        if (initialRows.length === 0) {
+        if (activeView === "tree" && initialRows.length === 0) {
           process.stdout.write(`${DIM}Session tree is empty.${RESET}\n`);
           return 0;
         }
@@ -3405,8 +3736,8 @@ async function main(): Promise<number> {
           return 0;
         }
 
-        // Direct target by entry ID prefix (current session) or sibling session ID prefix
-        if (op) {
+        // Direct target by entry ID prefix (current session) or sibling session ID prefix (tree mode)
+        if (activeView === "tree" && op) {
           const currentNodes = Object.values(model.nodesByKey).filter(
             (n) => n.memberSessionIds.includes(model!.activeSessionId) && !n.isSyntheticTip && n.entryId,
           );
@@ -3429,7 +3760,64 @@ async function main(): Promise<number> {
         }
 
         let query = positional.join(" ");
+        let cachedCompactModel: UnifiedTreeModel | null = showAll ? null : model;
+        let cachedRawModel: UnifiedTreeModel | null = showAll ? model : null;
+
         while (true) {
+          if (activeView === "log") {
+            if (!cachedCompactModel) {
+              cachedCompactModel = (await fetchUnifiedModel(false)) ?? model;
+            }
+            if (!cachedRawModel) {
+              cachedRawModel = (await fetchUnifiedModel(true)) ?? model;
+            }
+            const currentLogEntries = buildConversationLog(logShowAll ? cachedRawModel : cachedCompactModel, {
+              reverse: logReverse,
+            });
+            if (currentLogEntries.length === 0 && !logShowAll) {
+              const rawEntries = buildConversationLog(cachedRawModel, { reverse: logReverse });
+              if (rawEntries.length === 0) {
+                process.stdout.write(`${DIM}Conversation log is empty.${RESET}\n`);
+                return 0;
+              }
+              logShowAll = true;
+            }
+            const logPicked = pickConversationLogWithFzf(cachedCompactModel, cachedRawModel, {
+              showAll: logShowAll,
+              reverse: logReverse,
+              initialQuery: query,
+            });
+            query = "";
+            logShowAll = logPicked.showAll;
+            logReverse = logPicked.reverse;
+            if (logPicked.action === "cancel") return 0;
+            if (logPicked.action === "tui") {
+              writeVars(stateFile, { OMP_ZSH_ACTION: "tui" });
+              return 0;
+            }
+            if (logPicked.action === "tree") {
+              activeView = "tree";
+              continue;
+            }
+            if (!logPicked.entry) return 0;
+            if (logPicked.action === "copy") {
+              const cp = copyToClipboard(logPicked.entry.fullText);
+              if (cp.ok) {
+                process.stdout.write(
+                  `${GREEN}✓${RESET} Copied #${logPicked.entry.index} [${logPicked.entry.roleLabel}] to clipboard${cp.tool ? ` (${cp.tool})` : ""}.\n`,
+                );
+                return 0;
+              }
+              process.stderr.write(`${RED}${cp.error || "Clipboard copy failed"}${RESET}\n`);
+              return 1;
+            }
+            if (logPicked.action === "navigate") {
+              return await runNavigate(logPicked.entry.entryId, summarizeFlag);
+            }
+            process.stdout.write(formatConversationLogPreview(logPicked.entry, isTTY));
+            return 0;
+          }
+
           const picked = pickUnifiedTreeWithFzf(model, {
             mode,
             expandedRuns,
@@ -3442,6 +3830,10 @@ async function main(): Promise<number> {
           if (picked.action === "tui") {
             writeVars(stateFile, { OMP_ZSH_ACTION: "tui" });
             return 0;
+          }
+          if (picked.action === "log") {
+            activeView = "log";
+            continue;
           }
           if (!picked.row) return 0;
 
@@ -3575,6 +3967,10 @@ async function main(): Promise<number> {
               return 1;
             }
             const ndata = (nav.data || {}) as Record<string, unknown>;
+            if (ndata.cancelled === true || ndata.aborted === true) {
+              process.stderr.write(`${DIM}Rewind ${ndata.aborted === true ? "aborted" : "cancelled"}.${RESET}\n`);
+              return 0;
+            }
             const editorText = typeof ndata.editorText === "string" ? ndata.editorText : item.text;
             writeVars(stateFile, {
               OMP_ZSH_ACTION: "tree_nav",
@@ -3671,6 +4067,49 @@ async function main(): Promise<number> {
           }
           return await executeRewind(picked.item, doInPlace);
         }
+      }
+
+      case "redo": {
+        const parsedRedo = parseRedoArgs(rest);
+        if (parsedRedo.error) {
+          process.stderr.write(`${RED}${parsedRedo.error}${RESET}\n`);
+          return 1;
+        }
+        const treeResp = await rpc.request({ type: "get_tree" }, 20_000);
+        if (!treeResp.success) {
+          process.stderr.write(`${RED}${treeResp.error || "Failed to load session tree"}${RESET}\n`);
+          return 1;
+        }
+        const turns = getActiveBranchUserTurns(treeResp.data);
+        if (turns.length === 0) {
+          process.stdout.write(`${DIM}No user turn to redo on the active branch.${RESET}\n`);
+          return 0;
+        }
+        if (parsedRedo.steps > turns.length) {
+          process.stderr.write(
+            `${RED}Cannot go back ${parsedRedo.steps} turns (only ${turns.length} user ${turns.length === 1 ? "turn" : "turns"} on active branch).${RESET}\n`,
+          );
+          return 1;
+        }
+        const target = turns[turns.length - parsedRedo.steps]!;
+        const nav = await rpc.request({ type: "navigate_tree", entryId: target.entryId }, 30_000);
+        if (!nav.success) {
+          process.stderr.write(`${RED}${nav.error || "Redo navigation failed"}${RESET}\n`);
+          return 1;
+        }
+        const ndata = (nav.data || {}) as Record<string, unknown>;
+        if (ndata.cancelled === true || ndata.aborted === true) {
+          process.stderr.write(`${DIM}Redo ${ndata.aborted === true ? "aborted" : "cancelled"}.${RESET}\n`);
+          return 0;
+        }
+        const editorText = typeof ndata.editorText === "string" ? ndata.editorText : target.text;
+        const turnLabel = parsedRedo.steps === 1 ? "1 turn" : `${parsedRedo.steps} turns`;
+        writeVars(stateFile, {
+          OMP_ZSH_ACTION: "redo",
+          OMP_ZSH_TREE_MSG: `Went back ${turnLabel} in-place to before #${target.index} (${target.entryId.slice(0, 8)}; same session, no fork).`,
+          OMP_ZSH_PREFILL: !parsedRedo.noPrefill && editorText ? `: ${editorText}` : "",
+        });
+        return 0;
       }
 
       case "btw": {

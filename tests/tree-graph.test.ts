@@ -11,7 +11,10 @@ import {
   readSessionSummary,
 } from "../src/session.ts";
 import {
+  buildConversationLog,
   buildUnifiedTreeModel,
+  formatConversationLogFzfLines,
+  formatConversationLogPreview,
   formatGraphFzfLines,
   formatGraphPreview,
   formatGraphRow,
@@ -21,6 +24,7 @@ import {
   overlayRpcTree,
   parseSessionFileTree,
   renderUnifiedTreeRows,
+  type ConversationLogPickerState,
   type TreePickerState,
 } from "../src/tree-graph.ts";
 
@@ -608,5 +612,115 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(parseYesNoConfirm("n")).toBe(false);
     expect(parseYesNoConfirm("")).toBe(false);
     expect(parseYesNoConfirm(undefined)).toBe(false);
+  });
+
+  test("respects activeLeafId off-branch markers and dynamic FZF_PREVIEW_COLUMNS width", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-activeleaf-"));
+    const prevPreviewCols = process.env.FZF_PREVIEW_COLUMNS;
+    try {
+      const file = join(dir, "2026-12-05T12-00-00-000Z_eee55555-0000.jsonl");
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "session", version: 3, id: "eee55555-0000", cwd: dir }),
+          JSON.stringify({
+            type: "message",
+            id: "u1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: "alpha prompt" }] },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "a1",
+            parentId: "u1",
+            message: { role: "assistant", content: [{ type: "text", text: Array.from({ length: 24 }, (_, i) => `token${i}`).join(" ") }] },
+          }),
+          JSON.stringify({
+            type: "custom",
+            customType: "model_usage",
+            id: "mu1",
+            parentId: "a1",
+            activeLeafId: "u1",
+            data: {},
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsed = parseSessionFileTree(file);
+      expect(parsed?.leafId).toBe("u1");
+
+      // Wide FZF_PREVIEW_COLUMNS allows long lines without wrapping at 72
+      process.env.FZF_PREVIEW_COLUMNS = "160";
+      const model = buildUnifiedTreeModel([parsed!], "eee55555-0000");
+      const rows = renderUnifiedTreeRows(model, { mode: "current-full", expandedRuns: [] });
+      const a1Row = rows.find((r) => r.entryId === "a1")!;
+      const widePreview = formatGraphPreview(a1Row, model, true).replace(/\x1b\[[0-9;]*m/g, "");
+      expect(widePreview).toContain("token0 token1 token2");
+      // Fits on fewer lines at width 160 than at width 40
+      process.env.FZF_PREVIEW_COLUMNS = "40";
+      const narrowPreview = formatGraphPreview(a1Row, model, true).replace(/\x1b\[[0-9;]*m/g, "");
+      expect(narrowPreview.split("\n").length).toBeGreaterThan(widePreview.split("\n").length);
+    } finally {
+      if (prevPreviewCols === undefined) delete process.env.FZF_PREVIEW_COLUMNS;
+      else process.env.FZF_PREVIEW_COLUMNS = prevPreviewCols;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("buildConversationLog builds active-branch searchable log and rpc-cmd log helpers toggle state", () => {
+    const fx = buildMultiSessionFixture();
+    const fam = discoverSessionFamily(fx.rootId, { agentDir: fx.agentDir });
+    const parsed = fam.map((h) => parseSessionFileTree(h.file, h)!);
+    const compactModel = buildUnifiedTreeModel(parsed, fx.rootId, { showAll: false });
+    const rawModel = buildUnifiedTreeModel(parsed, fx.rootId, { showAll: true });
+
+    const log = buildConversationLog(compactModel);
+    expect(log.length).toBeGreaterThanOrEqual(4);
+    // Excludes fork/rewind sibling sessions and only walks active branch chronologically
+    expect(log.every((e) => e.sessionId === fx.rootId)).toBe(true);
+    expect(log[0]!.index).toBe(1);
+    expect(log[log.length - 1]!.isActive).toBe(true);
+
+    const reversed = buildConversationLog(compactModel, { reverse: true });
+    expect(reversed[0]!.index).toBe(log[log.length - 1]!.index);
+
+    // Searchable text keeps full untruncated content for fzf --nth=2,3
+    const fzfLines = formatConversationLogFzfLines(log, false, 70);
+    expect(fzfLines[0]!.split("\t")).toHaveLength(3);
+
+    // formatTreeHeader advertises ^V log integration
+    expect(formatTreeHeader(2, { useColor: false })).toContain("^V log");
+
+    const preview = formatConversationLogPreview(log[0]!, false, 40);
+    expect(preview).toContain("#1");
+    for (const line of preview.trimEnd().split("\n")) {
+      expect(Bun.stringWidth(line)).toBeLessThanOrEqual(40);
+    }
+
+    const stateFile = join(makeTempDir("omp-zsh-log-state-"), "log-state.json");
+    const initState: ConversationLogPickerState = {
+      showAll: false,
+      reverse: false,
+      compactModel,
+      rawModel,
+      entries: log,
+    };
+    writeFileSync(stateFile, JSON.stringify(initState), "utf8");
+
+    const rpcScript = resolve(import.meta.dir, "../src/rpc-cmd.ts");
+    const runSub = (...args: string[]) =>
+      Bun.spawnSync(["bun", rpcScript, ...args], { stdout: "pipe", stderr: "pipe" });
+
+    expect(runSub("log-toggle-all", stateFile).exitCode).toBe(0);
+    expect(runSub("log-toggle-order", stateFile).exitCode).toBe(0);
+    const promptRes = runSub("log-prompt", stateFile);
+    expect(promptRes.exitCode).toBe(0);
+    expect(promptRes.stdout.toString()).toContain("Newest");
+    expect(promptRes.stdout.toString()).toContain("+raw");
+    const renderRes = runSub("log-render", stateFile);
+    expect(renderRes.exitCode).toBe(0);
+    expect(renderRes.stdout.toString().trim().split("\n").length).toBeGreaterThanOrEqual(log.length);
+    const prevRes = runSub("log-preview", stateFile, log[0]!.key);
+    expect(prevRes.exitCode).toBe(0);
+    expect(prevRes.stdout.toString()).toContain("#1");
   });
 });
