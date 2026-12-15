@@ -828,6 +828,7 @@ _omp_zsh_apply_model_state() {
   [[ -s "$state_file" ]] || return 0
   local OMP_ZSH_ACTION="" OMP_ZSH_CM_SCOPE="" OMP_ZSH_CM_MODEL="" OMP_ZSH_CM_PATH=""
   local OMP_ZSH_CM_SHADOWED="" OMP_ZSH_CM_CHANGED="" OMP_ZSH_SET_OVERRIDE="" OMP_ZSH_NEXT_OVERRIDE=""
+  local OMP_ZSH_CM_PRESET=""
   source "$state_file"
   case "$OMP_ZSH_ACTION" in
     reset)
@@ -843,7 +844,9 @@ _omp_zsh_apply_model_state() {
         export OMP_ZSH_MODEL_OVERRIDE="$OMP_ZSH_NEXT_OVERRIDE"
       fi
       _omp_zsh_dim "Saved ${OMP_ZSH_CM_SCOPE:-global} default model: ${OMP_ZSH_CM_MODEL} (${OMP_ZSH_CM_PATH})"
-      if [[ -n "$OMP_ZSH_CM_SHADOWED" ]]; then
+      if [[ -n "$OMP_ZSH_CM_PRESET" ]]; then
+        _omp_zsh_dim "Preset '${OMP_ZSH_CM_PRESET}' controls the default model for new sessions in this directory."
+      elif [[ -n "$OMP_ZSH_CM_SHADOWED" ]]; then
         _omp_zsh_dim "Note: .omp/config.yml overrides default to ${OMP_ZSH_CM_SHADOWED} in this directory (use ':cm --project' to update it)."
       fi
       ;;

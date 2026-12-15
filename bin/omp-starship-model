@@ -970,18 +970,28 @@ else
   if [ $# -gt 0 ]; then
     raw_spec=$(awk '
       FNR == 1 { f = 0 }
+      /^modelPreset[[:space:]]*:/ { preset = 1; exit }
       /^modelRoles:/ { f = 1; next }
       f && /^[^ ]/ { f = 0 }
-      f && /^[[:space:]]+default:/ {
+      f && /^[[:space:]]+default:/ && !length(model) {
         sub(/^[[:space:]]+default:[[:space:]]*/, "")
         sub(/[[:space:]]+#.*$/, "")
         gsub(/^["\047]|["\047]$/, "")
-        if (length) {
-          print
-          exit
-        }
+        model = $0
       }
+      END { if (preset) print "@modelPreset"; else if (length(model)) print model }
     ' "$@" 2>/dev/null)
+    if [ "$raw_spec" = "@modelPreset" ]; then
+      target="$0"
+      while [ -L "$target" ]; do
+        link=$(readlink "$target")
+        case "$link" in
+          /*) target="$link" ;;
+          *) target="$(dirname -- "$target")/$link" ;;
+        esac
+      done
+      raw_spec=$(bun "$(dirname -- "$target")/../src/cli.ts" config-role default --with-thinking 2>/dev/null)
+    fi
   fi
 fi
 

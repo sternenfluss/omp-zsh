@@ -19,6 +19,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { splitModelSpec } from "./models.ts";
+import { loadModelPresets } from "./model-presets.ts";
 import type { TuiExitState } from "./term-context-ext.ts";
 
 export interface SessionState {
@@ -206,17 +207,7 @@ export function readConfigModelRole(
   cwd: string = process.cwd(),
   agentDir: string = getAgentDir(),
 ): string | null {
-  const candidates = [
-    join(cwd, ".omp", "config.yml"),
-    join(cwd, ".omp", "config.yaml"),
-    join(agentDir, "config.yml"),
-    join(agentDir, "config.yaml"),
-  ];
-  for (const path of candidates) {
-    const found = readConfigModelRoleFromFile(path, role);
-    if (found) return found;
-  }
-  return null;
+  return loadModelPresets(cwd, agentDir).currentRoles[role.trim()] ?? null;
 }
 
 export function readConfigDefaultModelFromFile(configPath: string): string | null {
@@ -434,6 +425,7 @@ export interface SessionHeaderInfo {
   parentSessionKind?: ParentSessionKind;
   origin?: string;
   cacheKeySessionId?: string;
+  branchOf?: string;
   firstEntryId?: string;
   firstMessageId?: string;
 }
@@ -524,6 +516,7 @@ export function readSessionHeader(
   let parentSessionKind: ParentSessionKind | undefined;
   let origin: string | undefined;
   let cacheKeySessionId: string | undefined;
+  let branchOf: string | undefined;
   let firstEntryId: string | undefined;
   let firstMessageId: string | undefined;
   let sawSession = false;
@@ -550,6 +543,9 @@ export function readSessionHeader(
       if (parent) {
         parentSessionId = parent.id;
         parentSessionKind = parent.kind;
+      }
+      if (parent?.kind === "rewind" && typeof obj.branchOf === "string" && obj.branchOf !== id) {
+        branchOf = obj.branchOf || undefined;
       }
       const cacheParent = normalizeParentSessionId(obj.providerPromptCacheKey);
       if (cacheParent && cacheParent.id !== id) {
@@ -591,6 +587,7 @@ export function readSessionHeader(
     ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
     ...(origin ? { origin } : {}),
     ...(cacheKeySessionId ? { cacheKeySessionId } : {}),
+    ...(branchOf ? { branchOf } : {}),
     ...(firstEntryId ? { firstEntryId } : {}),
     ...(firstMessageId ? { firstMessageId } : {}),
   };
@@ -689,6 +686,7 @@ export function discoverSessionFamily(
       // Two orphaned children of the same deleted parent still belong to the same family
       registerSharedKey(`parent:${hdr.parentSessionId}`, hdr.id);
     }
+    if (hdr.branchOf) link(hdr.id, hdr.branchOf);
     if (hdr.cacheKeySessionId) {
       link(hdr.id, hdr.cacheKeySessionId);
       registerSharedKey(`cache:${hdr.cacheKeySessionId}`, hdr.id);

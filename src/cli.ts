@@ -21,6 +21,7 @@ import {
   extractSessionIdFromFile,
   findSessionFile,
   formatSessionDisplay,
+  getAgentDir,
   listSessions,
   readConfigDefaultModel,
   readConfigDefaultModelFromFile,
@@ -36,6 +37,7 @@ import {
   type LeaseStatus,
   type SessionSummary,
 } from "./session.ts";
+import { loadModelPresets } from "./model-presets.ts";
 import type { TuiExitState } from "./term-context-ext.ts";
 
 const RESET = "\x1b[0m";
@@ -74,6 +76,7 @@ function parseFlags(argv: string[]): { flags: Record<string, string | boolean>; 
       a === "--project" ||
       a === "-p" ||
       a === "--in-session" ||
+      a === "--with-thinking" ||
       a === "--bc-fresh" ||
       a === "--was-tui"
     ) {
@@ -407,11 +410,10 @@ function cmdModelsChange(argv: string[]): number {
 
   const globalDefault = readConfigDefaultModelFromFile(globalPath);
   const projectDefault = readConfigDefaultModelFromFile(projectPath);
-  const active =
-    strFlag(flags, "--active") ||
-    (isProject ? projectDefault || globalDefault : globalDefault) ||
-    readConfigDefaultModel(cwd) ||
-    "";
+  const loaded = loadModelPresets(cwd, getAgentDir());
+  const active = strFlag(flags, "--active") || (loaded.selectedPreset
+    ? loaded.currentRoles.default ?? ""
+    : (isProject ? projectDefault || globalDefault : globalDefault) || loaded.currentRoles.default || "");
 
   const first = (positional[0] ?? "").trim().toLowerCase();
   const spec = (queryFlag ?? positional.join(" ")).trim();
@@ -447,13 +449,17 @@ function cmdModelsChange(argv: string[]): number {
 
   const saveChoice = (chosenSpec: string): number => {
     const res = updateConfigDefaultModel(targetPath, chosenSpec);
-    const shadowedByProject = !isProject && projectDefault ? projectDefault : undefined;
+    const activePreset = loaded.presets.find((preset) =>
+      preset.name === loaded.selectedPreset && Object.hasOwn(preset.modelRoles, "default"),
+    );
+    const shadowedByProject = !activePreset && !isProject && projectDefault ? projectDefault : undefined;
     writeVars(stateFile, {
       OMP_ZSH_ACTION: "cm_saved",
       OMP_ZSH_CM_SCOPE: scopeLabel,
       OMP_ZSH_CM_MODEL: chosenSpec,
       OMP_ZSH_CM_PATH: res.path,
       OMP_ZSH_CM_SHADOWED: shadowedByProject,
+      OMP_ZSH_CM_PRESET: activePreset?.name,
       OMP_ZSH_SET_OVERRIDE: "1",
       OMP_ZSH_NEXT_OVERRIDE: inSession ? chosenSpec : "",
     });
@@ -1573,8 +1579,17 @@ function cmdConfigRole(argv: string[]): number {
   const { flags, positional } = parseFlags(argv);
   const cwd = strFlag(flags, "--cwd") || process.cwd();
   const role = (positional[0] || "default").trim();
-  const found = readConfigModelRole(role, cwd);
-  if (found) process.stdout.write(`${found}\n`);
+  if (flags["--with-thinking"] === true) {
+    const { currentRoles, currentThinking } = loadModelPresets(cwd, getAgentDir());
+    const model = currentRoles[role];
+    if (model) {
+      const spec = currentThinking && !model.includes(":") ? `${model}:${currentThinking}` : model;
+      process.stdout.write(`${spec}\n`);
+    }
+  } else {
+    const model = readConfigModelRole(role, cwd);
+    if (model) process.stdout.write(`${model}\n`);
+  }
   return 0;
 }
 

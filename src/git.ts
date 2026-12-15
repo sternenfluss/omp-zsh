@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { shQuote } from "./fzf.ts";
 import { splitModelSpec } from "./models.ts";
-import { resolveConfigPath } from "./session.ts";
+import { readConfigModelRole } from "./session.ts";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -315,38 +315,7 @@ export function formatGitCommitCommand(
 }
 
 export function readConfigCommitOrSmolModel(cwd: string): string | undefined {
-  for (const scope of ["project", "global"] as const) {
-    const cfgPath = resolveConfigPath(scope, cwd);
-    if (!existsSync(cfgPath)) continue;
-    try {
-      const content = readFileSync(cfgPath, "utf8");
-      const lines = content.split(/\r?\n/);
-      let inModelRoles = false;
-      const roles: Record<string, string> = {};
-      for (const line of lines) {
-        if (/^modelRoles\s*:/.test(line)) {
-          inModelRoles = true;
-          continue;
-        }
-        if (inModelRoles) {
-          if (/^\S/.test(line) && !line.trimStart().startsWith("#")) {
-            inModelRoles = false;
-            continue;
-          }
-          const m = line.match(/^\s+(commit|smol)\s*:\s*(.+?)\s*$/);
-          if (m) {
-            const val = m[2].replace(/^['"]|['"]$/g, "").trim();
-            if (val && !val.startsWith("#")) roles[m[1]] = val;
-          }
-        }
-      }
-      if (roles.commit) return roles.commit;
-      if (roles.smol) return roles.smol;
-    } catch {
-      // ignore unreadable config
-    }
-  }
-  return undefined;
+  return readConfigModelRole("commit", cwd) ?? readConfigModelRole("smol", cwd) ?? undefined;
 }
 
 export function buildCommitPreviewOmpArgs(

@@ -427,6 +427,55 @@ describe("Unified git-graph :tree and session family lineage", () => {
     expect(overlaid.parentSessionKind).toBe("rewind");
   });
 
+  test("rewinding to the beginning leaves old turns visible but off the active path", () => {
+    const fx = buildMultiSessionFixture();
+    const base = parseSessionFileTree(fx.rootFile)!;
+    const previousTurn = userMsg("old", null, "abandoned prompt", "2026-11-29T01:00:00.000Z");
+    const exit = { type: "custom", customType: "session_exit", id: "exit", parentId: null };
+    const tree = [{ entry: previousTurn, children: [] }, { entry: exit, children: [] }];
+    for (const leafId of [null, "exit"]) {
+      const session = overlayRpcTree(base, fx.rootId, { leafId, tree });
+      expect(session.leafId).toBe(leafId);
+      const model = buildUnifiedTreeModel([session], fx.rootId);
+      const rows = renderUnifiedTreeRows(model, { mode: "family-expanded" });
+      expect(rows.map((row) => [row.summary, row.isActive, row.onActivePath])).toEqual([
+        ["abandoned prompt", false, false],
+      ]);
+      expect(buildConversationLog(model)).toEqual([]);
+    }
+  });
+
+  test("rewinding before the copied prefix keeps an empty fork off the source path", () => {
+    const fx = buildMultiSessionFixture();
+    const parent = parseSessionFileTree(fx.rootFile)!;
+    const child = { ...parent, id: fx.forkId, shortId: fx.forkId.slice(0, 8),
+      parentSessionId: fx.rootId, parentSessionKind: "fork" as const, leafId: null };
+    const model = buildUnifiedTreeModel([parent, child], child.id);
+    const tip = model.nodesByKey[model.activeHeadKey!];
+    expect(tip?.parentKey).toBeNull();
+    expect(tip?.summary).toBe("(empty fork from start)");
+  });
+
+  test("nested rewind uses branchOf even when its immediate source has been deleted", () => {
+    const fx = buildMultiSessionFixture();
+    const dir = makeTempDir("omp-zsh-tree-branch-origin-");
+    const id = "cccc1111-0000-4000-8000-000000000001";
+    const file = join(dir, `${id}.jsonl`);
+    writeJsonl(file, [{
+      type: "session",
+      id,
+      parentSession: `${dir}/deleted.jsonl`,
+      forkTrigger: "rewind",
+      branchOf: fx.rootId,
+      forkedAt: null,
+    }]);
+    const family = discoverSessionFamily(id, { activeSessionFile: file, agentDir: fx.agentDir });
+    const model = buildUnifiedTreeModel(family.map((hdr) => parseSessionFileTree(hdr.file, hdr)!), id);
+    const tip = model.nodesByKey[model.activeHeadKey!];
+    expect(tip?.forkMeta?.fromSessionId).toBe(fx.rootId);
+    expect(tip?.parentKey).toBeNull();
+  });
+
   test("line-1 title + line-2 session header (omp v19 format) and deleted middle session (aa -> deleted bb -> cc) stitch cleanly", () => {
     const agentDir = makeTempDir("omp-zsh-tree-deleted-mid-");
     const projDir = join(agentDir, "sessions", "--workspace--");

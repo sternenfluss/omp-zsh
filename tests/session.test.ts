@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { loadModelPresets } from "../src/model-presets.ts";
 import {
   deleteSessionFiles,
   deriveTerminalBreadcrumbIds,
@@ -35,6 +36,61 @@ import {
 } from "../src/cli.ts";
 import { buildRunnerOmpCmd, parseArgs as parseRunnerArgs } from "../src/runner.ts";
 describe("session helpers", () => {
+  test("resolves selected presets over inherited config roles", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-presets-"));
+    try {
+      const agentDir = join(dir, "agent");
+      const cwd = join(dir, "repo");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(join(cwd, ".omp"), { recursive: true });
+      writeFileSync(join(agentDir, "config.yml"), [
+        "modelRoles:",
+        "  default: global/default",
+        "  plan: global/plan",
+        "defaultThinkingLevel: low",
+        "modelPresets:",
+        "  work:",
+        "    modelRoles:",
+        "      default: preset/default",
+        "      plan: null",
+        "    defaultThinkingLevel: high",
+        "  other:",
+        "    modelRoles:",
+        "      smol: preset/smol",
+      ].join("\n") + "\n");
+      writeFileSync(join(cwd, ".omp", "config.yml"), [
+        "modelRoles:",
+        "  default: project/default",
+        "  smol: project/smol",
+        "modelPreset: work",
+      ].join("\n") + "\n");
+
+      const loaded = loadModelPresets(cwd, agentDir);
+      expect(loaded.currentRoles).toEqual({ default: "preset/default", smol: "project/smol" });
+      expect(loaded.currentThinking).toBe("high");
+      expect(readConfigModelRole("default", cwd, agentDir)).toBe("preset/default");
+      expect(readConfigModelRole("plan", cwd, agentDir)).toBeNull();
+      expect(loaded.selectedPreset).toBe("work");
+      expect(loaded.presets.find((preset) => preset.name === "work")).toEqual({
+        name: "work",
+        scope: "global",
+        modelRoles: { default: "preset/default", plan: null },
+        defaultThinkingLevel: "high",
+        active: true,
+      });
+
+      writeFileSync(join(cwd, ".omp", "config.yml"), "modelPreset: null\n");
+      const cleared = loadModelPresets(cwd, agentDir);
+      expect(cleared.currentRoles).toEqual({ default: "global/default", plan: "global/plan" });
+      expect(cleared.currentThinking).toBe("low");
+      expect(readConfigModelRole("default", cwd, agentDir)).toBe("global/default");
+      expect(cleared.selectedPreset).toBeUndefined();
+      expect(cleared.presets.some((preset) => preset.active)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("reads latest model_change and thinking_level_change from session jsonl", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-test-"));
     try {

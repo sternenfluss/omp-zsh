@@ -19,7 +19,9 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { FZF_BASE_ARGS, canUseInteractiveFzf, formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, runFzf, shQuote } from "./fzf.ts";
 import { splitModelSpec } from "./models.ts";
+import { loadModelPresets as loadSharedModelPresets, type ModelPresetEntry } from "./model-presets.ts";
 import { getAgentDir, readSessionSummary, resolveConfigPath } from "./session.ts";
+export type { ModelPresetEntry } from "./model-presets.ts";
 type Dict = Record<string, unknown>;
 
 function record(value: unknown): Dict | undefined {
@@ -75,14 +77,6 @@ function detailPreview(
   return lines.join("\n");
 }
 
-export interface ModelPresetEntry {
-  name: string;
-  scope: "project" | "global";
-  modelRoles: Record<string, string>;
-  defaultThinkingLevel?: string;
-  active: boolean;
-}
-
 function readConfig(dir: string): Dict {
   for (const filename of ["config.yml", "config.yaml"]) {
     try {
@@ -95,49 +89,16 @@ function readConfig(dir: string): Dict {
   return {};
 }
 
-function modelRoles(value: unknown): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(record(value) ?? {}).filter((pair): pair is [string, string] =>
-      typeof pair[1] === "string" && pair[1].trim().length > 0,
-    ),
-  );
+export function loadModelPresets(cwd: string, agentDir = getAgentDir()) {
+  return loadSharedModelPresets(cwd, agentDir);
 }
 
-export function loadModelPresets(cwd: string, agentDir = getAgentDir()): {
-  presets: ModelPresetEntry[];
-  currentRoles: Record<string, string>;
-  currentThinking?: string;
-} {
-  const global = readConfig(agentDir);
-  const project = readConfig(join(cwd, ".omp"));
-  const currentRoles = modelRoles({ ...record(global.modelRoles), ...record(project.modelRoles) });
-  const currentThinking = text(project.defaultThinkingLevel, global.defaultThinkingLevel);
-  const currentRoleCount = Object.keys(currentRoles).length;
-  const byName = new Map<string, ModelPresetEntry>();
-  for (const [scope, config] of [["global", global], ["project", project]] as const) {
-    for (const [name, raw] of Object.entries(record(config.modelPresets) ?? {})) {
-      const preset = record(raw);
-      const roleConfig = record(preset?.modelRoles);
-      if (!preset || !roleConfig) continue;
-      const roles = modelRoles(roleConfig);
-      if (Object.keys(roles).length !== Object.keys(roleConfig).length) continue;
-      const defaultThinkingLevel = text(preset.defaultThinkingLevel);
-      const entries = Object.entries(roles);
-      byName.set(name, {
-        name,
-        scope,
-        modelRoles: roles,
-        defaultThinkingLevel,
-        active: defaultThinkingLevel === currentThinking && entries.length === currentRoleCount
-          && entries.every(([role, model]) => Object.hasOwn(currentRoles, role) && currentRoles[role] === model),
-      });
-    }
-  }
-  return {
-    presets: [...byName.values()].sort((a, b) => a.name.localeCompare(b.name)),
-    currentRoles,
-    currentThinking,
-  };
+function modelRoles(value: unknown): Record<string, string | null> {
+  return Object.fromEntries(
+    Object.entries(record(value) ?? {}).filter((pair): pair is [string, string | null] =>
+      pair[1] === null || (typeof pair[1] === "string" && pair[1].trim().length > 0),
+    ),
+  );
 }
 
 export function formatPresetRow(entry: ModelPresetEntry, nameWidth: number, useColor = true): string {
@@ -151,7 +112,7 @@ export function formatPresetPreview(entry: ModelPresetEntry, useColor = true): s
     ["Scope", entry.scope],
     ["Active", entry.active ? "yes" : "no"],
     ["Default thinking", entry.defaultThinkingLevel],
-    ...Object.entries(entry.modelRoles),
+    ...Object.entries(entry.modelRoles).map(([role, model]) => [role, model ?? "unset"] as [string, string]),
   ], useColor);
 }
 
@@ -201,7 +162,7 @@ function replaceTopLevelYamlBlock(
 }
 
 function serializeModelPresetsBlock(
-  presets: Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }>,
+  presets: Record<string, { modelRoles: Record<string, string | null>; defaultThinkingLevel?: string }>,
 ): string[] | null {
   const names = Object.keys(presets);
   if (names.length === 0) return null;
@@ -209,9 +170,10 @@ function serializeModelPresetsBlock(
   for (const name of names) {
     const p = presets[name];
     out.push(`  ${yamlScalar(name)}:`);
-    out.push("    modelRoles:");
-    for (const [role, model] of Object.entries(p.modelRoles)) {
-      if (model.trim()) out.push(`      ${yamlScalar(role)}: ${yamlScalar(model.trim())}`);
+    const roleEntries = Object.entries(p.modelRoles);
+    out.push(roleEntries.length ? "    modelRoles:" : "    modelRoles: {}");
+    for (const [role, model] of roleEntries) {
+      out.push(`      ${yamlScalar(role)}: ${model === null ? "null" : yamlScalar(model.trim())}`);
     }
     if (p.defaultThinkingLevel) {
       out.push(`    defaultThinkingLevel: ${yamlScalar(p.defaultThinkingLevel)}`);
@@ -222,13 +184,13 @@ function serializeModelPresetsBlock(
 
 function readGlobalPresetsMap(
   agentDir: string,
-): Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }> {
+): Record<string, { modelRoles: Record<string, string | null>; defaultThinkingLevel?: string }> {
   const globalCfg = readConfig(agentDir);
-  const out: Record<string, { modelRoles: Record<string, string>; defaultThinkingLevel?: string }> = {};
+  const out: Record<string, { modelRoles: Record<string, string | null>; defaultThinkingLevel?: string }> = {};
   for (const [name, raw] of Object.entries(record(globalCfg.modelPresets) ?? {})) {
     const preset = record(raw);
+    if (!record(preset?.modelRoles)) continue;
     const roles = modelRoles(preset?.modelRoles);
-    if (Object.keys(roles).length === 0) continue;
     const tl = text(preset?.defaultThinkingLevel);
     out[name] = tl ? { modelRoles: roles, defaultThinkingLevel: tl } : { modelRoles: roles };
   }
@@ -250,7 +212,8 @@ export function saveModelPresetToConfig(
   const agentDir = opts.agentDir ?? getAgentDir();
   const configPath = resolveConfigPath("global", opts.cwd, agentDir);
   const loaded = loadModelPresets(opts.cwd, agentDir);
-  const roles: Record<string, string> = { ...loaded.currentRoles };
+  const selected = loaded.presets.find((preset) => preset.name === loaded.selectedPreset);
+  const roles: Record<string, string | null> = { ...selected?.modelRoles, ...loaded.currentRoles };
   let thinking = loaded.currentThinking;
 
   if (opts.overrideModel?.trim()) {
@@ -300,30 +263,43 @@ export function deleteModelPresetFromConfig(
   }
   const projectCfg = readConfig(join(cwd, ".omp"));
   const hasProject = Object.hasOwn(record(projectCfg.modelPresets) ?? {}, name);
+  if (hasGlobal && !hasProject && readConfig(agentDir).modelPreset === name) {
+    const raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+    writeFileSync(configPath, replaceTopLevelYamlBlock(raw, "modelPreset", null), "utf8");
+  }
   return { path: configPath, deleted: hasGlobal, shadowedByProject: hasProject };
 }
 
 export function applyModelPresetToConfig(
   preset: ModelPresetEntry,
-  opts: { cwd?: string; agentDir?: string } = {},
+  opts: { cwd?: string; agentDir?: string; legacy?: boolean } = {},
 ): { path: string } {
   const cwd = opts.cwd ?? process.cwd();
   const agentDir = opts.agentDir ?? getAgentDir();
-  const configPath = resolveConfigPath("global", cwd, agentDir);
-  let raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
-
-  const roleLines = ["modelRoles:"];
-  for (const [role, model] of Object.entries(preset.modelRoles)) {
-    if (model.trim()) roleLines.push(`  ${yamlScalar(role)}: ${yamlScalar(model.trim())}`);
+  if (opts.legacy) {
+    const configPath = resolveConfigPath("global", cwd, agentDir);
+    let raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+    const roleLines = ["modelRoles:"];
+    for (const [role, model] of Object.entries(preset.modelRoles)) {
+      roleLines.push(`  ${yamlScalar(role)}: ${model === null ? "null" : yamlScalar(model.trim())}`);
+    }
+    raw = replaceTopLevelYamlBlock(raw, "modelRoles", roleLines);
+    raw = replaceTopLevelYamlBlock(
+      raw,
+      "defaultThinkingLevel",
+      preset.defaultThinkingLevel ? [`defaultThinkingLevel: ${yamlScalar(preset.defaultThinkingLevel)}`] : null,
+    );
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, raw, "utf8");
+    return { path: configPath };
   }
-  raw = replaceTopLevelYamlBlock(raw, "modelRoles", roleLines);
-  raw = replaceTopLevelYamlBlock(
-    raw,
-    "defaultThinkingLevel",
-    preset.defaultThinkingLevel ? [`defaultThinkingLevel: ${yamlScalar(preset.defaultThinkingLevel)}`] : null,
-  );
+  const projectSelected = Object.hasOwn(readConfig(join(cwd, ".omp")), "modelPreset");
+  const scope = projectSelected ? "project" : preset.scope;
+  const configPath = resolveConfigPath(scope, cwd, agentDir);
+  const raw = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+  const updated = replaceTopLevelYamlBlock(raw, "modelPreset", [`modelPreset: ${yamlScalar(preset.name)}`]);
   mkdirSync(dirname(configPath), { recursive: true });
-  writeFileSync(configPath, raw, "utf8");
+  writeFileSync(configPath, updated, "utf8");
   return { path: configPath };
 }
 
@@ -645,11 +621,16 @@ const EXTENSION_KINDS: ExtensionKind[] = ["extension", "plugin", "mcp", "skill",
 export function loadDisabledExtensions(cwd: string, opts: DiscoveryOptions = {}): Set<string> {
   const { agentDir } = discoveryPaths(cwd, opts);
   const disabled = new Set<string>();
-  for (const dir of [agentDir, join(cwd, ".omp")]) {
-    const list = readConfig(dir).disabledExtensions;
+  const global = readConfig(agentDir);
+  const project = readConfig(join(cwd, ".omp"));
+  for (const config of [global, project]) {
+    const list = config.disabledExtensions;
     if (Array.isArray(list)) {
       for (const key of list) if (typeof key === "string") disabled.add(key);
     }
+  }
+  if (Array.isArray(project.enabledExtensions)) {
+    for (const key of project.enabledExtensions) if (typeof key === "string") disabled.delete(key);
   }
   return disabled;
 }
@@ -961,6 +942,19 @@ function width<T>(items: T[], name: (entry: T) => string): number {
 const NO_PRESETS = "No model presets saved. Use ':modelpreset save <name>' to create one.";
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
+function supportsNamedModelPreset(version: string | undefined): boolean {
+  const match = version?.match(/(?:^|[^0-9])(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?/);
+  if (!match) return false;
+  const [, major, minor, patch] = match.map(Number);
+  return major! > 19 || (major === 19 && (minor! > 6 || (minor === 6 && patch! >= 1)));
+}
+
+function installedOmpVersion(): string | undefined {
+  const result = spawnSync("omp", ["--version"], { encoding: "utf8", timeout: 3000 });
+  if (result.error || result.status !== 0) return undefined;
+  return `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+}
+
 function writePresetState(
   stateFile: string | undefined,
   vars: Record<string, string | undefined>,
@@ -998,11 +992,15 @@ function modelpreset({ args, cwd, session, stateFile, overrideModel }: LocalOpti
     return 0;
   };
   const doSwitch = (preset: ModelPresetEntry): number => {
-    const { path } = applyModelPresetToConfig(preset, { cwd });
-    const defModel = preset.modelRoles.default;
+    const legacy = !supportsNamedModelPreset(installedOmpVersion());
+    const { path } = applyModelPresetToConfig(preset, { cwd, legacy });
+    const { currentRoles, currentThinking } = legacy
+      ? { currentRoles: preset.modelRoles, currentThinking: preset.defaultThinkingLevel }
+      : loadModelPresets(cwd);
+    const defModel = typeof currentRoles.default === "string" ? currentRoles.default : undefined;
     const nextSpec =
-      defModel && preset.defaultThinkingLevel && !defModel.includes(":")
-        ? `${defModel}:${preset.defaultThinkingLevel}`
+      defModel && currentThinking && !defModel.includes(":")
+        ? `${defModel}:${currentThinking}`
         : defModel;
     console.log(
       `${paint("✓", GREEN, USE_COLOR && Boolean(process.stdout.isTTY))} Switched to preset "${preset.name}" (${path})`,
@@ -1040,7 +1038,9 @@ function modelpreset({ args, cwd, session, stateFile, overrideModel }: LocalOpti
     const { presets } = loadModelPresets(cwd);
     const match = presets.find((p) => p.name === name);
     if (!match) return fail(`Model preset not found: ${name}`);
-    return doSwitch(match);
+    const latest = loadModelPresets(cwd).presets.find((p) => p.name === match.name);
+    if (!latest) return fail(`Model preset no longer exists: ${match.name}`);
+    return doSwitch(latest);
   }
 
   const interactive = hasPicker();
@@ -1087,7 +1087,10 @@ function modelpreset({ args, cwd, session, stateFile, overrideModel }: LocalOpti
       continue;
     }
     if (!choice.entry) return 0;
-    return doSwitch(choice.entry);
+    const latest = loadModelPresets(cwd).presets.find((entry) =>
+      entry.name === choice.entry!.name && entry.scope === choice.entry!.scope);
+    if (!latest) continue;
+    return doSwitch(latest);
   }
 }
 
