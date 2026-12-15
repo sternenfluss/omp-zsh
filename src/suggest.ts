@@ -1,8 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { splitModelSpec } from "./models.ts";
-import { getAgentDir } from "./session.ts";
+import { getAgentDir, readConfigModelRole } from "./session.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -70,17 +69,7 @@ export function resolveSmolModel(opts: ResolveSmolModelOptions = {}): string | n
 
   const cwd = opts.cwd ?? process.cwd();
   const agentDir = opts.agentDir ?? getAgentDir();
-  const candidates = [
-    join(cwd, ".omp", "config.yml"),
-    join(cwd, ".omp", "config.yaml"),
-    join(agentDir, "config.yml"),
-    join(agentDir, "config.yaml"),
-  ];
-  for (const configPath of candidates) {
-    const found = readSmolModelFromFile(configPath);
-    if (found) return found;
-  }
-  return null;
+  return readConfigModelRole("smol", cwd, agentDir);
 }
 
 export function cleanSuggestedCommand(raw: string): string {

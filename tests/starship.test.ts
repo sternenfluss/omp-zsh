@@ -55,6 +55,24 @@ describe("omp-starship-model", () => {
     }
   });
 
+  test("renders the selected named preset in the idle model indicator", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-preset-"));
+    try {
+      writeFileSync(join(dir, "config.yml"), [
+        "modelRoles:",
+        "  default: provider/base",
+        "modelPreset: selected",
+        "modelPresets:",
+        "  selected:",
+        "    modelRoles: { default: provider/preset }",
+        "    defaultThinkingLevel: high",
+      ].join("\n"));
+      expect(runIndicator({ PI_CODING_AGENT_DIR: dir }, ["--plain"], dir)).toBe("provider/preset:high");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("renders active session pill with tokens, cost, model, effort block, and ignores auxiliary model_usage tokens", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-test-"));
     try {

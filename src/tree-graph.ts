@@ -62,6 +62,7 @@ export interface ParsedSessionTree {
   mtimeMs: number;
   parentSessionId?: string;
   parentSessionKind?: ParentSessionKind;
+  branchOf?: string;
   entries: ParsedEntry[];
   leafId: string | null;
   labels: Record<string, string>;
@@ -457,6 +458,7 @@ export function parseSessionFileTree(
     timestamp,
     mtimeMs,
     ...(parentSessionId ? { parentSessionId, parentSessionKind } : {}),
+    ...(hdr?.branchOf ? { branchOf: hdr.branchOf } : {}),
     entries,
     leafId,
     labels,
@@ -561,9 +563,10 @@ export function overlayRpcTree(
     ...(base?.parentSessionId
       ? { parentSessionId: base.parentSessionId, parentSessionKind: base.parentSessionKind }
       : {}),
-    entries: entries.length > 0 ? entries : (base?.entries ?? []),
-    leafId: rpcLeafId ?? base?.leafId ?? null,
-    labels: Object.keys(labels).length > 0 || entries.length > 0 ? labels : (base?.labels ?? {}),
+    ...(base?.branchOf ? { branchOf: base.branchOf } : {}),
+    entries: Array.isArray(rec.tree) ? entries : (base?.entries ?? []),
+    leafId: Object.hasOwn(rec, "leafId") ? rpcLeafId : (base?.leafId ?? null),
+    labels: Array.isArray(rec.tree) ? labels : (base?.labels ?? {}),
   };
 }
 
@@ -572,7 +575,6 @@ interface FilteredSessionView {
   visibleEntries: ParsedEntry[];
   visibleParentById: Map<string, string | null>;
   effectiveLeafId: string | null;
-  activePathIds: Set<string>;
 }
 
 function buildFilteredSessionView(
@@ -625,9 +627,9 @@ function buildFilteredSessionView(
     }
   }
 
-  // Resolve effective visible leaf & active path
+  // A rewind to the start can leave only hidden metadata on the active path.
+  // Keep the abandoned turns visible without marking any of them as active.
   let effectiveLeafId: string | null = null;
-  const activePathIds = new Set<string>();
   let cursor = session.leafId;
   const guard = new Set<string>();
   while (cursor && !guard.has(cursor)) {
@@ -635,20 +637,10 @@ function buildFilteredSessionView(
     const entry = entryById.get(cursor);
     if (!entry) break;
     if (isVisible(entry)) {
-      if (!effectiveLeafId) effectiveLeafId = entry.id;
-      activePathIds.add(entry.id);
+      effectiveLeafId = entry.id;
+      break;
     }
     cursor = entry.parentId;
-  }
-  if (!effectiveLeafId && visibleEntries.length > 0) {
-    effectiveLeafId = visibleEntries[visibleEntries.length - 1]!.id;
-    let c: string | null = effectiveLeafId;
-    const g2 = new Set<string>();
-    while (c && !g2.has(c)) {
-      g2.add(c);
-      activePathIds.add(c);
-      c = visibleParentById.get(c) ?? null;
-    }
   }
 
   return {
@@ -656,35 +648,34 @@ function buildFilteredSessionView(
     visibleEntries,
     visibleParentById,
     effectiveLeafId,
-    activePathIds,
   };
 }
 
-function topologicalSortSessions(sessions: ParsedSessionTree[]): ParsedSessionTree[] {
-  const byId = new Map<string, ParsedSessionTree>();
-  for (const s of sessions) byId.set(s.id, s);
+function graphParentId(session: ParsedSessionTree, family: ReadonlyMap<string, unknown>): string | undefined {
+  return session.branchOf && family.has(session.branchOf) ? session.branchOf : session.parentSessionId;
+}
 
+function topologicalSortSessions(byId: ReadonlyMap<string, ParsedSessionTree>): ParsedSessionTree[] {
   const depthMemo = new Map<string, number>();
   function getDepth(id: string, stack = new Set<string>()): number {
     if (depthMemo.has(id)) return depthMemo.get(id)!;
     if (stack.has(id)) return 0;
     stack.add(id);
-    const s = byId.get(id);
-    const d =
-      s?.parentSessionId && byId.has(s.parentSessionId)
-        ? 1 + getDepth(s.parentSessionId, stack)
-        : 0;
+    const parentId = graphParentId(byId.get(id)!, byId);
+    const d = parentId && byId.has(parentId) ? 1 + getDepth(parentId, stack) : 0;
     depthMemo.set(id, d);
     return d;
   }
 
-  return [...sessions].sort((a, b) => {
+  return [...byId.values()].sort((a, b) => {
     const da = getDepth(a.id);
     const db = getDepth(b.id);
     if (da !== db) return da - db;
     // True roots (no parentSessionId) sort before orphaned children whose direct parent was deleted
-    const aOrphan = a.parentSessionId && !byId.has(a.parentSessionId) ? 1 : 0;
-    const bOrphan = b.parentSessionId && !byId.has(b.parentSessionId) ? 1 : 0;
+    const pa = graphParentId(a, byId);
+    const pb = graphParentId(b, byId);
+    const aOrphan = pa && !byId.has(pa) ? 1 : 0;
+    const bOrphan = pb && !byId.has(pb) ? 1 : 0;
     if (aOrphan !== bOrphan) return aOrphan - bOrphan;
     const ta = a.timestamp ? Date.parse(a.timestamp) : a.mtimeMs;
     const tb = b.timestamp ? Date.parse(b.timestamp) : b.mtimeMs;
@@ -706,7 +697,8 @@ export function buildUnifiedTreeModel(
   opts: { showAll?: boolean } = {},
 ): UnifiedTreeModel {
   const showAll = Boolean(opts.showAll);
-  const ordered = topologicalSortSessions(sessions);
+  const family = new Map(sessions.map((s) => [s.id, s]));
+  const ordered = topologicalSortSessions(family);
 
   const nodesByKey: Record<string, UnifiedNode> = {};
   const rootKeys: string[] = [];
@@ -728,9 +720,8 @@ export function buildUnifiedTreeModel(
       model: s.model,
       timestamp: s.timestamp,
       mtimeMs: s.mtimeMs,
-      ...(s.parentSessionId
-        ? { parentSessionId: s.parentSessionId, parentSessionKind: s.parentSessionKind }
-        : {}),
+      parentSessionId: graphParentId(s, family),
+      parentSessionKind: s.parentSessionKind,
       effectiveLeafKey: null,
       colorIdx: i % LANE_COLORS.length,
     };
@@ -742,10 +733,8 @@ export function buildUnifiedTreeModel(
     const curMap = new Map<string, string>();
     sessionEntryToNodeKey.set(s.id, curMap);
 
-    let parentSessionId: string | undefined =
-      s.parentSessionId && sessionEntryToNodeKey.has(s.parentSessionId)
-        ? s.parentSessionId
-        : undefined;
+    const graphParent = sessionsById[s.id]!.parentSessionId;
+    let parentSessionId = graphParent && sessionEntryToNodeKey.has(graphParent) ? graphParent : undefined;
     let viaMissingParentId: string | undefined;
 
     // If direct parent was deleted (or absent), stitch to the already-loaded ancestor with
@@ -774,7 +763,6 @@ export function buildUnifiedTreeModel(
 
     const parentEntryMap = parentSessionId ? sessionEntryToNodeKey.get(parentSessionId)! : null;
 
-    let lastSharedKey: string | null = null;
     let lastSharedEntryId: string | undefined;
     let uniqueNodeCount = 0;
 
@@ -799,7 +787,6 @@ export function buildUnifiedTreeModel(
           existing.label = sessionLabel;
         }
         curMap.set(entry.id, canonicalKey);
-        lastSharedKey = canonicalKey;
         lastSharedEntryId = entry.id;
         continue;
       }
@@ -853,7 +840,8 @@ export function buildUnifiedTreeModel(
     // Freshly forked/rewound session with 0 unique visible turns: attach a synthetic tip node
     if (parentSessionId && uniqueNodeCount === 0) {
       const tipKey = `${s.id}:__tip__`;
-      const attachParentKey = lastSharedKey;
+      const activeEntryId = view.effectiveLeafId;
+      const attachParentKey = activeEntryId ? curMap.get(activeEntryId) ?? null : null;
       const attachParent = attachParentKey ? nodesByKey[attachParentKey] : undefined;
       const relLabel = s.parentSessionKind === "rewind" ? "rewind" : "fork";
       const summary = attachParentKey
@@ -861,7 +849,7 @@ export function buildUnifiedTreeModel(
         : `(empty ${relLabel} from start)`;
       const tipNode: UnifiedNode = {
         key: tipKey,
-        entryId: lastSharedEntryId ?? "",
+        entryId: activeEntryId ?? "",
         ownerSessionId: s.id,
         memberSessionIds: [s.id],
         parentKey: attachParentKey,
@@ -870,7 +858,7 @@ export function buildUnifiedTreeModel(
         roleLabel: relLabel,
         summary,
         fullText: attachParentKey
-          ? `Session ${s.shortId} (${s.title}) was created via ${relLabel} from ${parentSessionId.slice(0, 8)} at ${lastSharedEntryId?.slice(0, 8) ?? "start"} and has no new turns yet.`
+          ? `Session ${s.shortId} (${s.title}) was created via ${relLabel} from ${parentSessionId.slice(0, 8)} and is at ${activeEntryId?.slice(0, 8)} with no new turns.`
           : `Session ${s.shortId} (${s.title}) was created via ${relLabel} from the start of ${parentSessionId.slice(0, 8)} and has no turns yet.`,
         timestamp: s.timestamp,
         isUserMessage: false,
@@ -880,7 +868,7 @@ export function buildUnifiedTreeModel(
           fromSessionId: parentSessionId,
           toSessionId: s.id,
           kind: s.parentSessionKind ?? "fork",
-          ...(lastSharedEntryId ? { branchPointEntryId: lastSharedEntryId } : {}),
+          ...(activeEntryId ? { branchPointEntryId: activeEntryId } : {}),
           ...(viaMissingParentId ? { viaMissingParentId } : {}),
         },
         leafForSessionIds: [s.id],
