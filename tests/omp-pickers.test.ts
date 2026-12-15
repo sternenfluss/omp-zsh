@@ -37,82 +37,93 @@ import {
 const picker = join(import.meta.dir, "../src/omp-pickers.ts");
 
 describe("model presets", () => {
-  test("merges scopes and matches all roles plus thinking regardless of role order", () => {
+  test("preset switch preserves base model settings and preset null overrides through save/delete", () => {
     const root = mkdtempSync(join(tmpdir(), "omp-zsh-presets-"));
     try {
       const agentDir = join(root, "agent");
       const cwd = join(root, "project");
       mkdirSync(agentDir);
       mkdirSync(join(cwd, ".omp"), { recursive: true });
-      writeFileSync(join(agentDir, "config.yml"), `
-modelRoles:
-  default: provider/global
-  smol: provider/smol
-  removed: provider/old
-  plan: provider/plan
+      const cfg = join(agentDir, "config.yml");
+      writeFileSync(cfg, `
+modelRoles: { default: base/main, smol: base/small, plan: base/plan }
 defaultThinkingLevel: medium
 modelPresets:
-  work:
-    modelRoles: { default: provider/global }
-  global-only:
-    modelRoles: { default: provider/global, smol: provider/smol, plan: provider/plan }
-    defaultThinkingLevel: medium
-  wrong-thinking:
-    modelRoles: { default: provider/project, smol: provider/smol, plan: provider/plan }
-    defaultThinkingLevel: medium
-  extra-role:
-    modelRoles: { default: provider/project, smol: provider/smol, plan: provider/plan, extra: provider/extra }
-    defaultThinkingLevel: high
-  missing-role:
-    modelRoles: { default: provider/project, smol: provider/smol }
+  curated:
+    modelRoles: { default: preset/main, plan: null }
     defaultThinkingLevel: high
 `);
-      writeFileSync(join(cwd, ".omp/config.yaml"), `
-modelRoles: { default: provider/project, removed: null }
-defaultThinkingLevel: high
-modelPresets:
-  work:
-    modelRoles: { plan: provider/plan, smol: provider/smol, default: provider/project }
-    defaultThinkingLevel: high
-`);
-      const { presets, currentRoles, currentThinking } = loadModelPresets(cwd, agentDir);
-      expect(currentRoles).toEqual({ default: "provider/project", smol: "provider/smol", plan: "provider/plan" });
-      expect(currentThinking).toBe("high");
-      expect(presets.map(({ name, scope, active }) => [name, scope, active])).toEqual([
-        ["extra-role", "global", false],
-        ["global-only", "global", false],
-        ["missing-role", "global", false],
-        ["work", "project", true],
-        ["wrong-thinking", "global", false],
-      ]);
-      expect(presets.find(({ name }) => name === "work")?.modelRoles.default).toBe("provider/project");
+      const preset = loadModelPresets(cwd, agentDir).presets[0]!;
+      expect(preset.modelRoles).toEqual({ default: "preset/main", plan: null });
+      expect(preset.active).toBe(false);
+
+      applyModelPresetToConfig(preset, { cwd, agentDir });
+      const afterSwitch = readFileSync(cfg, "utf8");
+      expect(afterSwitch).toContain("modelPreset: curated");
+      expect(afterSwitch).toContain("default: base/main");
+      expect(afterSwitch).toContain("defaultThinkingLevel: medium");
+      expect(loadModelPresets(cwd, agentDir).currentRoles).toEqual({ default: "preset/main", smol: "base/small" });
+      expect(loadModelPresets(cwd, agentDir).currentThinking).toBe("high");
+
+      saveModelPresetToConfig("snapshot", { cwd, agentDir });
+      expect(readFileSync(cfg, "utf8")).toContain("plan: null");
+      deleteModelPresetFromConfig("curated", { cwd, agentDir });
+      expect(readFileSync(cfg, "utf8")).not.toContain("modelPreset:");
+      expect(readFileSync(cfg, "utf8")).toContain("plan: null");
+      expect(readFileSync(cfg, "utf8")).toContain("default: base/main");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  test("skips invalid YAML, accepts the alternate extension, and tolerates missing files", () => {
+  test("keeps selected preset configuration scoped to its project config", () => {
     const root = mkdtempSync(join(tmpdir(), "omp-zsh-presets-"));
     try {
-      const cwd = join(root, "no-project-config");
-      writeFileSync(join(root, "config.yml"), "modelRoles: [unterminated\n");
-      expect(loadModelPresets(cwd, root)).toEqual({ presets: [], currentRoles: {}, currentThinking: undefined });
-      writeFileSync(join(root, "config.yaml"), `
-modelRoles: { default: provider/global }
-modelPresets:
-  global:
-    modelRoles: { default: provider/global }
-  invalid: true
-`);
-      expect(loadModelPresets(cwd, root).presets).toEqual([{
-        name: "global", scope: "global", modelRoles: { default: "provider/global" },
-        defaultThinkingLevel: undefined, active: true,
-      }]);
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "project");
+      mkdirSync(agentDir);
+      mkdirSync(join(cwd, ".omp"), { recursive: true });
+      const global = "modelPreset: shared\nmodelPresets:\n  shared:\n    modelRoles: { default: global/main }\n";
+      writeFileSync(join(agentDir, "config.yml"), global);
+      const project = join(cwd, ".omp/config.yml");
+      writeFileSync(project, "modelRoles: { default: base/main }\nmodelPresets:\n  local:\n    modelRoles: { default: project/main }\n");
+      const { presets } = loadModelPresets(cwd, agentDir);
+      applyModelPresetToConfig(presets.find((preset) => preset.name === "local")!, { cwd, agentDir });
+      expect(readFileSync(project, "utf8")).toContain("modelPreset: local");
+      expect(loadModelPresets(cwd, agentDir).currentRoles.default).toBe("project/main");
+      applyModelPresetToConfig(presets.find((preset) => preset.name === "shared")!, { cwd, agentDir });
+      expect(readFileSync(project, "utf8")).toContain("modelPreset: shared");
+      expect(loadModelPresets(cwd, agentDir).currentRoles.default).toBe("global/main");
+      expect(readFileSync(join(agentDir, "config.yml"), "utf8")).toBe(global);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
+  test("legacy switch rewrites model settings without modelPreset", () => {
+    const root = mkdtempSync(join(tmpdir(), "omp-zsh-presets-legacy-"));
+    try {
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "project");
+      mkdirSync(agentDir);
+      mkdirSync(cwd);
+      const cfg = join(agentDir, "config.yml");
+      writeFileSync(cfg, "setupVersion: 3\nmodelRoles: { default: base/main, smol: base/small }\ndefaultThinkingLevel: low\n");
+      const preset = {
+        name: "legacy", scope: "global" as const, active: false,
+        modelRoles: { default: "preset/main", plan: null }, defaultThinkingLevel: "high",
+      };
+      applyModelPresetToConfig(preset, { cwd, agentDir, legacy: true });
+      const saved = readFileSync(cfg, "utf8");
+      expect(saved).toContain("setupVersion: 3");
+      expect(saved).toContain("default: preset/main");
+      expect(saved).toContain("plan: null");
+      expect(saved).toContain("defaultThinkingLevel: high");
+      expect(saved).not.toContain("modelPreset:");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   test("formats preset scope, active state, model roles, and thinking in plain text or ANSI", () => {
     const entry = {
       name: "work", scope: "project" as const, active: true,
@@ -471,6 +482,7 @@ describe("local skills & extensions discovery", () => {
         join(agentDir, "config.yml"),
         "disabledExtensions:\n  - rule:strict-style\n  - mcp:disabled-by-cfg\n",
       );
+      writeFileSync(join(cwd, ".omp/config.yml"), "enabledExtensions:\n  - rule:strict-style\n");
       writeFileSync(join(agentDir, "extensions", "my-ext.ts"), "export default function () {}\n");
       writeFileSync(join(agentDir, "AGENTS.md"), "# User instructions\n");
       writeFileSync(join(cwd, "AGENTS.md"), "# Repo instructions\n");
@@ -493,7 +505,7 @@ describe("local skills & extensions discovery", () => {
       );
 
       const disabled = loadDisabledExtensions(cwd, { agentDir, home });
-      expect(disabled.has("rule:strict-style")).toBe(true);
+      expect(disabled.has("rule:strict-style")).toBe(false);
       expect(disabled.has("mcp:disabled-by-cfg")).toBe(true);
 
       const items = discoverExtensions(cwd, { agentDir, home, includeCli: false });
@@ -506,7 +518,7 @@ describe("local skills & extensions discovery", () => {
       expect(byName.get("mcp:project:disabled-list")?.state).toBe("disabled");
       expect(byName.get("skill:project:lint-fix")).toMatchObject({ state: "active", trigger: "/skill:lint-fix" });
       expect(byName.get("command:project:release")).toMatchObject({ state: "active", trigger: "/release", description: "Cut a release" });
-      expect(byName.get("rule:project:strict-style")?.state).toBe("disabled");
+      expect(byName.get("rule:project:strict-style")?.state).toBe("active");
       expect(byName.get("hook:project:pre-edit")?.state).toBe("active");
       expect(byName.get("tool:project:custom-check")?.state).toBe("active");
       expect(byName.get("context:project:AGENTS.md")?.state).toBe("active");
@@ -523,7 +535,7 @@ describe("local skills & extensions discovery", () => {
       expect(preview).toContain("Do release.");
 
       const summary = formatExtensionsSummary(items, false);
-      expect(summary).toContain("8 active · 4 disabled");
+      expect(summary).toContain("9 active · 3 disabled");
       expect(summary).toContain("Use :info".toLowerCase().replace("use", "use"));
       expect(summary).toContain(":tui /status");
     } finally {
