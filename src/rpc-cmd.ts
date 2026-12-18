@@ -46,6 +46,15 @@ const SHAKE_MODES: Record<string, true> = {
   thinking: true,
 };
 
+export function buildPluginReloadPrompt(versionText: string): string {
+  const match = versionText.match(/(?:^|[^0-9])(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?/);
+  if (!match) return "/reload-plugins";
+  const [, major, minor, patch] = match.map(Number);
+  const supportsReloadKeep =
+    major! > 19 || (major === 19 && (minor! > 7 || (minor === 7 && patch! >= 1)));
+  return supportsReloadKeep ? "/reload keep" : "/reload-plugins";
+}
+
 function shQuote(val: string): string {
   return `'${val.replace(/'/g, "'\\''")}'`;
 }
@@ -3994,11 +4003,15 @@ async function main(): Promise<number> {
         return await runSlashPrompt(rpc, rest.length ? `/memory ${rest.join(" ")}` : "/memory stats");
 
       case "forget-approvals":
-      case "reload-plugins":
       case "fresh":
       case "trace":
       case "dirs":
         return await runSlashPrompt(rpc, `/${sub}`);
+      case "reload-plugins": {
+        const version = spawnSync("omp", ["--version"], { encoding: "utf8", timeout: 3_000 });
+        const versionText = `${version.stdout ?? ""}\n${version.stderr ?? ""}`;
+        return await runSlashPrompt(rpc, buildPluginReloadPrompt(versionText));
+      }
 
       case "add-dir":
       case "remove-dir": {

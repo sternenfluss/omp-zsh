@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   buildCompactRpcCommand,
   buildShakeRpcCommand,
+  buildPluginReloadPrompt,
   extractToolParameters,
   flattenSessionTree,
   flattenTodoItems,
@@ -50,6 +51,13 @@ import {
   loadPinnedSessionIds,
   setSessionPinned,
 } from "../src/session.ts";
+
+test("selects the supported reload syntax by installed omp version", () => {
+  expect(buildPluginReloadPrompt("omp/19.7.0")).toBe("/reload-plugins");
+  expect(buildPluginReloadPrompt("omp/19.7.1")).toBe("/reload keep");
+  expect(buildPluginReloadPrompt("omp/19.8.1")).toBe("/reload keep");
+  expect(buildPluginReloadPrompt("unrecognized")).toBe("/reload-plugins");
+});
 
 describe("Bash RPC helpers", () => {
   test("parseRunArgs stops at the command and preserves its flags and spelling", () => {
