@@ -2169,19 +2169,10 @@ _omp_zsh_dispatch() {
           return $rc
         fi
         if (( _g_bg )); then
-          local _gb_op="create"
-          local -a _gb_rest=("${_g_pass[@]}")
-          case "${_gb_rest[1]:l}" in
-            ""|status|get|show) _gb_op="get"; _gb_rest=() ;;
-            pause) _gb_op="pause"; _gb_rest=() ;;
-            resume) _gb_op="resume"; _gb_rest=() ;;
-            drop|clear|cancel) _gb_op="drop"; _gb_rest=() ;;
-            create) _gb_op="create"; shift _gb_rest ;;
-          esac
           local -a _gb_flags=(--shell-pid "$$" --cwd "$PWD")
           [[ -n "$OMP_ZSH_SESSION_ID" ]] && _gb_flags+=(--session "$OMP_ZSH_SESSION_ID")
           [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _gb_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" goal-bg "${_gb_flags[@]}" -- "$_gb_op" "${_gb_rest[@]}"
+          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" goal-bg "${_gb_flags[@]}" -- "${_g_pass[@]}"
           return $?
         fi
         state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1

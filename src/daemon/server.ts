@@ -2,6 +2,7 @@
 import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
+import { GOAL_RPC_CONFIG } from "../goal.ts";
 import { splitModelSpec } from "../models.ts";
 import {
   RpcFrameDecoder,
@@ -75,7 +76,8 @@ export function buildDaemonOmpCmd(
   ompBin?: string,
 ): string[] {
   const bin = ompBin || env.OMP_ZSH_OMP_BIN?.trim() || "omp";
-  const cmd = [bin, "--mode", "rpc"];
+  // Continuation is a startup setting. A warm child must already support :goal --bg.
+  const cmd = [bin, "--mode", "rpc", "--config", GOAL_RPC_CONFIG];
   if (opts.sessionId) {
     cmd.push("--resume", opts.sessionId);
   }
@@ -911,13 +913,20 @@ export class OmpZshDaemon {
             replyErr("Session lease is currently held by :tui.", "tui_lease");
             return;
           }
-          const spawnOpts: OmpSpawnOptions = {
-            cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
-            ...req.spawn,
-          };
-          await this.ensureOmpChild(spawnOpts);
+          const startsGoal = req.op === "create" || req.op === "resume";
+          const snap = this.state.getSnapshot();
+          if (snap.status === "running") {
+            if (startsGoal || (req.spawn?.sessionId && req.spawn.sessionId !== snap.sessionId)) {
+              replyErr("A turn is already running. Wait for it to finish or use :stop.", "busy");
+              return;
+            }
+            // Status, pause and drop must target the live child, not respawn it.
+          } else {
+            await this.ensureOmpChild({ cwd: snap.cwd, ...req.spawn });
+          }
+          const goalId = this.nextRpcId("goal");
           const goalFrame: Record<string, unknown> = {
-            id: this.nextRpcId("goal"),
+            id: goalId,
             type: "goal",
             op: req.op,
           };
@@ -925,14 +934,15 @@ export class OmpZshDaemon {
           if (typeof req.tokenBudget === "number" && req.tokenBudget > 0) {
             goalFrame.token_budget = req.tokenBudget;
           }
-          if (req.op === "create" || req.op === "resume") {
-            this.activePromptId = String(goalFrame.id);
+          if (startsGoal) {
+            // Goal continuations are autonomous: session_settled ends the run,
+            // and no prompt_result will ever carry the goal command's ID.
             this.promptResultSeen = false;
             this.state.clearReplayForNewTurn();
-            this.state.setStatus("running", String(goalFrame.id));
+            this.state.setStatus("running");
             this.state.setOrchestration({
               kind: "goal",
-              id: String(goalFrame.id),
+              id: goalId,
               status: "running",
               objective: req.objective || "goal",
               iteration: 1,
@@ -941,16 +951,17 @@ export class OmpZshDaemon {
             this.writeStatusFile();
             this.scheduleStateBroadcast(true);
           }
-          const resp = await this.sendRpcAndWait(goalFrame, 15000);
-          if (resp.success === false) {
-            if (req.op === "create" || req.op === "resume") {
-              this.state.setStatus("idle");
-              this.state.setOrchestration(undefined);
-              this.writeStatusFile();
-              this.scheduleStateBroadcast(true);
+          let resp: Record<string, unknown>;
+          try {
+            resp = await this.sendRpcAndWait(goalFrame);
+            if (resp.success === false) {
+              throw new Error(typeof resp.error === "string" ? resp.error : `goal ${req.op} failed`);
             }
-            replyErr(typeof resp.error === "string" ? resp.error : `goal ${req.op} failed`);
-            return;
+          } catch (error) {
+            if (startsGoal && this.state.getSnapshot().orchestration?.id === goalId) {
+              this.finishTurn(undefined, "error", error instanceof Error ? error.message : String(error), true);
+            }
+            throw error;
           }
           if (req.op === "pause" || req.op === "drop") {
             this.state.setOrchestration(undefined);
@@ -1710,8 +1721,10 @@ export class OmpZshDaemon {
     const model = snap.model || (sessionFile ? readSessionModel(sessionFile) || undefined : undefined);
     this.state.setSessionMeta({ sessionId, sessionFile, model });
     if (sessionSettled && !this.leaseHeldByTui) {
+      if (snap.orchestration?.kind === "goal") this.state.setOrchestration(undefined);
       this.state.setStatus("idle");
       this.activePromptId = undefined;
+      this.promptResultSeen = false;
       this.retryAttempt = 0;
       this.activeTurnPromptText = undefined;
       this.activeTurnImages = undefined;

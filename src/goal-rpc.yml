@@ -1,0 +1,4 @@
+goal:
+  continuationModes:
+    - interactive
+    - rpc

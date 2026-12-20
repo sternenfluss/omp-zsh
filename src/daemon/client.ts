@@ -2225,8 +2225,16 @@ async function main(): Promise<number> {
 
   if (subcmd === "goal-bg") {
     const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
-    const op = (rest[0] || "get") as "get" | "create" | "resume" | "pause" | "drop";
-    const objective = rest.slice(1).join(" ").trim() || undefined;
+    const { parseGoalArgs, formatGoalHelp, formatGoalStatus, normalizeGoalRecord } = await import("../goal.ts");
+    const { op, objective, tokenBudget, error } = parseGoalArgs(["--", ...rest]);
+    if (op === "help") {
+      process.stdout.write(formatGoalHelp(Boolean(process.stdout.isTTY)));
+      return 0;
+    }
+    if (op === "error") {
+      process.stderr.write(`${error}\n`);
+      return 1;
+    }
     const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
     const conn = await DaemonConnection.connect(sock);
     try {
@@ -2234,6 +2242,7 @@ async function main(): Promise<number> {
         type: "goal",
         op,
         objective,
+        tokenBudget,
         spawn: {
           cwd,
           sessionId: typeof flags.session === "string" ? flags.session : undefined,
@@ -2247,9 +2256,13 @@ async function main(): Promise<number> {
       }
       if (flags.json) {
         process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
+      } else if (op === "get" || op === "pause") {
+        process.stdout.write(formatGoalStatus(normalizeGoalRecord(res.data?.goal), null, Boolean(process.stdout.isTTY), ":goal --bg"));
+      } else if (op === "drop") {
+        process.stdout.write("Goal dropped.\n");
       } else {
         process.stderr.write(
-          `${CYAN}◎ Goal '${op}' dispatched in background${RESET}${objective ? `: ${objective}` : ""} (':watch' to stream, ':stop' to pause)\n`,
+          `${CYAN}◎ Goal '${op}' dispatched in background${RESET}${objective ? `: ${objective}` : ""} (':watch' to stream, ':goal --bg pause' to pause)\n`,
         );
       }
       return 0;

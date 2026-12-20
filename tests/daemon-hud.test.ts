@@ -38,7 +38,7 @@ function createMockOmpBin(dir: string): { binPath: string; spawnCountPath: strin
   const spawnCountPath = join(dir, "spawn-count.txt");
   const binPath = join(dir, "mock-omp.mjs");
   const script = `#!/usr/bin/env bun
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const countFile = ${JSON.stringify(spawnCountPath)};
@@ -93,6 +93,22 @@ rl.on("line", (line) => {
         goal: null,
       },
     });
+    return;
+  }
+  if (cmd.type === "goal") {
+    if (cmd.op === "resume") {
+      emit({ id: cmd.id, type: "response", command: "goal", success: false, error: "No paused goal to resume." });
+      return;
+    }
+    const goal = { objective: cmd.objective, status: "active", tokenBudget: cmd.token_budget };
+    emit({ id: cmd.id, type: "response", command: "goal", success: true, data: { goal } });
+    // Like omp, accept the command but only start a turn in enabled continuation modes.
+    const cfg = process.argv.indexOf("--config");
+    if (cfg < 0 || !Bun.YAML.parse(readFileSync(process.argv[cfg + 1], "utf8")).goal?.continuationModes?.includes("rpc")) return;
+    emit({ type: "agent_start" });
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Goal work finished" } });
+    emit({ type: "agent_end", messages: [] });
+    emit({ type: "session_settled" });
     return;
   }
   if (cmd.type === "prompt") {
@@ -912,6 +928,47 @@ done
     await waitAutoRunning;
     await waitAutoDone;
     expect(daemon.state.getSnapshot().status).toBe("idle");
+  });
+
+  test("background goal runs with its budget, settles without prompt_result and releases the next turn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-goal-bg-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "daemon.sock");
+    const daemon = new OmpZshDaemon({
+      shellPid: process.pid, cwd: dir, socketPath, statusPath: join(dir, "daemon.status"), ompBin: binPath,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("test_done"));
+    const conn = await DaemonConnection.connect(socketPath);
+    cleanups.push(() => conn.close());
+    await conn.request({ type: "subscribe", role: "watch" });
+    const resume = await conn.request({ type: "goal", op: "resume" });
+    expect(resume.ok).toBe(false);
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+
+    const ended = Promise.withResolvers<string>();
+    let output = "";
+    const unsubscribe = conn.onFrame((frame) => {
+      if (frame.type === "rpc_event" && frame.event.type === "message_update") {
+        output += (frame.event.assistantMessageEvent as { delta: string }).delta;
+      }
+      if (frame.type === "turn_ended") ended.resolve(frame.status);
+    });
+    const client = Bun.spawn([
+      process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), "goal-bg", "--socket", socketPath,
+      "--cwd", dir, "--json", "--", "--budget", "20k", "Ship the fix",
+    ], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    expect(await client.exited).toBe(0);
+    expect(await new Response(client.stdout).json()).toMatchObject({
+      goal: { objective: "Ship the fix", tokenBudget: 20000 },
+    });
+    expect(await ended.promise).toBe("completed");
+    unsubscribe();
+    expect(output).toBe("Goal work finished");
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+    expect(daemon.state.getSnapshot().orchestration).toBeUndefined();
+    expect((await conn.request({ type: "submit", prompt: "local-command" })).ok).toBe(true);
   });
 
   test("preserves active daemon session via --resume when a follow-up submit omits sessionId after detach + shell commands", async () => {

@@ -1,7 +1,5 @@
 #!/usr/bin/env bun
-import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
@@ -99,9 +97,7 @@ export function formatGoalDuration(seconds: number): string {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
-export function buildGoalConfigYaml(): string {
-  return "goal:\n  continuationModes:\n    - interactive\n    - rpc\n";
-}
+export const GOAL_RPC_CONFIG = fileURLToPath(new URL("./goal-rpc.yml", import.meta.url));
 
 export function parseGoalArgs(argv: string[]): GoalInvocation {
   const result: GoalInvocation = {
@@ -232,13 +228,12 @@ export function parseGoalArgs(argv: string[]): GoalInvocation {
 
 export function buildGoalOmpArgs(
   inv: GoalInvocation,
-  configOverlayPath?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const ompBin = inv.ompBin || env.OMP_ZSH_GOAL_OMP_BIN || "omp";
   const cmd = [ompBin, "--mode", "rpc"];
-  if (configOverlayPath) {
-    cmd.push("--config", configOverlayPath);
+  if (inv.op === "create" || inv.op === "resume") {
+    cmd.push("--config", GOAL_RPC_CONFIG);
   }
   if (inv.sessionId) {
     cmd.push("--resume", inv.sessionId);
@@ -319,9 +314,10 @@ export function formatGoalStatus(
   goal: GoalRecord | null,
   state: GoalModeState | null,
   useColor = true,
+  command = ":goal",
 ): string {
   if (!goal) {
-    const msg = "No goal in the current session. Start one with :goal <objective>.";
+    const msg = `No goal in the current session. Start one with ${command} <objective>.`;
     return `${useColor ? `${DIM}${msg}${RESET}` : msg}\n`;
   }
   const status = goal.status;
@@ -360,11 +356,11 @@ export function formatGoalStatus(
 
   let hint = "";
   if (status === "paused") {
-    hint = "Resume with :goal resume, or drop with :goal drop.";
+    hint = `Resume with ${command} resume, or drop with ${command} drop.`;
   } else if (status === "active") {
-    hint = "Pause with :goal pause, or drop with :goal drop.";
+    hint = `Pause with ${command} pause, or drop with ${command} drop.`;
   } else if (status === "budget-limited") {
-    hint = "Drop with :goal drop before starting a new goal.";
+    hint = `Drop with ${command} drop before starting a new goal.`;
   }
   if (hint) {
     lines.push(useColor ? `${DIM}${hint}${RESET}` : hint);
@@ -421,6 +417,7 @@ export function formatGoalHelp(useColor = true): string {
     `  :goal                       ${d("Show current session's goal status")}`,
     `  :goal <objective>           ${d("Start foreground autonomous goal loop (Ctrl-C pauses)")}`,
     `  :goal --budget 50k <obj>    ${d("Start goal with a token budget cap (-b / --budget)")}`,
+    `  :goal --bg <objective>      ${d("Start in background; :watch to follow, :goal --bg status|pause|resume|drop to manage")}`,
     `  :goal status                ${d("Show active/paused/completed goal status and token usage")}`,
     `  :goal resume                ${d("Resume paused goal in foreground")}`,
     `  :goal pause                 ${d("Pause active goal in current session")}`,
@@ -567,15 +564,7 @@ export async function runGoal(inv: GoalInvocation): Promise<number> {
   }
 
   const isStreamingOp = inv.op === "create" || inv.op === "resume";
-  let tmpConfigDir: string | undefined;
-  let configOverlayPath: string | undefined;
-  if (isStreamingOp) {
-    tmpConfigDir = mkdtempSync(join(tmpdir(), "omp-zsh-goal-"));
-    configOverlayPath = join(tmpConfigDir, "goal-rpc.yml");
-    writeFileSync(configOverlayPath, buildGoalConfigYaml(), "utf8");
-  }
-
-  const ompCmd = buildGoalOmpArgs(inv, configOverlayPath);
+  const ompCmd = buildGoalOmpArgs(inv);
   const showFullThinking = process.env.OMP_ZSH_SHOW_THINKING === "1";
 
   const spinner = new StatusSpinner(isStderrTTY && isStreamingOp);
@@ -1164,9 +1153,6 @@ export async function runGoal(inv: GoalInvocation): Promise<number> {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onTerm);
     process.off("SIGHUP", onTerm);
-    if (tmpConfigDir) {
-      rmSync(tmpConfigDir, { recursive: true, force: true });
-    }
   }
 
   const tail = renderer.flush();

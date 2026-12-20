@@ -126,7 +126,8 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 | `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review loop) persisting `.omp-zsh/plans/<slug>.md`, syncing session `local://plan.md`, and registering `.omp-zsh/boulder.json` |
 | `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` lifecycle (`$VISUAL`/`$EDITOR` round-trip, checkbox normalization, Momus contract review) |
 | `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks one by one with wisdom notepads (`.omp-zsh/notepads/<slug>/`), independent verification gates before flipping `- [ ]` → `- [x]`, and audit receipts in `.omp-zsh/ledger.jsonl` |
-| `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (also reachable via `:goal --loop ...`; `:goal --bg ...` runs native RPC goal in background) |
+| `:goal --bg [--budget 50k] <objective>` | Run a native goal in the background. Use `:goal --bg status` to inspect it and `:watch` to follow it. `:goal --bg pause` stops further turns, not work already in flight. Continue a paused goal with `:goal --bg resume`. |
+| `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (also reachable via `:goal --loop ...`) |
 | `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shell restarts, view accumulated notepads, or inspect `.omp-zsh/ledger.jsonl` receipts |
 | `:verify [--plan slug] [--qa] [--check CMD] [objective]` | Run standalone deterministic + `code-reviewer` / `qa-executor` / `gate-reviewer` verification audit |
 | `:stash-prompt [push\|pop\|list\|clear]` *(`Alt-S`)* | OpenCode-style prompt stash stack for saving and restoring half-written `:` prompts across shell turns |

@@ -3,7 +3,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  buildGoalConfigYaml,
   buildGoalOmpArgs,
   formatGoalCompletionBanner,
   formatGoalDuration,
@@ -111,13 +110,12 @@ describe("Phase-1 foreground :goal helpers and RPC lifecycle", () => {
       "ship",
       "it",
     ]);
-    const cmd = buildGoalOmpArgs(inv, "/tmp/goal-rpc.yml", {
+    const cmd = buildGoalOmpArgs(inv, {
       [ENV_TERM_COMMANDS]: "echo hi",
     });
     expect(cmd).toContain("--mode");
     expect(cmd).toContain("rpc");
     expect(cmd).toContain("--config");
-    expect(cmd).toContain("/tmp/goal-rpc.yml");
     expect(cmd).toContain("--resume");
     expect(cmd).toContain("abc123");
     expect(cmd).toContain("--model");
@@ -135,12 +133,9 @@ describe("Phase-1 foreground :goal helpers and RPC lifecycle", () => {
 
     // Control op `get` does NOT attach term-context extension
     const getInv = parseGoalArgs(["--session", "abc123", "--", "status"]);
-    const getCmd = buildGoalOmpArgs(getInv, undefined, { [ENV_TERM_COMMANDS]: "echo hi" });
+    const getCmd = buildGoalOmpArgs(getInv, { [ENV_TERM_COMMANDS]: "echo hi" });
     expect(getCmd).not.toContain("-e");
     expect(getCmd).not.toContain("--config");
-
-    expect(buildGoalConfigYaml()).toContain("continuationModes:");
-    expect(buildGoalConfigYaml()).toContain("- rpc");
   });
 
   test("status, turn, and completion formatters display usage, remaining budget, and duration", () => {
@@ -169,6 +164,9 @@ describe("Phase-1 foreground :goal helpers and RPC lifecycle", () => {
     expect(pausedOut).toContain("12.5k / 50.0k tokens (25%)");
     expect(pausedOut).toContain("Remaining: 37.5k tokens");
     expect(pausedOut).toContain(":goal resume");
+    const activeBg = formatGoalStatus({ objective: "Build", status: "active" }, null, false, ":goal --bg");
+    expect(activeBg).toContain(":goal --bg pause");
+    expect(activeBg).toContain(":goal --bg drop");
 
     expect(formatGoalTurnBanner(2, { objective: "x", status: "active", tokensUsed: 8000, tokenBudget: 40000 }, false)).toContain(
       "Goal turn 2 · 8.0k / 40.0k tokens (20%)",
@@ -277,7 +275,7 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(stateContent).toContain("OMP_ZSH_SESSION_ID='01a2goal-0000-4000-8000-000000000001'");
     expect(stateContent).toContain("OMP_ZSH_MODEL='anthropic/claude-sonnet-4:high'");
 
-    // Verify mock saw the --config overlay with `rpc` and exact goal create payload, and temp config was cleaned up
+    // Verify the RPC overlay and exact goal create payload.
     const logs = readFileSync(logFile, "utf8")
       .trim()
       .split("\n")
@@ -285,8 +283,6 @@ for await (const chunk of Bun.stdin.stream()) {
     const boot = logs.find((l) => l.event === "boot")!;
     expect(boot.cfgContent).toContain("continuationModes:");
     expect(boot.cfgContent).toContain("- rpc");
-    const cfgIdx = boot.args.indexOf("--config");
-    expect(existsSync(boot.args[cfgIdx + 1])).toBe(false);
 
     const createReq = logs.find((l) => l.event === "req" && l.req.type === "goal" && l.req.op === "create")!;
     expect(createReq.req).toMatchObject({
