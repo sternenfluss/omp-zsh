@@ -192,6 +192,8 @@ _omp_zsh_print_help() {
   print -r -- $'\e[1;36momp-zsh inline commands\e[0m'
   local -a entries=(
     ": <prompt>"                      "Send prompt inline (requires a space after ':'; continues in this shell)"
+    ":orchestrate <task>"             "Request native delegation (requires task); :workflowz needs task and eval; :jevify needs eval"
+    ":ultrathink / :chillax <task>"   "Native effort keywords. Ambiguous mention? Alt-L makes it literal; backticks also work."
     ":1 <prompt>"                     "Oneshot in a new saved session without switching (':c' to resume; aliases: :once, :oneshot)"
     ":0 <prompt>"                     "Ephemeral oneshot with --no-session (nothing saved to disk; aliases: :tmp, :temp, :ephemeral)"
     ":ask [prompt]"                   "Read-only Q&A mode (bare :ask switches sticky agent; alias: :sage)"
@@ -999,34 +1001,59 @@ _omp_zsh_toggle_prev_session() {
 }
 
 _omp_zsh_run_oneshot_agent() {
-  local agent_cmd="$1"
-  local agent_prompt="$2"
-  local -a res_flags=(resolve "$agent_cmd" --cwd "$PWD" --format sh)
-  [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && res_flags+=(--has-model-override)
-  [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && res_flags+=(--has-tier-override)
-  [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && res_flags+=(--has-approval-override)
-  local resolved_out
-  resolved_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${res_flags[@]}" 2>/dev/null) || return 2
-  local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
-  local -a OMP_ZSH_RESOLVED_ARGS=()
-  eval "$resolved_out"
-  if [[ "$OMP_ZSH_RESOLVED_MODE" != (primary|all) ]]; then
-    return 2
-  fi
+  local agent_cmd="$1" agent_prompt="$2"
   if [[ -z "$agent_prompt" ]]; then
-    _omp_zsh_switch_agent_by_name "$OMP_ZSH_RESOLVED_AGENT"
+    # No fuzzy fallback for unknown commands or for empty magic aliases.
+    local resolved
+    if ! resolved=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" resolve --cwd "$PWD" --format sh -- "$agent_cmd"); then
+      if [[ "$agent_cmd" == (ultrathink|chillax|orchestrate|workflowz|jevify) ]]; then
+        _omp_zsh_err "Usage: :${agent_cmd} <prompt>"
+        return 1
+      fi
+      return 2
+    fi
+    [[ -n "$resolved" ]] || return 2
+    _omp_zsh_switch_agent_by_name "$agent_cmd"
     return $?
   fi
-  if [[ -n "$OMP_ZSH_RESOLVED_MODEL" ]]; then
-    local prev_model
-    prev_model=$(_omp_zsh_resolve_effective_model)
-    if [[ -n "$prev_model" && "$OMP_ZSH_RESOLVED_MODEL" != "$prev_model" ]]; then
-      [[ -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]] && OMP_ZSH_PLAN_RETURN_MODEL="$prev_model"
+  _omp_zsh_run_prompt --agent "$agent_cmd" -- "$agent_prompt"
+}
+
+# Compile the effective actor before applying plugin modifiers. Both session and
+# isolated turns use the same dynamically scoped prompt and extra_args arrays.
+_omp_zsh_prepare_turn() {
+  emulate -L zsh
+  local sticky="${OMP_ZSH_AGENT:-}"
+  (( no_agent )) && sticky=""
+  if [[ -z "$actor_cmd$sticky" && "$explicit_ulw" == 0 && "${OMP_ZSH_INTENT_GATE:-0}" != 1 && "$prompt" != *'@'*'#'[0-9Ll]* ]]; then
+    return 0
+  fi
+  local -a fields
+  local frame
+  frame=$(print -rn -- "$prompt" | OMP_ZSH_AGENT="$sticky" OMP_ZSH_INTENT_GATE="${OMP_ZSH_INTENT_GATE:-0}" \
+    OMP_ZSH_MAGIC_KEYWORDS="${OMP_ZSH_MAGIC_KEYWORDS:-smart}" _OMP_ZSH_CONFIRMED_PLUGIN="${_omp_confirmed_plugin:-0}" \
+    bun "${_OMP_ZSH_DIR}/src/next/prepare-turn.ts" "$actor_cmd" "$explicit_ulw" "${extra_args[@]}") || return 1
+  fields=("${(@0)frame}")
+  [[ "${fields[1]}" == turn && "${fields[-1]}" == end ]] || return 1
+  local agent_name="${fields[2]}" agent_model="${fields[3]}"
+  [[ -n "${fields[4]}" ]] && prompt="${fields[4]}"
+  if [[ "${fields[5]}" == ulw ]]; then
+    _omp_zsh_dim "Ultrawork mode active${fields[6]:+ (effort=${fields[6]})}"
+  elif [[ -n "${fields[6]}" ]]; then
+    _omp_zsh_dim "IntentGate: thinking effort bumped to ${fields[6]}"
+  fi
+  extra_args=("${(@)fields[7,-2]}")
+  if [[ -n "$agent_name" ]]; then
+    [[ -n "$actor_cmd" && "$actor_cmd" == "$agent_name" ]] && _omp_zsh_dim "Agent ${agent_name} (one-shot)…"
+    if [[ -n "$agent_model" && "$isolated" == 0 ]]; then
+      local previous=$(_omp_zsh_resolve_effective_model)
+      if [[ -n "$previous" && "$previous" != "$agent_model" && -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
+        OMP_ZSH_PLAN_RETURN_MODEL="$previous"
+      fi
+      keep_plan_return=1
     fi
   fi
-  local badge_str="${OMP_ZSH_RESOLVED_BADGE:+${OMP_ZSH_RESOLVED_BADGE} }"
-  _omp_zsh_dim "Agent ${badge_str}${OMP_ZSH_RESOLVED_AGENT} (one-shot)…"
-  _omp_zsh_run_prompt --no-agent --keep-plan-return -- "$agent_prompt" "${OMP_ZSH_RESOLVED_ARGS[@]}"
+  return 0
 }
 _omp_zsh_apply_session_state() {
   local state_file="$1"
@@ -1320,9 +1347,11 @@ _omp_zsh_run_plan() {
 }
 
 _omp_zsh_run_prompt() {
-  local skip_term_ctx=0 keep_plan_return=0 no_agent=0
+  local skip_term_ctx=0 keep_plan_return=0 no_agent=0 actor_cmd="" explicit_ulw=0 isolated=0
   while (( $# > 0 )); do
     case "$1" in
+      --ultrawork) explicit_ulw=ulw; shift ;;
+      --agent) actor_cmd="$2"; shift 2 ;;
       --no-term-context)
         skip_term_ctx=1
         shift
@@ -1349,79 +1378,9 @@ _omp_zsh_run_prompt() {
   local -a extra_args=("$@")
 
   [[ -z "$prompt" ]] && return 0
+  _omp_zsh_prepare_turn || return 1
   _omp_zsh_prune_stale_session || true
   _omp_zsh_git_capture_turn_snapshot || true
-  # Optional IntentGate (OMP_ZSH_INTENT_GATE=1) + OpenCode @path#start-end line-range expansion
-  local _ig_tmp_p="" _ig_tmp_s=""
-  if [[ "${OMP_ZSH_INTENT_GATE:-0}" == "1" || "$prompt" == *'@'*'#'[0-9Ll]* ]]; then
-    _ig_tmp_p=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-igp.XXXXXX" 2>/dev/null || echo "")
-    _ig_tmp_s=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-igs.XXXXXX" 2>/dev/null || echo "")
-    if [[ -n "$_ig_tmp_p" ]]; then
-      local -a _ig_flags=(evaluate --cwd "$PWD" --format sh --out-prompt-file "$_ig_tmp_p" --out-sys-file "$_ig_tmp_s")
-      [[ "${OMP_ZSH_INTENT_GATE:-0}" == "1" ]] && _ig_flags+=(--enabled)
-      [[ -n "${OMP_ZSH_MODEL_OVERRIDE:-}" ]] && _ig_flags+=(--has-effort)
-      local _ig_in_file
-      _ig_in_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-igi.XXXXXX" 2>/dev/null || echo "")
-      if [[ -n "$_ig_in_file" ]]; then
-        print -rn -- "$prompt" > "$_ig_in_file"
-        _ig_flags+=(--prompt-file "$_ig_in_file")
-        local _ig_out=""
-        if _ig_out=$(bun "${_OMP_ZSH_DIR}/src/next/intent-gate.ts" "${_ig_flags[@]}" 2>/dev/null); then
-          local _IG_ULTRAWORK=0 _IG_EFFORT="" _IG_REFS=0 _IG_HAS_SYS=0 _IG_KEYWORDS=""
-          eval "$_ig_out"
-          if (( _IG_REFS > 0 )) && [[ -s "$_ig_tmp_p" ]]; then
-            prompt="$(<"$_ig_tmp_p")"
-          fi
-          if (( _IG_HAS_SYS )) && [[ -s "$_ig_tmp_s" ]]; then
-            extra_args+=(--append-system-prompt "$(<"$_ig_tmp_s")")
-          fi
-          if [[ -n "$_IG_EFFORT" && -z "${OMP_ZSH_MODEL_OVERRIDE:-}" ]]; then
-            local _ig_cur_model
-            _ig_cur_model=$(_omp_zsh_resolve_effective_model)
-            if [[ -n "$_ig_cur_model" ]]; then
-              extra_args+=(--model "${_ig_cur_model%:*}:${_IG_EFFORT}")
-            fi
-          fi
-          if (( _IG_ULTRAWORK )); then
-            _omp_zsh_dim "IntentGate: ultrawork active${_IG_EFFORT:+ (effort=${_IG_EFFORT})}${_IG_REFS:+ · ${_IG_REFS} @range ref(s)}"
-          elif [[ -n "$_IG_EFFORT" ]]; then
-            _omp_zsh_dim "IntentGate: thinking effort bumped to ${_IG_EFFORT}"
-          fi
-        fi
-        rm -f "$_ig_in_file"
-      fi
-      rm -f "$_ig_tmp_p" "$_ig_tmp_s"
-    fi
-  fi
-
-  local -a agent_extra_args=()
-  if (( ! no_agent )) && [[ -n "${OMP_ZSH_AGENT:-}" && "$OMP_ZSH_AGENT" != "build" ]]; then
-    local has_exp_model=0 _aea
-    for _aea in "${extra_args[@]}"; do
-      [[ "$_aea" == "--model" ]] && has_exp_model=1
-    done
-    local -a ag_res_flags=(resolve "$OMP_ZSH_AGENT" --cwd "$PWD" --format sh)
-    if (( has_exp_model )) || [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
-      ag_res_flags+=(--has-model-override)
-    fi
-    [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ag_res_flags+=(--has-tier-override)
-    [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && ag_res_flags+=(--has-approval-override)
-    local ag_out
-    if ag_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${ag_res_flags[@]}" 2>/dev/null); then
-      local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
-      local -a OMP_ZSH_RESOLVED_ARGS=()
-      eval "$ag_out"
-      agent_extra_args=("${OMP_ZSH_RESOLVED_ARGS[@]}")
-      if [[ -n "$OMP_ZSH_RESOLVED_MODEL" ]]; then
-        local prev_m
-        prev_m=$(_omp_zsh_resolve_effective_model)
-        if [[ -n "$prev_m" && "$OMP_ZSH_RESOLVED_MODEL" != "$prev_m" && -z "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
-          OMP_ZSH_PLAN_RETURN_MODEL="$prev_m"
-        fi
-        keep_plan_return=1
-      fi
-    fi
-  fi
   local restored_plan_model=""
   if (( ! keep_plan_return )) && [[ -n "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
     local has_explicit_model=0 _ea
@@ -1453,9 +1412,6 @@ _omp_zsh_run_prompt() {
   for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
     [[ -n "$_omp_ed" ]] && runner_args+=(--add-dir "$_omp_ed")
   done
-  if (( ${#agent_extra_args[@]} > 0 )); then
-    runner_args+=("${agent_extra_args[@]}")
-  fi
   if (( ${#extra_args[@]} > 0 )); then
     runner_args+=("${extra_args[@]}")
   fi
@@ -1527,7 +1483,7 @@ _omp_zsh_run_prompt() {
 }
 
 _omp_zsh_run_oneshot() {
-  local ephemeral=0 no_agent=0
+  local ephemeral=0 no_agent=0 actor_cmd="" explicit_ulw=0 isolated=1
   while (( $# > 0 )); do
     case "$1" in
       --ephemeral|--no-session)
@@ -1552,29 +1508,8 @@ _omp_zsh_run_oneshot() {
   local -a extra_args=("$@")
 
   [[ -z "$prompt" ]] && return 0
+  _omp_zsh_prepare_turn || return 1
   _omp_zsh_git_capture_turn_snapshot || true
-
-  local -a agent_extra_args=()
-  if (( ! no_agent )) && [[ -n "${OMP_ZSH_AGENT:-}" && "$OMP_ZSH_AGENT" != "build" ]]; then
-    local has_exp_model=0 _aea
-    for _aea in "${extra_args[@]}"; do
-      [[ "$_aea" == "--model" ]] && has_exp_model=1
-    done
-    local -a ag_res_flags=(resolve "$OMP_ZSH_AGENT" --cwd "$PWD" --format sh)
-    if (( has_exp_model )) || [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
-      ag_res_flags+=(--has-model-override)
-    fi
-    [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ag_res_flags+=(--has-tier-override)
-    [[ -n "${OMP_ZSH_APPROVAL_MODE:-}" ]] && ag_res_flags+=(--has-approval-override)
-    local ag_out
-    if ag_out=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" "${ag_res_flags[@]}" 2>/dev/null); then
-      local OMP_ZSH_RESOLVED_AGENT="" OMP_ZSH_RESOLVED_MODE="" OMP_ZSH_RESOLVED_BADGE="" OMP_ZSH_RESOLVED_MODEL=""
-      local -a OMP_ZSH_RESOLVED_ARGS=()
-      eval "$ag_out"
-      agent_extra_args=("${OMP_ZSH_RESOLVED_ARGS[@]}")
-    fi
-  fi
-
   local oneshot_state=""
   local -a runner_args=()
   if (( ephemeral )); then
@@ -1593,9 +1528,6 @@ _omp_zsh_run_oneshot() {
   for _omp_ed in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
     [[ -n "$_omp_ed" ]] && runner_args+=(--add-dir "$_omp_ed")
   done
-  if (( ${#agent_extra_args[@]} > 0 )); then
-    runner_args+=("${agent_extra_args[@]}")
-  fi
   if (( ${#extra_args[@]} > 0 )); then
     runner_args+=("${extra_args[@]}")
   fi
@@ -2126,104 +2058,10 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      goal|'>')
-        _omp_zsh_prune_stale_session || true
-        local -a parsed_goal=()
-        [[ -n "$arg" ]] && parsed_goal=("${(Q)${(z)arg}[@]}")
-        # Check for Next orchestration flags (--bg, --loop, --promise, --verify-gate, --max)
-        local _g_bg=0 _g_loop=0 _gtok
-        local -a _g_pass=()
-        for _gtok in "${parsed_goal[@]}"; do
-          case "$_gtok" in
-            --bg|--background) _g_bg=1 ;;
-            --loop|--verify-gate|--verify|--promise|--promise=*|--completion-promise|--completion-promise=*|--max|--max-iterations|--max-iterations=*|--qa|--check)
-              _g_loop=1
-              _g_pass+=("$_gtok")
-              ;;
-            *) _g_pass+=("$_gtok") ;;
-          esac
-        done
-        if (( _g_loop )); then
-          local -a _rl_args=()
-          for _gtok in "${_g_pass[@]}"; do
-            [[ "$_gtok" != "--loop" ]] && _rl_args+=("$_gtok")
-          done
-          if (( _g_bg )); then
-            local -a _bg_flags=(--shell-pid "$$" --cwd "$PWD")
-            [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _bg_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-            bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" orch-start "${_bg_flags[@]}" -- ralph "${_rl_args[@]}"
-            return $?
-          fi
-          state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-          local -a _orch_flags=(ralph --cwd "$PWD" --state-file "$state_file")
-          [[ -n "$OMP_ZSH_SESSION_ID" ]] && _orch_flags+=(--session "$OMP_ZSH_SESSION_ID")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _orch_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_orch_flags[@]}" -- "${_rl_args[@]}"
-          rc=$?
-          if [[ -s "$state_file" ]]; then
-            source "$state_file"
-            export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-            _omp_zsh_daemon_sync_session_if_running
-          fi
-          rm -f "$state_file"
-          return $rc
-        fi
-        if (( _g_bg )); then
-          local -a _gb_flags=(--shell-pid "$$" --cwd "$PWD")
-          [[ -n "$OMP_ZSH_SESSION_ID" ]] && _gb_flags+=(--session "$OMP_ZSH_SESSION_ID")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _gb_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" goal-bg "${_gb_flags[@]}" -- "${_g_pass[@]}"
-          return $?
-        fi
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a goal_args=(--state-file "$state_file")
-        [[ -n "$OMP_ZSH_SESSION_ID" ]] && goal_args+=(--session "$OMP_ZSH_SESSION_ID")
-        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && goal_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && goal_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
-        local _omp_ged
-        for _omp_ged in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
-          [[ -n "$_omp_ged" ]] && goal_args+=(--add-dir "$_omp_ged")
-        done
-        if (( ${#parsed_goal[@]} > 0 )); then
-          goal_args+=(-- "${parsed_goal[@]}")
-        fi
-        local goal_first="${parsed_goal[1]:l}"
-        local goal_is_control=0
-        case "$goal_first" in
-          ""|status|get|show|pause|drop|clear|cancel|help|-h|--help)
-            goal_is_control=1
-            ;;
-        esac
-        (( ! goal_is_control )) && _omp_zsh_git_capture_turn_snapshot || true
-        local goal_ack_file=""
-        if (( ! goal_is_control )) && _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
-          goal_ack_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ack.XXXXXX") || goal_ack_file=""
-          local -x _OMP_ZSH_TERM_SEQS="$_OMP_ZSH_DELTA_SEQS"
-          local -x _OMP_ZSH_TERM_COMMANDS="$_OMP_ZSH_DELTA_COMMANDS"
-          local -x _OMP_ZSH_TERM_EXIT_CODES="$_OMP_ZSH_DELTA_EXIT_CODES"
-          local -x _OMP_ZSH_TERM_CWDS="$_OMP_ZSH_DELTA_CWDS"
-          local -x _OMP_ZSH_TERM_ROOTS="$_OMP_ZSH_DELTA_ROOTS"
-          local -x _OMP_ZSH_TERM_TIMESTAMPS="$_OMP_ZSH_DELTA_TIMESTAMPS"
-          local -x _OMP_ZSH_TERM_CURRENT_CWD="$_OMP_ZSH_DELTA_CWD"
-          local -x _OMP_ZSH_TERM_CURRENT_ROOT="$_OMP_ZSH_DELTA_ROOT"
-          local -x _OMP_ZSH_TERM_ACK_FILE="$goal_ack_file"
-          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
-          rc=$?
-        else
-          _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/goal.ts" "${goal_args[@]}"
-          rc=$?
-        fi
-        if [[ -s "$state_file" ]]; then
-          source "$state_file"
-          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-          _omp_zsh_daemon_sync_session_if_running
-        fi
-        if [[ -n "$goal_ack_file" ]]; then
-          _omp_zsh_term_apply_ack "$goal_ack_file" "$OMP_ZSH_SESSION_ID"
-          rm -f "$goal_ack_file"
-        fi
-        rm -f "$state_file"
-        return $rc
+      goal|'>'|ralph|loop|boulder|bd|ulw-plan|uplan|ulw-execute|uexec|start-work|verify|vg)
+        (( $+functions[_omp_zsh_workflow] )) || source "${_OMP_ZSH_DIR}/src/next/workflow.zsh" || return 1
+        _omp_zsh_workflow "$cmd" "$arg"
+        return $?
         ;;
       clear)
         _omp_zsh_prune_stale_session || true
@@ -2733,33 +2571,10 @@ _omp_zsh_dispatch() {
         ;;
       plan|p)
         local plan_first="${arg%%[[:space:]]*}"
-        local plan_rest="${arg#"$plan_first"}"
-        plan_rest="${plan_rest#"${plan_rest%%[![:space:]]*}"}"
         case "${plan_first:l}" in
-          show|edit|list|ls|save|approve|review)
-            local _pw_sub="${plan_first:l}"
-            [[ "$_pw_sub" == "ls" ]] && _pw_sub="list"
-            local -a _pw_parts=()
-            [[ -n "$plan_rest" ]] && _pw_parts=("${(Q)${(z)plan_rest}[@]}")
-            bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" "$_pw_sub" \
-              --cwd "$PWD" \
-              --session "${OMP_ZSH_SESSION_ID:-}" \
-              --session-file "${OMP_ZSH_SESSION_FILE:-}" \
-              -- "${_pw_parts[@]}"
-            return $?
-            ;;
-          deep)
-            local -a _pw_parts=()
-            [[ -n "$plan_rest" ]] && _pw_parts=("${(Q)${(z)plan_rest}[@]}")
-            bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" ulw-plan \
-              --cwd "$PWD" \
-              --session "${OMP_ZSH_SESSION_ID:-}" \
-              --session-file "${OMP_ZSH_SESSION_FILE:-}" \
-              -- "${_pw_parts[@]}"
-            return $?
-            ;;
-          execute|exec)
-            _omp_zsh_dispatch "ulw-execute${plan_rest:+ ${plan_rest}}"
+          show|edit|list|ls|save|approve|review|deep|execute|exec)
+            (( $+functions[_omp_zsh_workflow] )) || source "${_OMP_ZSH_DIR}/src/next/workflow.zsh" || return 1
+            _omp_zsh_workflow "$cmd" "$arg"
             return $?
             ;;
         esac
@@ -3413,139 +3228,8 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "Usage: :ulw <task> (alias: :ultrawork)"
           return 1
         fi
-        local _ulw_tmp_p _ulw_tmp_s _ulw_in_f
-        _ulw_tmp_p=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ulwp.XXXXXX") || return 1
-        _ulw_tmp_s=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ulws.XXXXXX") || { rm -f "$_ulw_tmp_p"; return 1; }
-        _ulw_in_f=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-ulwi.XXXXXX") || { rm -f "$_ulw_tmp_p" "$_ulw_tmp_s"; return 1; }
-        print -rn -- "$arg" > "$_ulw_in_f"
-        local -a _ulw_flags=(evaluate --cwd "$PWD" --ultrawork --format sh --prompt-file "$_ulw_in_f" --out-prompt-file "$_ulw_tmp_p" --out-sys-file "$_ulw_tmp_s")
-        [[ -n "${OMP_ZSH_MODEL_OVERRIDE:-}" ]] && _ulw_flags+=(--has-effort)
-        local _ulw_out=""
-        _ulw_out=$(bun "${_OMP_ZSH_DIR}/src/next/intent-gate.ts" "${_ulw_flags[@]}" 2>/dev/null) || true
-        local _IG_ULTRAWORK=1 _IG_EFFORT="" _IG_REFS=0 _IG_HAS_SYS=0 _IG_KEYWORDS=""
-        [[ -n "$_ulw_out" ]] && eval "$_ulw_out"
-        local _ulw_prompt="$arg"
-        [[ -s "$_ulw_tmp_p" ]] && _ulw_prompt="$(<"$_ulw_tmp_p")"
-        local -a _ulw_extra=()
-        [[ -s "$_ulw_tmp_s" ]] && _ulw_extra+=(--append-system-prompt "$(<"$_ulw_tmp_s")")
-        if [[ -n "$_IG_EFFORT" && -z "${OMP_ZSH_MODEL_OVERRIDE:-}" ]]; then
-          local _ulw_cur_m
-          _ulw_cur_m=$(_omp_zsh_resolve_effective_model)
-          [[ -n "$_ulw_cur_m" ]] && _ulw_extra+=(--model "${_ulw_cur_m%:*}:${_IG_EFFORT}")
-        fi
-        rm -f "$_ulw_tmp_p" "$_ulw_tmp_s" "$_ulw_in_f"
-        _omp_zsh_dim "Ultrawork mode active${_IG_EFFORT:+ (effort=${_IG_EFFORT})}…"
         local -x OMP_ZSH_ORCH=1
-        _omp_zsh_run_prompt -- "$_ulw_prompt" "${_ulw_extra[@]}"
-        return $?
-        ;;
-      ulw-plan|uplan)
-        local -a _up_parts=()
-        [[ -n "$arg" ]] && _up_parts=("${(Q)${(z)arg}[@]}")
-        if (( ${#_up_parts[@]} == 0 )); then
-          _omp_zsh_err "Usage: :ulw-plan [--slug <name>] [-m <model>] [--fast] [--no-review] <topic>"
-          return 1
-        fi
-        bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" ulw-plan \
-          --cwd "$PWD" \
-          --session "${OMP_ZSH_SESSION_ID:-}" \
-          --session-file "${OMP_ZSH_SESSION_FILE:-}" \
-          -- "${_up_parts[@]}"
-        return $?
-        ;;
-      ulw-execute|uexec|start-work)
-        _omp_zsh_prune_stale_session || true
-        local -a _ue_parts=() _ue_pass=()
-        [[ -n "$arg" ]] && _ue_parts=("${(Q)${(z)arg}[@]}")
-        local _ue_bg=0 _utok
-        for _utok in "${_ue_parts[@]}"; do
-          if [[ "$_utok" == (--bg|--background) ]]; then
-            _ue_bg=1
-          else
-            _ue_pass+=("$_utok")
-          fi
-        done
-        if (( _ue_bg )); then
-          local -a _bg_flags=(--shell-pid "$$" --cwd "$PWD")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _bg_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" orch-start "${_bg_flags[@]}" -- ulw-execute "${_ue_pass[@]}"
-          return $?
-        fi
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a _ue_flags=(execute --cwd "$PWD" --state-file "$state_file")
-        [[ -n "$OMP_ZSH_SESSION_ID" ]] && _ue_flags+=(--session "$OMP_ZSH_SESSION_ID")
-        [[ -n "$OMP_ZSH_SESSION_FILE" ]] && _ue_flags+=(--session-file "$OMP_ZSH_SESSION_FILE")
-        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _ue_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_ue_flags[@]}" -- "${_ue_pass[@]}"
-        rc=$?
-        if [[ -s "$state_file" ]]; then
-          source "$state_file"
-          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-          _omp_zsh_daemon_sync_session_if_running
-        fi
-        rm -f "$state_file"
-        return $rc
-        ;;
-      ralph|loop)
-        _omp_zsh_prune_stale_session || true
-        local -a _rp_parts=() _rp_pass=()
-        [[ -n "$arg" ]] && _rp_parts=("${(Q)${(z)arg}[@]}")
-        local _rp_bg=0 _rtok
-        for _rtok in "${_rp_parts[@]}"; do
-          if [[ "$_rtok" == (--bg|--background) ]]; then
-            _rp_bg=1
-          else
-            _rp_pass+=("$_rtok")
-          fi
-        done
-        if (( ${#_rp_pass[@]} == 0 )); then
-          _omp_zsh_err "Usage: :ralph [--promise <TEXT>] [--max <N>] [--verify-gate] [--qa] [--check <cmd>] [--bg] <task>"
-          return 1
-        fi
-        if (( _rp_bg )); then
-          local -a _bg_flags=(--shell-pid "$$" --cwd "$PWD")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _bg_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" orch-start "${_bg_flags[@]}" -- ralph "${_rp_pass[@]}"
-          return $?
-        fi
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a _rp_flags=(ralph --cwd "$PWD" --state-file "$state_file")
-        [[ -n "$OMP_ZSH_SESSION_ID" ]] && _rp_flags+=(--session "$OMP_ZSH_SESSION_ID")
-        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _rp_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_rp_flags[@]}" -- "${_rp_pass[@]}"
-        rc=$?
-        if [[ -s "$state_file" ]]; then
-          source "$state_file"
-          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-          _omp_zsh_daemon_sync_session_if_running
-        fi
-        rm -f "$state_file"
-        return $rc
-        ;;
-      boulder|bd)
-        local -a _bd_parts=()
-        [[ -n "$arg" ]] && _bd_parts=("${(Q)${(z)arg}[@]}")
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a _bd_flags=(boulder --cwd "$PWD" --state-file "$state_file")
-        [[ -n "$OMP_ZSH_SESSION_ID" ]] && _bd_flags+=(--session "$OMP_ZSH_SESSION_ID")
-        [[ -n "$OMP_ZSH_SESSION_FILE" ]] && _bd_flags+=(--session-file "$OMP_ZSH_SESSION_FILE")
-        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _bd_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/next/orchestrator.ts" "${_bd_flags[@]}" -- "${_bd_parts[@]}"
-        rc=$?
-        if [[ -s "$state_file" ]]; then
-          source "$state_file"
-          export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-          _omp_zsh_daemon_sync_session_if_running
-        fi
-        rm -f "$state_file"
-        return $rc
-        ;;
-      verify|vg)
-        local -a _vg_parts=()
-        [[ -n "$arg" ]] && _vg_parts=("${(Q)${(z)arg}[@]}")
-        local -a _vg_flags=(--cwd "$PWD")
-        [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && _vg_flags+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-        bun "${_OMP_ZSH_DIR}/src/next/verify-gate.ts" "${_vg_flags[@]}" -- "${_vg_parts[@]}"
+        _omp_zsh_run_prompt --ultrawork -- "$arg"
         return $?
         ;;
       ops)
@@ -3734,8 +3418,9 @@ _omp_zsh_exec_pending() {
     RPROMPT="$_OMP_ZSH_SAVED_RPROMPT"
     _OMP_ZSH_HIDE_PROMPT=0
   fi
-  local raw="$_OMP_ZSH_PENDING_RAW"
+  local raw="$_OMP_ZSH_PENDING_RAW" _omp_confirmed_plugin="$_OMP_ZSH_GUARD_PLUGIN"
   _OMP_ZSH_PENDING_RAW=""
+  _OMP_ZSH_GUARD_PLUGIN=0
   [[ -z "$raw" ]] && return 0
   local _omp_osc=0
   _omp_zsh_osc133_enabled && _omp_osc=1
@@ -3924,6 +3609,8 @@ _omp_zsh_pipe_dispatch() {
   fi
 }
 
+source "${_OMP_ZSH_DIR}/src/next/intent-editor.zsh"
+
 _omp_zsh_accept_line() {
   if [[ "$CONTEXT" == start && "$BUFFER" == :* ]]; then
     local raw="$BUFFER"
@@ -3938,10 +3625,11 @@ _omp_zsh_accept_line() {
     fi
     local trimmed="${body#"${body%%[![:space:]]*}"}"
     if [[ -n "$trimmed" ]]; then
-      # Save the compact `: ...` line to history instead of the synthetic runner command
-      print -s -- "$raw" 2>/dev/null
       local REPLY=""
       _omp_zsh_expand_paste_markers "$raw"
+      _omp_zsh_guard_accept "$REPLY" || return 0
+      # Save the compact line once, only after the complete draft was accepted.
+      print -s -- "$raw" 2>/dev/null
       # Commit `: ...` visually, exit ZLE, and execute as a real command so `$?` and Starship update accurately
       _OMP_ZSH_PENDING_RAW="$REPLY"
       _OMP_ZSH_SAVED_PROMPT="$PROMPT"
@@ -4091,6 +3779,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'status\tInteractive fzf Extension Control Center overview (aliases: :extensions, :ex)'
   print -r -- $'extensions\tInteractive fzf Extension Control Center overview (aliases: :status, :ex)'
   print -r -- $'help\tShow omp-zsh inline commands help (alias: :h)'
+  bun "${_OMP_ZSH_DIR}/src/next/intent-review.ts" aliases 2>/dev/null
   # Append dynamic primary/all agents (excluding built-in commands already listed above)
   local ag_line ag_name
   while IFS= read -r ag_line; do
@@ -4174,6 +3863,20 @@ _omp_zsh_complete_widget() {
       return 0
     fi
   else
+    # Ask the same grammar that will parse the selected option on submission.
+    if [[ "$LBUFFER" == *[[:space:]]-* && "$LBUFFER" != *' -- '* ]] && (( $+commands[fzf] )); then
+      local -a _wf_words=("${(@z)_omp_lb_body}")
+      local _wf_opts _wf_choice _wf_token="${LBUFFER##*[[:space:]]}"
+      if [[ "${_wf_words[1]}" == (goal|'>'|loop|ralph|plan|p|ulw-plan|uplan|ulw-execute|uexec|start-work|boulder|bd|verify|vg) ]]; then
+        _wf_opts=$(bun "${_OMP_ZSH_DIR}/src/next/workflow-options.ts" complete "${_wf_words[1]}" "${_wf_words[2]:-}") || return 1
+        if [[ -n "$_wf_opts" ]]; then
+          _wf_choice=$(print -r -- "$_wf_opts" | fzf --delimiter=$'\t' --layout=reverse --height=45% --query="$_wf_token" --select-1 --exit-0)
+          [[ -n "$_wf_choice" ]] && LBUFFER="${LBUFFER%"$_wf_token"}${_wf_choice%%$'\t'*} "
+          zle reset-prompt
+          return 0
+        fi
+      fi
+    fi
     # Case 2: `@file` completion after whitespace or directly after a symbol shortcut (`:+@file`)
     local word
     if [[ "$LBUFFER" == *[[:space:]]* ]]; then
@@ -4546,6 +4249,7 @@ _omp_zsh_bind_widgets() {
     fi
   fi
   zle -N accept-line _omp_zsh_accept_line
+  _omp_zsh_intent_bind
   zle -N _omp_zsh_complete_widget
   zle -N _omp_zsh_cycle_agent_widget
   zle -N _omp_zsh_paste_image_widget
@@ -4776,6 +4480,15 @@ _omp_zsh_highlight_paint() {
       cmd="${buf[2,i-1]}"
       norm_cmd="$cmd"
       case "$norm_cmd" in
+        ultrathink|chillax|orchestrate|workflowz|jevify)
+          if (( ${_OMP_ZSH_AGENT_NAMES[(Ie)$norm_cmd]} )); then
+            _omp_zsh_hl_add 1 $(( i - 1 )) omp-agent
+          else
+            _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
+          fi
+          _omp_zsh_hl_prompt_body "$buf" $i
+          return
+          ;;
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;

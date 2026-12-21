@@ -50,6 +50,8 @@ import {
 } from "./protocol.ts";
 import { summarizeToolArgs } from "./state.ts";
 import { stopAllOrchestration } from "../next/orch-state.ts";
+import { parseWorkflowOptions } from "../next/workflow-options.ts";
+import { formatGoalHelp, formatGoalStatus, normalizeGoalRecord } from "../goal.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -1658,8 +1660,14 @@ async function cmdSubmit(argv: string[]): Promise<number> {
     const snap = snapRes.ok ? (snapRes.data?.snapshot as DaemonSnapshot | undefined) : undefined;
     const { message, images } = extractPromptImages(prompt, spawnOpts.cwd);
 
-    // If a turn is already running (e.g. detached with Alt-B or split mode), `: <msg>` auto-steers!
+    // Steer carries only text and images. Never discard launch-time restrictions.
     if (snap && snap.status === "running") {
+      if (spawnOpts.tools || spawnOpts.skills || spawnOpts.systemPrompt || spawnOpts.appendSystemPrompt ||
+          spawnOpts.approvalMode || spawnOpts.prewalk || spawnOpts.planYolo || spawnOpts.advisor ||
+          spawnOpts.thinking || (spawnOpts.sessionId && spawnOpts.sessionId !== snap.sessionId)) {
+        process.stderr.write("Cannot change the actor or launch options by steering a running turn. Wait for it to finish or use :0 for a separate session.\n");
+        return 1;
+      }
       const steerRes = await conn.request({
         type: "steer",
         message,
@@ -2223,126 +2231,82 @@ async function main(): Promise<number> {
     }
   }
 
-  if (subcmd === "goal-bg") {
+  if (subcmd === "goal-bg" || subcmd === "orch-start") {
     const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
-    const { parseGoalArgs, formatGoalHelp, formatGoalStatus, normalizeGoalRecord } = await import("../goal.ts");
-    const { op, objective, tokenBudget, error } = parseGoalArgs(["--", ...rest]);
+    const parsed = subcmd === "goal-bg"
+      ? parseWorkflowOptions("goal", rest)
+      : parseWorkflowOptions(rest[0] || "", rest.slice(1));
+    const { kind, objective, goalOp: op, tokenBudget, planSlug } = parsed;
+    const model = parsed.model ?? (typeof flags.model === "string" ? flags.model : undefined);
     if (op === "help") {
       process.stdout.write(formatGoalHelp(Boolean(process.stdout.isTTY)));
       return 0;
     }
-    if (op === "error") {
-      process.stderr.write(`${error}\n`);
-      return 1;
+    if (kind !== "ralph" && kind !== "ulw-execute" && !(subcmd === "goal-bg" && op)) {
+      throw new Error("Usage: orch-start -- <ralph|ulw-execute> [options]");
     }
     const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
     const conn = await DaemonConnection.connect(sock);
     try {
-      const res = await conn.request({
-        type: "goal",
-        op,
-        objective,
-        tokenBudget,
-        spawn: {
-          cwd,
-          sessionId: typeof flags.session === "string" ? flags.session : undefined,
-          model: typeof flags.model === "string" ? flags.model : undefined,
-          scrollbackEnv: collectScrollbackEnv(),
-        },
-      });
-      if (!res.ok) {
-        process.stderr.write(`${RED}${res.error}${RESET}\n`);
-        return 1;
+      if (op) {
+        const res = await conn.request({
+          type: "goal",
+          op,
+          objective,
+          tokenBudget,
+          spawn: {
+            cwd,
+            sessionId: typeof flags.session === "string" ? flags.session : undefined,
+            serviceTier: typeof flags.serviceTier === "string" ? flags.serviceTier : undefined,
+            model,
+            scrollbackEnv: collectScrollbackEnv(),
+          },
+        });
+        if (!res.ok) {
+          process.stderr.write(`${RED}${res.error}${RESET}\n`);
+          return 1;
+        }
+        if (flags.json || parsed.jsonOut) {
+          process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
+        } else if (op === "get" || op === "pause") {
+          process.stdout.write(formatGoalStatus(normalizeGoalRecord(res.data?.goal), null, Boolean(process.stdout.isTTY), ":goal --bg"));
+        } else if (op === "drop") {
+          process.stdout.write("Goal dropped.\n");
+        } else {
+          process.stderr.write(
+            `${CYAN}◎ Goal '${op}' dispatched in background${RESET}${objective ? `: ${objective}` : ""} (':watch' to stream, ':goal --bg pause' to pause)\n`,
+          );
+        }
+        return 0;
       }
-      if (flags.json) {
-        process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
-      } else if (op === "get" || op === "pause") {
-        process.stdout.write(formatGoalStatus(normalizeGoalRecord(res.data?.goal), null, Boolean(process.stdout.isTTY), ":goal --bg"));
-      } else if (op === "drop") {
-        process.stdout.write("Goal dropped.\n");
-      } else {
-        process.stderr.write(
-          `${CYAN}◎ Goal '${op}' dispatched in background${RESET}${objective ? `: ${objective}` : ""} (':watch' to stream, ':goal --bg pause' to pause)\n`,
-        );
-      }
-      return 0;
-    } finally {
-      conn.close();
-    }
-  }
-
-  if (subcmd === "orch-start") {
-    const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
-    const kind = (rest[0] === "ulw-execute" ? "ulw-execute" : "ralph") as "ralph" | "ulw-execute";
-    let planSlug: string | undefined;
-    let completionPromise: string | undefined;
-    let maxIterations: number | undefined;
-    let verifyGate: boolean | undefined;
-    let includeQa = false;
-    let worktreePath: string | boolean | undefined;
-    let makePr = false;
-    let ship = false;
-    const checkCommands: string[] = [];
-    const pos: string[] = [];
-    for (let i = 1; i < rest.length; i++) {
-      const tok = rest[i]!;
-      if ((tok === "--promise" || tok === "--completion-promise") && i + 1 < rest.length) {
-        completionPromise = rest[++i]!;
-      } else if (tok.startsWith("--promise=")) {
-        completionPromise = tok.slice("--promise=".length);
-      } else if (tok.startsWith("--completion-promise=")) {
-        completionPromise = tok.slice("--completion-promise=".length);
-      } else if ((tok === "--max" || tok === "--max-iterations") && i + 1 < rest.length) {
-        maxIterations = Number.parseInt(rest[++i]!, 10) || undefined;
-      } else if (tok === "--verify-gate" || tok === "--verify") {
-        verifyGate = true;
-      } else if (tok === "--no-verify-gate" || tok === "--no-verify") {
-        verifyGate = false;
-      } else if (tok === "--qa") {
-        includeQa = true;
-      } else if ((tok === "--check" || tok === "-c") && i + 1 < rest.length) {
-        checkCommands.push(rest[++i]!);
-      } else if (tok === "--worktree") {
-        const next = rest[i + 1];
-        worktreePath = next && !next.startsWith("-") ? rest[++i]! : true;
-      } else if (tok === "--make-pr") {
-        makePr = true;
-      } else if (tok === "--ship") {
-        ship = true;
-        makePr = true;
-      } else {
-        pos.push(tok);
-      }
-    }
-    const objective = kind === "ralph" ? pos.join(" ").trim() : undefined;
-    if (kind === "ulw-execute" && pos[0]) planSlug = pos[0];
-    const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
-    const conn = await DaemonConnection.connect(sock);
-    try {
       const res = await conn.request({
         type: "orch_start",
-        kind,
+        kind: kind === "ralph" ? "ralph" : "ulw-execute",
         objective,
         planSlug,
-        completionPromise,
-        maxIterations,
-        verifyGate,
-        includeQa,
-        checkCommands: checkCommands.length > 0 ? checkCommands : undefined,
-        worktreePath,
-        makePr: makePr || undefined,
-        ship: ship || undefined,
-        model: typeof flags.model === "string" ? flags.model : undefined,
+        completionPromise: parsed.completionPromise,
+        maxIterations: parsed.maxIterations,
+        verifyGate: parsed.verifyGate,
+        includeQa: parsed.includeQa,
+        checkCommands: parsed.checkCommands.length ? parsed.checkCommands : undefined,
+        worktreePath: parsed.worktreePath,
+        makePr: parsed.makePr,
+        ship: parsed.ship,
+        model,
         cwd,
       });
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
         return 1;
       }
-      const label = kind === "ulw-execute" ? `🪨 boulder '${planSlug || "active"}'` : `♾ ralph`;
-      process.stderr.write(
-        `${CYAN}${label} started in background${RESET} — inspect with ':boulder status', ':ops', or halt with ':stop'\n`,
-      );
+      if (flags.json || parsed.jsonOut) {
+        process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
+      } else {
+        const label = kind === "ulw-execute" ? `🪨 boulder '${planSlug || "active"}'` : `♾ ralph`;
+        process.stderr.write(
+          `${CYAN}${label} started in background${RESET} — inspect with ':boulder status', ':ops', or halt with ':stop'\n`,
+        );
+      }
       return 0;
     } finally {
       conn.close();

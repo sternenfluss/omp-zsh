@@ -829,10 +829,16 @@ export function findAgentByName(
 ): AgentEntry | undefined {
   const needle = nameOrAlias.trim().toLowerCase();
   if (!needle) return undefined;
-  return (
-    agents.find((a) => a.name === needle) ??
-    agents.find((a) => a.aliases?.includes(needle))
-  );
+  // Exact names reserve their slots, even when disabled or subagent-only.
+  const named = agents.find((a) => a.name === needle);
+  if (named) return named;
+  const sources: AgentSource[] = ["project", "user", "plugin", "bundled", "builtin"];
+  let best: AgentEntry | undefined;
+  for (const agent of agents) {
+    if (!agent.aliases?.includes(needle)) continue;
+    if (!best || sources.indexOf(agent.source) < sources.indexOf(best.source)) best = agent;
+  }
+  return best;
 }
 
 export function isPrimaryCapable(agent: Pick<AgentProfile, "mode">): boolean {
@@ -1676,6 +1682,10 @@ function cmdResolve(
   const agents = discoverAgents(cwd);
   const agent = findAgentByName(agents, name);
   if (!agent) return 1;
+  if (agent.disabled || !isPrimaryCapable(agent)) {
+    process.stderr.write(`Agent '${agent.name}' is ${agent.disabled ? "disabled" : "subagent-only"}.\n`);
+    return 2;
+  }
   const compiled = compileAgentRunnerArgs(agent, { ...opts, cwd });
   if (opts.format === "json") {
     process.stdout.write(`${JSON.stringify({ agent, compiled })}\n`);
@@ -1732,7 +1742,11 @@ function cmdSwitch(
   if (trimmed === "-") {
     const targetName = prev.trim() || "build";
     const target = findAgentByName(agents, targetName);
-    const resolvedName = target ? target.name : "build";
+    if (!target || target.disabled || !isPrimaryCapable(target)) {
+      process.stderr.write(`Previous agent '${targetName}' is no longer available.\n`);
+      return 1;
+    }
+    const resolvedName = target.name;
     const cur = active.trim();
     writeAgentStateFile(stateFile, {
       OMP_ZSH_AGENT_ACTION: "switch",
@@ -1745,7 +1759,11 @@ function cmdSwitch(
   }
 
   if (trimmed) {
-    const exact = findAgentByName(primaryAgents, trimmed);
+    const exact = findAgentByName(agents, trimmed);
+    if (exact && (exact.disabled || !isPrimaryCapable(exact))) {
+      process.stderr.write(`Agent '${exact.name}' is ${exact.disabled ? "disabled" : "subagent-only"}.\n`);
+      return 1;
+    }
     if (exact) {
       writeAgentStateFile(stateFile, {
         OMP_ZSH_AGENT_ACTION: "switch",

@@ -21,7 +21,8 @@ import {
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
-import { readPlan, stopAllOrchestration } from "../next/orch-state.ts";
+import { readBoulderState, readPlan, stopAllOrchestration } from "../next/orch-state.ts";
+import { resolveLoopGate } from "../next/workflow-options.ts";
 import { runBoulderExecute, runRalphLoop } from "../next/orchestrator.ts";
 import {
   computeSpawnSignature,
@@ -1060,6 +1061,18 @@ export class OmpZshDaemon {
             return;
           }
           const orchCwd = req.cwd || this.state.getSnapshot().cwd;
+          const verifyGate = resolveLoopGate(req.kind, req);
+          let planSlug = req.planSlug;
+          if (req.kind === "ulw-execute") {
+            planSlug ??= readBoulderState(orchCwd)?.activePlan;
+            if (!planSlug || !readPlan(orchCwd, planSlug)) {
+              replyErr(planSlug ? `Plan '${planSlug}' not found.` : "No active boulder plan.", "not_found");
+              return;
+            }
+          } else if (!req.objective?.trim()) {
+            replyErr("Ralph requires an objective.", "invalid_request");
+            return;
+          }
           const controller = new AbortController();
           this.activeOrchAbort = controller;
 
@@ -1067,10 +1080,10 @@ export class OmpZshDaemon {
             kind: req.kind,
             id: `${req.kind}-${Date.now().toString(36)}`,
             status: "running",
-            objective: req.objective || req.planSlug || req.kind,
+            objective: req.objective || planSlug || req.kind,
             iteration: 0,
             maxIterations: req.maxIterations ?? 5,
-            planSlug: req.planSlug,
+            planSlug,
           };
           this.state.setOrchestration(initial);
           this.writeStatusFile();
@@ -1109,10 +1122,10 @@ export class OmpZshDaemon {
               if (req.kind === "ralph") {
                 const res = await runRalphLoop({
                   cwd: orchCwd,
-                  objective: req.objective || "Complete objective",
+                  objective: req.objective!,
                   completionPromise: req.completionPromise,
                   maxIterations: req.maxIterations,
-                  verifyGate: req.verifyGate,
+                  verifyGate,
                   includeQa: req.includeQa,
                   checkCommands: req.checkCommands,
                   model: req.model,
@@ -1127,9 +1140,9 @@ export class OmpZshDaemon {
               } else {
                 const res = await runBoulderExecute({
                   cwd: orchCwd,
-                  planSlug: req.planSlug,
+                  planSlug,
                   worktreePath: req.worktreePath,
-                  verifyGate: req.verifyGate,
+                  verifyGate,
                   includeQa: req.includeQa,
                   checkCommands: req.checkCommands,
                   makePr: req.makePr,

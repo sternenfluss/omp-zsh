@@ -104,6 +104,28 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 
 ## 3. Daily Usage & Keybindings
 
+### Intent preview and guarded Enter
+
+`smart` mode treats a leading run of lowercase magic words in `: <prompt>` as intentional. `: orchestrate the change` sends on Enter. `: How does Kubernetes orchestrate workloads?` pauses before submission. Press **Enter again** to send as written or **Alt-L** to wrap the ambiguous words in backticks and keep editing. Editing cancels confirmation. Neither the first Enter nor a queued newline grants permission. The guard checks the expanded contents of collapsed text pastes before saving the compact draft to history.
+
+- `:ultrathink <task>`, `:chillax <task>`, `:orchestrate <task>`, `:workflowz <task>` and `:jevify <task>` send an ordinary native keyword prompt. Agent names and aliases retain precedence. If a named agent is disabled or subagent-only, its name stays reserved.
+- Set `OMP_ZSH_MAGIC_KEYWORDS=explicit` to require an alias. When the command slot is taken (e.g. `:ulw orchestrate …`), **Alt-K** authorizes one named native word, then Enter reviews the draft again. `native` skips ambiguity confirmation. None of these settings disables omp's own matcher. For a literal mention use `` `orchestrate` ``.
+- `OMP_ZSH_INTENT_GATE=1` separately enables plugin modifiers (`ulw`, `ultrawork`, `think hard`, `deep think`, `megathink`). `:ulw` is always explicit. A read-only profile cannot be upgraded to an execution agent. Native effort words stay with omp; a plugin hint never replaces a selected model or pinned effort.
+- `OMP_ZSH_MAGIC_HIGHLIGHT=gradient` is the default stationary preview. Choose `shimmer` for a single 1.8-second sweep: native words use their omp hues moving **right to left**, plugin actions use a rose-to-gold wave moving **left to right**. `static` uses solid colors; `off` disables decoration without disabling review. Ambiguous matches are underlined, never animated. `NO_COLOR` and `REDUCE_MOTION` are respected.
+
+Change the two magic settings with `:settings` or `:config set OMP_ZSH_MAGIC_HIGHLIGHT shimmer`. Put exports in `.zshrc` for persistence. Live decoration uses Zsh's `zpty` module while a candidate draft is visible. The Enter check does not depend on `zpty`, a syntax-highlighting plugin, or the daemon. HUD, noninteractive calls and native template expansion are not guarded by ZLE. See [keyword policy](magic-keyword-guard.md) and the [workflow design](workflow-intent.md).
+
+### Workflow arguments
+
+Foreground and background commands use the same grammar. Press Tab on an option prefix such as `:ralph --ma`. Keep each check or multi-word promise quoted. Use `--` for literal text including `--bg` or `--max`. `:goal --loop` and loop-only flags select Ralph, not a native goal. `--check` and `--qa` enable verification; combining either with `--no-verify` or a loop limit with a native token budget is an error.
+
+```zsh
+:plan deep --fast "Migrate the parser"
+:ralph --max 3 --promise 'tests pass' --check 'bun test tests/models.test.ts' fix the parser
+:goal --loop --bg --max=3 -- explain the --budget option
+:plan execute parser --worktree --bg
+```
+
 ### Mid-Turn & Daemon Commands
 
 | Command | Action |
@@ -207,7 +229,9 @@ flowchart LR
 | `src/hud/hud.ts` | Interactive alternate-screen terminal HUD connecting to `omp-zshd` over Unix socket with debounced redraw, `SIGWINCH` resize handling, raw-mode composer + shortcuts, in-pane approval modal (`Ctrl-A`), and autoclose grace timer |
 | `src/next/scrollback.ts` | Tier 2 pull-based terminal scrollback capture (`tmux`, `zellij`, `kitty`, `wezterm`, macOS `iTerm2`), alt-screen/ANSI/CR stripping, in-place secret scrubbing, line/byte tail capping, and `sanitize-pipe` CLI for `cmd 2>&1 \| : <prompt>` fallback |
 | `src/next/orch-state.ts` | Repo-scoped `.omp-zsh/` state store: plans with frontmatter & column-zero checkboxes, `local://plan.md` two-way sync, `boulder.json`, `notepads/<slug>/*.md`, `loops/*.json`, `ledger.jsonl`, and atomic `stop.flag` kill switch |
-| `src/next/intent-gate.ts` | Deterministic `<1ms` IntentGate (`ulw`/`ultrawork`/`ultrathink`, ignoring fenced/quoted text), Ultrawork directive builder, and OpenCode `@path#start-end` / `@path#L1-L2` bounded line-range expander |
+| `src/next/workflow-options.ts` | Shared workflow argument grammar, option completion and objective selection |
+| `src/next/intent-review.ts`, `src/next/intent-editor.zsh`, `src/next/intent-preview.ts` | Draft review, pre-submit guard and optional editor rendering |
+| `src/next/magic-keywords.ts`, `src/next/prepare-turn.ts`, `src/next/intent-gate.ts` | Native candidate detection, agent flags, plugin modifiers and bounded `@path#start-end` expansion |
 | `src/next/plan-workflow.ts` | Unified §2.5 editable plan artifact loop (`show`/`edit`/`list`/`save`/`approve`/`review`) and OmO multi-stage `:ulw-plan` pipeline (Prometheus → Metis gap analysis → Momus review loop) |
 | `src/next/verify-gate.ts` | Independent verification gate: Gate 0 deterministic Git diff + local check fail-fast, `code-reviewer`, optional `qa-executor`, and `gate-reviewer` writing receipts to `.omp-zsh/ledger.jsonl` and `verification.md` |
 | `src/next/orchestrator.ts` | Unified autonomous loop & Boulder execution controller (`:ralph`, `:goal --loop`, `:ulw-execute`, `:boulder`, `--worktree`, `--make-pr`, `--ship`) |

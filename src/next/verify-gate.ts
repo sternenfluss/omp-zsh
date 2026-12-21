@@ -8,6 +8,7 @@ import {
   resolveWorkspaceRoot,
 } from "./orch-state.ts";
 import { executeRpcTurn, type TurnExecutor } from "./rpc-turn.ts";
+import { parseWorkflowCli } from "./workflow-options.ts";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -399,47 +400,20 @@ export function formatVerifyGateReport(result: VerifyGateResult, useColor = true
 // CLI entrypoint:
 //   bun src/next/verify-gate.ts [--cwd DIR] [--plan SLUG] [--qa] [--check CMD]... [-m MODEL] [--json] [-- OBJECTIVE]
 if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  let cwd = process.cwd();
-  let planSlug: string | undefined;
-  let includeQa = false;
-  let model: string | undefined;
-  let jsonOut = false;
-  const checkCommands: string[] = [];
-  const pos: string[] = [];
-
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === "--") {
-      pos.push(...argv.slice(i + 1));
-      break;
-    } else if (a === "--cwd" && i + 1 < argv.length) {
-      cwd = argv[++i]!;
-    } else if (a === "--plan" && i + 1 < argv.length) {
-      planSlug = argv[++i]!;
-    } else if (a === "--qa") {
-      includeQa = true;
-    } else if ((a === "--check" || a === "-c") && i + 1 < argv.length) {
-      checkCommands.push(argv[++i]!);
-    } else if ((a === "-m" || a === "--model") && i + 1 < argv.length) {
-      model = argv[++i]!;
-    } else if (a === "--json") {
-      jsonOut = true;
-    } else if (a === "--help" || a === "-h") {
-      process.stdout.write(
-        "Usage: :verify [--plan <slug>] [--qa] [--check <cmd>] [-m <model>] [--json] [objective]\n",
-      );
-      process.exit(0);
-    } else {
-      pos.push(a);
-    }
+  const { cwd, planSlug: target, includeQa, model, jsonOut, checkCommands, objective: requested, help } =
+    parseWorkflowCli("verify", process.argv.slice(2));
+  if (help) {
+    process.stdout.write("Usage: :verify [--plan <slug>] [--qa] [--check <cmd>] [-m <model>] [--json] [objective]\n");
+    process.exit(0);
   }
-
-  const boulder = readBoulderState(cwd);
-  if (!planSlug && boulder?.activePlan) planSlug = boulder.activePlan;
+  const planSlug = target ?? readBoulderState(cwd)?.activePlan;
   const plan = planSlug ? readPlan(cwd, planSlug) : null;
+  if (target && !plan) {
+    process.stderr.write(`Plan '${target}' not found.\n`);
+    process.exit(1);
+  }
   const objective =
-    pos.join(" ").trim() ||
+    requested ||
     (plan ? `Verify plan '${plan.slug}': ${plan.topic}` : "Verify current working tree changes against correctness and tests.");
 
   const res = await runVerificationGate({

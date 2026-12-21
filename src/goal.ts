@@ -3,6 +3,7 @@ import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
+import { parseWorkflowOptions } from "./next/workflow-options.ts";
 import {
   RpcFrameDecoder,
   handleExtensionUiRequest,
@@ -60,23 +61,7 @@ export interface GoalModeState {
   goal?: GoalRecord | null;
 }
 
-/**
- * Parses a positive integer token budget, supporting optional `k`/`m` suffixes
- * and `,`/`_` separators (e.g. `50000`, `50_000`, `50k`, `1.5m`).
- */
-export function parseTokenBudget(raw: string): number | null {
-  const clean = raw.trim().replace(/[,_]/g, "");
-  if (!clean) return null;
-  const m = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(clean);
-  if (!m) return null;
-  const base = Number(m[1]);
-  if (!Number.isFinite(base) || base <= 0) return null;
-  const suffix = (m[2] ?? "").toLowerCase();
-  const mult = suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1;
-  const value = Math.round(base * mult);
-  if (!Number.isSafeInteger(value) || value <= 0) return null;
-  return value;
-}
+export { parseTokenBudget } from "./next/workflow-options.ts";
 
 export function formatGoalTokens(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "0";
@@ -140,89 +125,20 @@ export function parseGoalArgs(argv: string[]): GoalInvocation {
     }
   }
 
-  const positional: string[] = [];
-  for (let i = 0; i < userArgs.length; i++) {
-    const tok = userArgs[i]!;
-    if (tok === "-h" || tok === "--help") {
-      result.op = "help";
-      return result;
+  try {
+    const goal = parseWorkflowOptions("goal", userArgs);
+    if (!goal.goalOp || goal.background) {
+      throw new Error("Use :goal to dispatch a background goal or Ralph loop.");
     }
-    if (tok === "-y" || tok === "--yes") {
-      result.yes = true;
-      continue;
-    }
-    if ((tok === "-b" || tok === "--budget" || tok === "--token-budget") && i + 1 < userArgs.length) {
-      const raw = userArgs[++i]!;
-      const parsed = parseTokenBudget(raw);
-      if (parsed === null) {
-        result.op = "error";
-        result.error = `Invalid token budget: ${raw} (expected positive integer, e.g. 50000 or 50k).`;
-        return result;
-      }
-      result.tokenBudget = parsed;
-      continue;
-    }
-    if (tok === "-b" || tok === "--budget" || tok === "--token-budget") {
-      result.op = "error";
-      result.error = `Missing value for ${tok} (e.g. --budget 50k).`;
-      return result;
-    }
-    const eqMatch = /^--(?:token-)?budget=(.+)$/.exec(tok);
-    if (eqMatch) {
-      const parsed = parseTokenBudget(eqMatch[1]!);
-      if (parsed === null) {
-        result.op = "error";
-        result.error = `Invalid token budget: ${eqMatch[1]} (expected positive integer, e.g. 50000 or 50k).`;
-        return result;
-      }
-      result.tokenBudget = parsed;
-      continue;
-    }
-    positional.push(tok);
+    result.op = goal.goalOp;
+    result.objective = goal.objective;
+    result.tokenBudget = goal.tokenBudget;
+    result.yes = !!goal.yes;
+    result.model = goal.model ?? result.model;
+  } catch (error) {
+    result.op = "error";
+    result.error = error instanceof Error ? error.message : String(error);
   }
-
-  if (positional.length === 0) {
-    result.op = "get";
-    return result;
-  }
-
-  const first = positional[0]!.toLowerCase();
-  if (first === "help") {
-    result.op = "help";
-    return result;
-  }
-  if (first === "status" || first === "get" || first === "show") {
-    if (positional.length === 1) {
-      result.op = "get";
-      return result;
-    }
-  }
-  if (first === "resume" && positional.length === 1) {
-    result.op = "resume";
-    return result;
-  }
-  if (first === "pause" && positional.length === 1) {
-    result.op = "pause";
-    return result;
-  }
-  if ((first === "drop" || first === "clear" || first === "cancel") && positional.length === 1) {
-    result.op = "drop";
-    return result;
-  }
-  if (first === "start" || first === "create") {
-    const obj = positional.slice(1).join(" ").trim();
-    if (!obj) {
-      result.op = "error";
-      result.error = "Usage: :goal [--budget 50k] <objective>";
-      return result;
-    }
-    result.op = "create";
-    result.objective = obj;
-    return result;
-  }
-
-  result.op = "create";
-  result.objective = positional.join(" ").trim();
   return result;
 }
 

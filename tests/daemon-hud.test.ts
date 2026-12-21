@@ -600,6 +600,15 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     expect(starshipRunning.stdout.trim()).toContain("⟳ ⚡1");
     expect(starshipRunning.stdout.trim()).toContain("☐ 0/2");
 
+    // A read-only request must never be forwarded as a steer to an unrelated actor.
+    const scoped = Bun.spawn([
+      process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), "submit", "--socket", socketPath,
+      "--shell-pid", String(shellPid), "--tools", "read,grep", "--", "only inspect this",
+    ], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+    expect(await scoped.exited).toBe(1);
+    expect(await new Response(scoped.stderr).text()).toContain("Cannot change the actor");
+    expect(daemon.state.getSnapshot().status).toBe("running");
+
     // Lease release must refuse while turn is running
     const busyLease = await connB.request({ type: "release_lease" });
     expect(busyLease.ok).toBe(false);

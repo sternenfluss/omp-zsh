@@ -288,7 +288,8 @@ describe("shell preferences", () => {
     const { result } = await scenario("return (await settings.loadSettings(cwd)).filter(e => e.shell);", {
       env: { OMP_ZSH_SHOW_THINKING: "1", OMP_ZSH_TERM_MAX_COMMANDS: "8", OMP_ZSH_PROMPT_BADGE: "custom" },
     });
-    expect(result).toHaveLength(34);
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_MAGIC_KEYWORDS").choices).toEqual(["native", "smart", "explicit"]);
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_MAGIC_HIGHLIGHT").choices).toEqual(["shimmer", "gradient", "static", "off"]);
     expect(result.every((entry: SettingEntry) => entry.tab === "omp-zsh" && entry.key.startsWith("OMP_ZSH_"))).toBe(true);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_SHOW_THINKING")).toMatchObject({ value: true, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TERM_MAX_COMMANDS")).toMatchObject({ value: 8, defaultValue: 5 });

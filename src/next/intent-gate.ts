@@ -1,6 +1,14 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { getAgentDir } from "../session.ts";
+import {
+  type KeywordPolicy,
+  type KeywordSettings,
+  maskNonProse,
+  readKeywordSettings,
+  reviewKeywords,
+} from "./magic-keywords.ts";
 import { readBoulderState, readNotepadDigest } from "./orch-state.ts";
 
 export interface ExpandedLineRangeRef {
@@ -15,7 +23,7 @@ export interface ExpandedLineRangeRef {
 export interface IntentGateResult {
   prompt: string;
   ultrawork: boolean;
-  effortBump?: "high" | "xhigh";
+  effortBump?: "high";
   planHint: boolean;
   matchedKeywords: string[];
   expandedRefs: ExpandedLineRangeRef[];
@@ -26,19 +34,6 @@ const DEFAULT_MAX_REFS = 8;
 const DEFAULT_MAX_LINES_PER_REF = 250;
 const DEFAULT_MAX_BYTES_PER_REF = 16 * 1024;
 const MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024;
-
-/**
- * Strips fenced code blocks, inline backtick spans, and quoted string literals
- * so IntentGate keyword detection never misfires on pasted code or logs.
- */
-export function stripQuotedAndFenced(text: string): string {
-  return text
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/~~~[\s\S]*?~~~/g, " ")
-    .replace(/`[^`\n]+`/g, " ")
-    .replace(/"(?:\\.|[^"\\\n])*"/g, " ")
-    .replace(/'(?:\\.|[^'\\\n])*'/g, " ");
-}
 
 /**
  * Expands OpenCode-style `@path#start-end` / `@path#Lstart-Lend` / `@path#Lstart`
@@ -57,7 +52,8 @@ export function expandLineRangeRefs(
   const maxLinesPerRef = opts.maxLinesPerRef ?? DEFAULT_MAX_LINES_PER_REF;
   const maxBytesPerRef = opts.maxBytesPerRef ?? DEFAULT_MAX_BYTES_PER_REF;
 
-  const scanText = prompt.replace(/```[\s\S]*?```/g, " ").replace(/~~~[\s\S]*?~~~/g, " ");
+  if (!prompt.includes("@") || !prompt.includes("#")) return { prompt, expandedRefs: [] };
+  const scanText = maskNonProse(prompt);
   // Match `@path#20-45`, `@path#L20-L45`, `@path#20`, `@"path with space.ts"#10-30`
   const refRe = /(?:^|[\s([,])@(?:"([^"\n]+)"|([A-Za-z0-9._/~+-]+(?:\.[A-Za-z0-9._-]+)*))#(L?\d+)(?:-(L?\d+))?(?=$|[\s.,;:!?)}\]])/g;
 
@@ -183,6 +179,10 @@ export function evaluateIntentGate(
   opts: {
     cwd?: string;
     intentGateEnabled?: boolean;
+    policy?: KeywordPolicy;
+    allowPlugin?: boolean;
+    confirmedPlugin?: boolean;
+    settings?: KeywordSettings | null;
     explicitUltrawork?: boolean;
     hasExplicitEffort?: boolean;
     expandRefs?: boolean;
@@ -190,34 +190,20 @@ export function evaluateIntentGate(
 ): IntentGateResult {
   const cwd = opts.cwd || process.cwd();
   const matchedKeywords: string[] = [];
-  let ultrawork = Boolean(opts.explicitUltrawork);
-  let effortBump: "high" | "xhigh" | undefined;
-  let planHint = false;
-
-  if (opts.explicitUltrawork) {
-    matchedKeywords.push("ulw");
-    if (!opts.hasExplicitEffort) effortBump = "high";
-  }
-
-  if (opts.intentGateEnabled) {
-    const clean = stripQuotedAndFenced(prompt);
-    if (/\b(?:ulw|ultrawork)\b/i.test(clean)) {
-      ultrawork = true;
-      if (!matchedKeywords.includes("ulw")) matchedKeywords.push("ulw");
-      if (!opts.hasExplicitEffort && !effortBump) effortBump = "high";
-    }
-    if (/\bultrathink\b/i.test(clean)) {
-      matchedKeywords.push("ultrathink");
-      if (!opts.hasExplicitEffort) effortBump = "xhigh";
-    } else if (/\b(?:think\s+hard|deep\s+think|megathink)\b/i.test(clean)) {
-      matchedKeywords.push("think-hard");
-      if (!opts.hasExplicitEffort && !effortBump) effortBump = "high";
-    }
-    if (/^\s*(?:ulw-plan|plan:)\b/i.test(clean)) {
-      planHint = true;
-      matchedKeywords.push("plan-hint");
-    }
-  }
+  const { ultrawork, effortBump, matches } = reviewKeywords(prompt, {
+    policy: opts.policy ?? "native",
+    pluginEnabled: opts.intentGateEnabled,
+    explicitUltrawork: opts.explicitUltrawork,
+    allowPlugin: opts.allowPlugin,
+    hasExplicitEffort: opts.hasExplicitEffort,
+    confirmedPlugin: opts.confirmedPlugin,
+    settings: opts.settings,
+  });
+  if (ultrawork) matchedKeywords.push("ulw");
+  if (matches.some(m => m.word === "think-hard" && m.status === "intentional")) matchedKeywords.push("think-hard");
+  // An inert suggestion only. Plan names are never execution modifiers.
+  const planHint = opts.allowPlugin !== false && !!opts.intentGateEnabled && /^\s*(?:ulw-plan\b|plan:)/i.test(prompt);
+  if (planHint) matchedKeywords.push("plan-hint");
 
   const expanded =
     opts.expandRefs === false
@@ -243,6 +229,10 @@ if (import.meta.main) {
   if (sub === "evaluate") {
     let cwd = process.cwd();
     let enabled = false;
+    let agentDir = getAgentDir();
+    let policy: KeywordPolicy = "native";
+    let confirmedPlugin = false;
+    let allowPlugin = true;
     let ultrawork = false;
     let hasExplicitEffort = false;
     let promptFile = "";
@@ -257,6 +247,19 @@ if (import.meta.main) {
         break;
       } else if (a === "--cwd" && i + 1 < argv.length) {
         cwd = argv[++i]!;
+      } else if (a === "--agent-dir" && i + 1 < argv.length) {
+        agentDir = argv[++i]!;
+      } else if (a === "--policy") {
+        const value = argv[++i];
+        if (value !== "smart" && value !== "explicit" && value !== "native") {
+          process.stderr.write("--policy requires native, smart or explicit\n");
+          process.exit(1);
+        }
+        policy = value;
+      } else if (a === "--confirmed-plugin") {
+        confirmedPlugin = true;
+      } else if (a === "--no-plugin") {
+        allowPlugin = false;
       } else if (a === "--enabled") {
         enabled = true;
       } else if (a === "--ultrawork") {
@@ -279,6 +282,11 @@ if (import.meta.main) {
     const res = evaluateIntentGate(rawPrompt, {
       cwd,
       intentGateEnabled: enabled,
+      policy,
+      confirmedPlugin,
+      allowPlugin,
+      settings: allowPlugin && (enabled || ultrawork) && !hasExplicitEffort && /chillax|ultrathink/.test(rawPrompt)
+        ? readKeywordSettings(agentDir, cwd) : undefined,
       explicitUltrawork: ultrawork,
       hasExplicitEffort,
       expandRefs: true,
@@ -297,7 +305,7 @@ if (import.meta.main) {
     }
   } else {
     process.stderr.write(
-      "Usage: intent-gate.ts evaluate [--cwd DIR] [--enabled] [--ultrawork] [--has-effort] [--prompt-file FILE] [--out-prompt-file FILE] [--out-sys-file FILE] [--format json|sh] [-- PROMPT]\n",
+      "Usage: intent-gate.ts evaluate [--cwd DIR] [--agent-dir DIR] [--policy native|smart|explicit] [--enabled] [--ultrawork] [--confirmed-plugin] [--no-plugin] [--has-effort] [--prompt-file FILE] [--out-prompt-file FILE] [--out-sys-file FILE] [--format json|sh] [-- PROMPT]\n",
     );
     process.exit(1);
   }

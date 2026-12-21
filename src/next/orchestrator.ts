@@ -35,6 +35,7 @@ import {
   type ParsedPlan,
 } from "./orch-state.ts";
 import { executeRpcTurn, type TurnExecutor } from "./rpc-turn.ts";
+import { parseWorkflowCli, resolveLoopGate } from "./workflow-options.ts";
 import {
   formatVerifyGateReport,
   runVerificationGate,
@@ -103,12 +104,13 @@ export interface RalphLoopResult {
  * independent verification gate approves, or hits `maxIterations` / `:stop`.
  */
 export async function runRalphLoop(opts: RalphLoopOptions): Promise<RalphLoopResult> {
+  const verifyGate = resolveLoopGate("ralph", opts);
   const root = resolveWorkspaceRoot(opts.cwd);
   clearStopFlag(root);
 
   const executor = opts.turnExecutor || executeRpcTurn;
   const verifier = opts.verifyRunner || runVerificationGate;
-  const maxIterations = Math.max(1, opts.maxIterations ?? 5);
+  const maxIterations = opts.maxIterations ?? 5;
   const useColor = Boolean(process.stderr.isTTY);
   const log = (msg: string) => {
     if (opts.streamOutput !== false) {
@@ -124,7 +126,7 @@ export async function runRalphLoop(opts: RalphLoopOptions): Promise<RalphLoopRes
     iteration: 0,
     maxIterations,
     completionPromise: opts.completionPromise,
-    verifyGate: Boolean(opts.verifyGate),
+    verifyGate,
     sessionId: opts.sessionId,
     startedAt: Date.now(),
     updatedAt: Date.now(),
@@ -225,7 +227,7 @@ export async function runRalphLoop(opts: RalphLoopOptions): Promise<RalphLoopRes
       continue;
     }
 
-    if (opts.verifyGate) {
+    if (verifyGate) {
       record = writeLoopRecord(root, { ...record, status: "verifying", sessionId });
       opts.onProgress?.(record);
       log(`[verify-gate] Auditing iteration ${iter}/${maxIterations}…`);
@@ -401,8 +403,8 @@ function maybeCreateOrCheckPr(
  * `.omp-zsh/ledger.jsonl`.
  */
 export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<BoulderExecuteResult> {
+  const verifyGate = resolveLoopGate("ulw-execute", opts);
   const root = resolveWorkspaceRoot(opts.cwd);
-  clearStopFlag(root);
 
   const existingBoulder = readBoulderState(root);
   const slug = opts.planSlug || existingBoulder?.activePlan;
@@ -431,11 +433,11 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
     execCwd = worktreePath;
   }
 
-  const verifyGate = opts.verifyGate !== false;
+  clearStopFlag(root);
   const executor = opts.turnExecutor || executeRpcTurn;
   const verifier = opts.verifyRunner || runVerificationGate;
   const remainingInitial = plan.checkboxes.filter((c) => !c.checked).length;
-  const maxIterations = Math.max(1, opts.maxIterations ?? Math.max(remainingInitial * 2, 4));
+  const maxIterations = opts.maxIterations ?? Math.max(remainingInitial * 2, 4);
   const useColor = Boolean(process.stderr.isTTY);
   const log = (msg: string) => {
     if (opts.streamOutput !== false) {
@@ -729,95 +731,23 @@ export function formatBoulderStatus(cwd: string, useColor = true): string {
 
 // CLI entrypoint
 if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  const sub = (argv[0] || "boulder").toLowerCase();
-  let cwd = process.cwd();
-  let sessionId: string | undefined;
-  let sessionFile: string | undefined;
-  let stateFile: string | undefined;
-  let model: string | undefined;
-  let promise: string | undefined;
-  let maxIterations: number | undefined;
-  let verifyGate: boolean | undefined;
-  let includeQa = false;
-  let worktreePath: string | boolean = false;
-  let makePr = false;
-  let ship = false;
-  let jsonOut = false;
-  const checkCommands: string[] = [];
-  const pos: string[] = [];
-
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === "--") {
-      pos.push(...argv.slice(i + 1));
-      break;
-    } else if (a === "--cwd" && i + 1 < argv.length) {
-      cwd = argv[++i]!;
-    } else if (a === "--session" && i + 1 < argv.length) {
-      sessionId = argv[++i]!;
-    } else if (a === "--session-file" && i + 1 < argv.length) {
-      sessionFile = argv[++i]!;
-    } else if (a === "--state-file" && i + 1 < argv.length) {
-      stateFile = argv[++i]!;
-    } else if ((a === "-m" || a === "--model") && i + 1 < argv.length) {
-      model = argv[++i]!;
-    } else if ((a === "--promise" || a === "--completion-promise") && i + 1 < argv.length) {
-      promise = argv[++i]!;
-    } else if (a.startsWith("--completion-promise=")) {
-      promise = a.slice("--completion-promise=".length);
-    } else if (a.startsWith("--promise=")) {
-      promise = a.slice("--promise=".length);
-    } else if ((a === "--max" || a === "--max-iterations") && i + 1 < argv.length) {
-      maxIterations = Number.parseInt(argv[++i]!, 10) || undefined;
-    } else if (a.startsWith("--max-iterations=")) {
-      maxIterations = Number.parseInt(a.slice("--max-iterations=".length), 10) || undefined;
-    } else if (a === "--verify-gate" || a === "--verify") {
-      verifyGate = true;
-    } else if (a === "--no-verify-gate" || a === "--no-verify") {
-      verifyGate = false;
-    } else if (a === "--qa") {
-      includeQa = true;
-    } else if ((a === "--check" || a === "-c") && i + 1 < argv.length) {
-      checkCommands.push(argv[++i]!);
-    } else if (a === "--worktree") {
-      const next = argv[i + 1];
-      if (next && !next.startsWith("-")) {
-        worktreePath = argv[++i]!;
-      } else {
-        worktreePath = true;
-      }
-    } else if (a === "--make-pr") {
-      makePr = true;
-    } else if (a === "--ship") {
-      ship = true;
-      makePr = true;
-    } else if (a === "--json") {
-      jsonOut = true;
-    } else {
-      pos.push(a);
-    }
-  }
-
+  const [command = "boulder", ...args] = process.argv.slice(2);
+  const {
+    kind: sub, cwd, sessionId, sessionFile, stateFile, model, completionPromise, maxIterations,
+    verifyGate, includeQa, worktreePath, makePr, ship, jsonOut, checkCommands, planSlug, objective, pos,
+  } = parseWorkflowCli(command.toLowerCase(), args);
   const useColor = Boolean(process.stdout.isTTY);
   const controller = new AbortController();
   process.on("SIGINT", () => controller.abort());
   process.on("SIGTERM", () => controller.abort());
 
-  if (sub === "ralph") {
-    const objective = pos.join(" ").trim();
-    if (!objective) {
-      process.stderr.write(
-        `${RED}Usage: :ralph [--promise <TEXT>] [--max <N>] [--verify-gate] [--qa] [--check <cmd>] [--bg] [-m <model>] <task>${RESET}\n`,
-      );
-      process.exit(1);
-    }
+  if (sub === "ralph" && objective) {
     const res = await runRalphLoop({
       cwd,
       objective,
-      completionPromise: promise,
+      completionPromise,
       maxIterations,
-      verifyGate: verifyGate ?? process.env.OMP_ZSH_VERIFY_GATE === "1",
+      verifyGate,
       includeQa,
       checkCommands,
       model,
@@ -834,13 +764,12 @@ if (import.meta.main) {
     process.exit(res.ok ? 0 : 1);
   }
 
-  if (sub === "execute" || sub === "ulw-execute") {
-    const planSlug = pos[0];
+  if (sub === "ulw-execute") {
     const res = await runBoulderExecute({
       cwd,
       planSlug,
       worktreePath,
-      verifyGate: verifyGate ?? true,
+      verifyGate,
       includeQa,
       checkCommands,
       makePr,
@@ -892,28 +821,6 @@ if (import.meta.main) {
       process.exit(0);
     }
 
-    if (action === "resume") {
-      const res = await runBoulderExecute({
-        cwd,
-        planSlug: rest[0],
-        worktreePath,
-        verifyGate: verifyGate ?? true,
-        includeQa,
-        checkCommands,
-        makePr,
-        ship,
-        maxIterations,
-        model,
-        sessionId,
-        sessionFile,
-        stateFile,
-        streamOutput: true,
-        signal: controller.signal,
-      });
-      if (!res.ok && res.error) process.stderr.write(`${YELLOW}${res.error}${RESET}\n`);
-      process.exit(res.ok ? 0 : 1);
-    }
-
     if (action === "pause" || action === "stop") {
       const stopped = stopAllOrchestration(root, `boulder_${action}`);
       const b = readBoulderState(root);
@@ -960,7 +867,7 @@ if (import.meta.main) {
     }
 
     if (action === "ledger" || action === "audit") {
-      const limit = Math.max(1, Number.parseInt(rest[0] || "20", 10) || 20);
+      const limit = Number(rest[0] ?? 20);
       const entries = readLedgerEntries(root, limit);
       if (entries.length === 0) {
         process.stderr.write(`${DIM}No ledger entries recorded in ${root}/.omp-zsh/ledger.jsonl.${RESET}\n`);

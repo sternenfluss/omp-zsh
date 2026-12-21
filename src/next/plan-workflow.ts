@@ -25,6 +25,7 @@ import {
 } from "./orch-state.ts";
 import { executeRpcTurn, type TurnExecutor } from "./rpc-turn.ts";
 import { parseStructuredVerdict } from "./verify-gate.ts";
+import { parseWorkflowCli } from "./workflow-options.ts";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -361,50 +362,15 @@ function openInEditor(filePath: string): number {
 // CLI entrypoint:
 //   bun src/next/plan-workflow.ts <show|edit|list|save|approve|review|ulw-plan> [options]
 if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  const sub = (argv[0] || "show").toLowerCase();
-  let cwd = process.cwd();
-  let sessionId: string | undefined;
-  let sessionFile: string | undefined;
-  let slug: string | undefined;
-  let model: string | undefined;
-  let fast = false;
-  let noReview = false;
-  let maxReviews = 2;
-  const pos: string[] = [];
-
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (a === "--") {
-      pos.push(...argv.slice(i + 1));
-      break;
-    } else if (a === "--cwd" && i + 1 < argv.length) {
-      cwd = argv[++i]!;
-    } else if (a === "--session" && i + 1 < argv.length) {
-      sessionId = argv[++i]!;
-    } else if (a === "--session-file" && i + 1 < argv.length) {
-      sessionFile = argv[++i]!;
-    } else if (a === "--slug" && i + 1 < argv.length) {
-      slug = argv[++i]!;
-    } else if ((a === "-m" || a === "--model") && i + 1 < argv.length) {
-      model = argv[++i]!;
-    } else if (a === "--fast") {
-      fast = true;
-    } else if (a === "--no-review") {
-      noReview = true;
-    } else if (a === "--max-reviews" && i + 1 < argv.length) {
-      maxReviews = Math.max(1, Number.parseInt(argv[++i]!, 10) || 2);
-    } else {
-      pos.push(a);
-    }
-  }
-
+  const [command = "show", ...args] = process.argv.slice(2);
+  const {
+    kind: sub, cwd, sessionId, sessionFile, planSlug: slug, model, fast, noReview, maxReviews, pos, plain, objective,
+  } = parseWorkflowCli(command.toLowerCase(), args);
   const root = resolveWorkspaceRoot(cwd);
   const useColor = Boolean(process.stdout.isTTY);
 
   if (sub === "show") {
-    const targetSlug = slug || pos[0];
-    const resolved = resolveActivePlanTarget(cwd, targetSlug, sessionFile);
+    const resolved = resolveActivePlanTarget(cwd, slug, sessionFile);
     if (!resolved.plan) {
       process.stderr.write(
         `${YELLOW}No active plan found.${RESET} Create one with ':ulw-plan <topic>', ':plan <prompt>' + ':plan save', or ':plan edit'.\n`,
@@ -416,21 +382,20 @@ if (import.meta.main) {
   }
 
   if (sub === "edit") {
-    const targetSlug = slug || pos[0];
-    const resolved = resolveActivePlanTarget(cwd, targetSlug, sessionFile);
+    const resolved = resolveActivePlanTarget(cwd, slug, sessionFile);
     let editPath: string;
     let managedSlug: string | undefined;
 
     if (resolved.plan) {
       editPath = resolved.plan.path;
       managedSlug = resolved.source === "local" ? undefined : resolved.plan.slug;
-    } else if (targetSlug) {
-      managedSlug = slugifyPlanName(targetSlug);
+    } else if (slug) {
+      managedSlug = slug;
       const seeded = savePlan(
         root,
         managedSlug,
-        targetSlug,
-        `# ${targetSlug}\n\n## Tasks\n- [ ] 1. Describe first task\n\n## QA Scenarios\n- Verify changes with tests\n`,
+        slug,
+        `# ${slug}\n\n## Tasks\n- [ ] 1. Describe first task\n\n## QA Scenarios\n- Verify changes with tests\n`,
         "draft",
       );
       editPath = seeded.path;
@@ -479,7 +444,7 @@ if (import.meta.main) {
       process.exit(0);
     }
 
-    if (process.stdout.isTTY && plans.length > 0 && !pos.includes("--plain")) {
+    if (process.stdout.isTTY && plans.length > 0 && !plain) {
       const rows = plans.map((p) => {
         const star = boulder?.activePlan === p.slug ? "★" : " ";
         return `${p.slug}\t${star} ${p.slug}  [${p.status}]  ${p.doneCount}/${p.totalCount}  ${p.topic}`;
@@ -547,8 +512,7 @@ if (import.meta.main) {
   }
 
   if (sub === "approve") {
-    const targetSlug = slug || pos[0];
-    const resolved = resolveActivePlanTarget(cwd, targetSlug, sessionFile);
+    const resolved = resolveActivePlanTarget(cwd, slug, sessionFile);
     if (!resolved.plan) {
       process.stderr.write(`${RED}No plan found to approve.${RESET}\n`);
       process.exit(1);
@@ -565,8 +529,7 @@ if (import.meta.main) {
   }
 
   if (sub === "review") {
-    const targetSlug = slug || pos[0];
-    const resolved = resolveActivePlanTarget(cwd, targetSlug, sessionFile);
+    const resolved = resolveActivePlanTarget(cwd, slug, sessionFile);
     if (!resolved.plan) {
       process.stderr.write(`${RED}No plan found to review.${RESET}\n`);
       process.exit(1);
@@ -612,15 +575,10 @@ if (import.meta.main) {
     process.exit(parsed.verdict === "APPROVE" ? 0 : 1);
   }
 
-  if (sub === "ulw-plan") {
-    const topic = pos.join(" ").trim();
-    if (!topic) {
-      process.stderr.write(`${RED}Usage: :ulw-plan [--slug <name>] [-m <model>] [--fast] [--no-review] <topic>${RESET}\n`);
-      process.exit(1);
-    }
+  if (sub === "ulw-plan" && objective) {
     const res = await runUlwPlanWorkflow({
       cwd,
-      topic,
+      topic: objective,
       slug,
       sessionId,
       sessionFile,

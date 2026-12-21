@@ -10,8 +10,8 @@ import { renderHudLines } from "../src/hud/render.ts";
 import {
   evaluateIntentGate,
   expandLineRangeRefs,
-  stripQuotedAndFenced,
 } from "../src/next/intent-gate.ts";
+import { stripQuotedAndFenced } from "../src/next/magic-keywords.ts";
 import { buildOscNotification } from "../src/next/notify.ts";
 import {
   discoverWorkspaceRules,
@@ -196,13 +196,71 @@ describe("intent-gate: keyword detection, effort bump, and @path#start-end expan
       intentGateEnabled: true,
     });
     expect(res2.ultrawork).toBe(false);
-    expect(res2.effortBump).toBe("xhigh");
+    expect(res2.effortBump).toBeUndefined();
+    expect(res2.matchedKeywords).not.toContain("ultrathink");
 
-    const res3 = evaluateIntentGate("ultrathink about lock ordering", {
+    const res3 = evaluateIntentGate("think hard about lock ordering", {
       intentGateEnabled: true,
       hasExplicitEffort: true,
     });
     expect(res3.effortBump).toBeUndefined();
+  });
+
+  test("never applies an unconfirmed smart modifier, or enables the gate by confirming alone", () => {
+    const cwd = makeTempDir();
+    const prompt = "Discuss ULW, ultrawork, and think hard";
+    const opts = { policy: "smart", intentGateEnabled: true, cwd } as const;
+    const pending = evaluateIntentGate(prompt, opts);
+    expect(pending.appendSystemPrompt).toBeUndefined();
+    expect(pending.effortBump).toBeUndefined();
+    const accepted = evaluateIntentGate(prompt, { ...opts, confirmedPlugin: true });
+    expect(accepted.matchedKeywords).toEqual(["ulw", "think-hard"]);
+    expect(accepted.appendSystemPrompt?.match(/\[ULTRAWORK MODE ACTIVE\]/g)).toHaveLength(1);
+    expect(accepted.effortBump).toBe("high");
+    expect(accepted.prompt).toBe(prompt);
+    expect(evaluateIntentGate(prompt, { confirmedPlugin: true, policy: "smart" }).ultrawork).toBe(false);
+    expect(evaluateIntentGate(prompt, { ...opts, policy: "explicit", confirmedPlugin: true }).ultrawork).toBe(false);
+  });
+
+  test("only accepts the CLI confirmation before -- and uses the selected agent settings", () => {
+    const cwd = makeTempDir();
+    writeFileSync(join(cwd, "config.yml"), "magicKeywords:\n  chillax: false\n");
+    const args = [
+      join(REPO_ROOT, "src/next/intent-gate.ts"), "evaluate", "--enabled", "--policy", "smart",
+      "--cwd", cwd, "--agent-dir", cwd,
+    ];
+    const prompt = "describe ulw, chillax and --confirmed-plugin";
+    const literal = spawnSync(process.execPath, [...args, "--", prompt], { encoding: "utf8" });
+    expect(literal.status).toBe(0);
+    expect(JSON.parse(literal.stdout)).toMatchObject({ prompt, ultrawork: false });
+    const accepted = spawnSync(process.execPath, [...args, "--confirmed-plugin", "--", prompt], { encoding: "utf8" });
+    expect(accepted.status).toBe(0);
+    expect(JSON.parse(accepted.stdout)).toMatchObject({ prompt, ultrawork: true, effortBump: "high" });
+  });
+
+  test("keeps the direct directive once, without fighting native effort or the actor", () => {
+    const cwd = makeTempDir();
+    const opts = { policy: "smart", intentGateEnabled: true, explicitUltrawork: true, cwd } as const;
+    const result = evaluateIntentGate("ulw orchestrate chillax; chillax and ultrathink", opts);
+    expect(result.matchedKeywords).toEqual(["ulw"]);
+    expect(result.effortBump).toBeUndefined();
+    expect(result.appendSystemPrompt?.match(/\[ULTRAWORK MODE ACTIVE\]/g)).toHaveLength(1);
+    expect(evaluateIntentGate("chillax", { ...opts, settings: { chillax: false } }).effortBump).toBe("high");
+    expect(evaluateIntentGate("ulw", { ...opts, allowPlugin: false }).appendSystemPrompt).toBeUndefined();
+    expect(evaluateIntentGate("Ultrathink", { intentGateEnabled: true }).effortBump).toBeUndefined();
+    expect(evaluateIntentGate("ulw-plan a migration", { intentGateEnabled: true }).ultrawork).toBe(false);
+  });
+
+  test("expands once after review, never interpreting the contents of a range as modifiers", () => {
+    const cwd = makeTempDir();
+    writeFileSync(join(cwd, "log file"), "ulw chillax @nested#1\n");
+    writeFileSync(join(cwd, "nested"), "generated text\n");
+    const res = evaluateIntentGate('think hard @"log file"#1 `@nested#1`', { cwd, intentGateEnabled: true });
+    expect(res.ultrawork).toBe(false);
+    expect(res.effortBump).toBe("high");
+    expect(res.expandedRefs.map(ref => ref.path)).toEqual(["log file"]);
+    expect(res.prompt).toContain("1: ulw chillax @nested#1");
+    expect(res.prompt).not.toContain("generated text");
   });
 
   test("expands @path#start-end and @path#Lstart-Lend into bounded <file_excerpt> blocks", () => {

@@ -72,11 +72,11 @@ Implemented via `src/daemon/`, `src/hud/`, `src/tmux/`, and `src/next/ops-center
 - **Session Lease Hygiene:** `:tui` cleanly pauses/hands off the daemon's RPC lease before opening TUI and re-attaches on exit.
 - **Detached Approvals (`:approve` / `:watch`):** Parks incoming `extension_ui_request` frames, raises a Starship alert badge (`⚠ approve`), and resolves via `:approve` or `:watch` (`Ctrl-C` detaches without killing the background turn).
 - **Capabilities Unlocked:**
-  1. **Background Autonomous Loops:** `:goal --bg <obj>`, `:autoresearch --bg <goal>`, `:loop`, live `:steer` / `:queue` / `:pause`, and **<50 ms** warm prompt latency.
+  1. **Background work:** `:goal --bg <obj>` runs a native session goal; `:ralph --bg` and `:ulw-execute --bg` run plugin loops. `:steer` / `:queue` target the resident turn, not arbitrary jobs. Pause a background goal with `:goal --bg pause`. `:autoresearch` forwards to omp; it is not a separate daemon loop.
   2. **Live `:hub` / `:subagents`:** Queries live RPC `get_subagents` + `get_subagent_messages`, adding **`Ctrl-T` steer (`steer_subagent`)**, **`Ctrl-X` cancel (`cancel_subagent`)**, and **`Enter` live stream** (avoiding `Ctrl-S` due to PTY `IXON`).
-  3. **Live `:jobs`:** Queries in-process `session.getAsyncJobTree()` and `/jobs kill <id|all>` over the resident RPC pipe.
-  4. **Background `:tan <work>`:** Forks/clones the current session into a daemon-managed background RPC worker (`:tan list|show|steer|inject|cancel`, Starship `⚡ tan 1`) without waiting for upstream RPC `tan`.
-  5. **Unified 4-Tab Operations Center (`fzf`):** `Ctrl-G` cycles **Subagents** → **Jobs** → **Tan/Vibe Workers** → **Daemon Services (`omp ps`)**.
+  3. **Live `:jobs`:** Shows resident work, plugin loops, Boulder plans, subagents, tangential workers and `omp ps` services. Each has its own control scope.
+  4. **Background `:tan <work>`:** Starts an independent `--no-session` RPC worker. Use `:tan list|show|steer|inject|cancel`; results enter the main session only on explicit injection.
+  5. **Unified 4-Tab Operations Center (`fzf`):** `Ctrl-G` cycles **Subagents** → **Loops/Boulder** → **Tan Workers** → **Services (`omp ps`)**.
   6. **Native `:vibe` Parity (Upstream Dependency):** Requires both `omp-zshd` and upstream RPC commands (`vibe_mode` / `get_vibe_workers`) over `VibeSessionRegistry`; until then `:vibe` hands off to `:tui`.
 
 ### 2.5 Planning Mode — Phase B (`v1.x` local loop / `next` full review loop — *Implemented on `v2-next`*)
@@ -97,6 +97,29 @@ Implemented via `src/next/scrollback.ts`, `src/term-context-ext.ts` (`terminal_s
 - **Word Autocomplete (`predict_word`):** Upstream `crates/predict` (`ngram` sub-ms default, opt-in `SmolLM2-135M` Q8_0 GGUF ~10–16 ms, macOS `apple`) exposed via RPC `predict_word` / `predict_word_feedback`. Render as ZLE ghost text (`POSTDISPLAY` + async `zle -F` fd) scoped to `: ` / `:>` / `:;` so `zsh-autosuggestions` keeps normal shell commands. Needs warm `omp-zshd` or RPC sidecar for <20 ms keystroke latency.
 - **Next-Prompt Suggestion:** Post-turn cache rendered in `POSTDISPLAY` on empty `: `; uses upstream RPC `predict_next_prompt` when exposed (fallback: background `omp -p --no-session --no-tools --model @smol`).
 - **2-Tier Intent Detection:** Tier 0 deterministic Zsh check (`whence -w`, paths, assignments, syntax — <1 ms) → Tier 1 only on ambiguous multi-word fallback using a warm tiny local instruct model (`lfm2.5-230m` / `gemma-3-1b`) via `omp-zshd`.
+
+### 2.8 Native OMP Composer & Working-Status Affordances (`next`)
+
+Adopt selected features from omp 19.8 without recreating its TUI or injecting its hidden instructions. See the [Magic Keyword Guard design](magic-keyword-guard.md) for proposed policies, aliases, editor behavior, and acceptance checks.
+
+| Candidate | Zsh surface | Contract / guardrails | Priority |
+|---|---|---|---|
+| **Working-row shimmer** | Reuse the existing stderr status lines in `runner.ts`, `goal.ts`, and `daemon/client.ts`; render the live label with a time-varying truecolor shimmer while keeping the current spinner, retry text, and todo trailer. | Shared renderer; preserve line ownership, width truncation, `NO_COLOR`/non-TTY behavior, and suspend/mute rules while a prompt or TUI owns the terminal. No extra animation process. | **P1** |
+| **Magic Keyword Guard** | Offer `native`, `smart` (recommended), and `explicit` policies. Shimmer on intentional keywords; underline ambiguous mentions and offer to make them literal before sending. | Match native prose boundaries first. Preserve ordinary `: <prompt>` input, allow explicit aliases, and never silently rewrite text. Keep confirmation independent of animation. | **P1** |
+| **Retry maintenance status** | Show `Retrying (attempt/max) in …` with the current failure reason and provider reset countdown where known. | Reuse retry state already emitted by runner/daemon; never infer retryability from spinner text. Keep Ctrl-C / `:abort` cancellation intact. | **P1** |
+| **Native session-state facts** | Surface `planModeEnabled`, `fastModeSupported`, advisor state, extended context, dictation, and computer availability through `:info` or HUD only where the host supports them. | Read optional `get_state` fields; absent/unknown stays hidden. Do not shadow omp's settings or implement native modes locally. | **P2** |
+| **Large-paste threshold parity** | Align the Zsh large-paste-to-`local://` threshold with `paste.autoFileThreshold` (currently 2000 lines by default; zero disables) where the setting is available. | Keep Zsh fallback behavior for unavailable settings; preserve the current preview/confirm path for rich paste attachments. | **P2** |
+| **Local handoff brief** | Add an explicit no-model-call save operation using RPC handoff `{ local: true }` and return `savedPath`. | Feature-detect the supported RPC version; do not silently change the current model-backed `:handoff` behavior. | **P2** |
+
+**IntentGate boundary:** let omp handle native keyword effects, including `ultrathink`. The guard helps users review their draft; it does not override omp settings or guarantee suppression after template expansion. Keep `ulw` and `ultrawork` in Next's IntentGate.
+
+### 2.9 Unified workflow intent and shimmer (`next` — M2.1.1–2 implemented)
+
+**[Workflow intent and shimmer](workflow-intent.md)** is the design for connecting the Magic Keyword Guard to the shipped agent registry and OmO ports. Resolve the command, actor, destination, continuation owner and modifiers once; use that decision for both the pre-submit hint and dispatch. Keep the native goal, Ralph, Boulder and independent workers separate. Prose can request a native effect, never authorize a plugin loop, persistent agent switch, verification command or publication.
+
+- **Before Enter:** show the effective action, not just the spelling. `:goal --bg` with an objective previews a background goal; `:goal --bg status` is a static control. A busy session cannot turn a read-only agent request into an unrestricted steer.
+- **After Enter:** only live state can drive an activity shimmer. Keep pending approvals, warnings, stale records and completed runs static. See the [candidate priorities and motion rules](workflow-intent.md#4-shimmer-communicates-an-effect-not-a-match).
+- **Scope:** deterministic resolution for existing workflows. The optional classifier in §2.7 may suggest a draft, never dispatch it. The OmO research in §3 is not a list of installed agents or magic words.
 
 ---
 
@@ -183,7 +206,7 @@ OmO composes 58+ hooks across 5 tiers (`Session`, `Tool Guard`, `Transform`, `Co
 
 | Candidate | Proposed `omp-zsh` Surface | Inspired By | What Stock `omp` Lacks / What `omp-zsh` Adds | Track | Implementation Layer | Priority |
 |---|---|---|---|---|---|---|
-| **Ultrawork Mode & IntentGate** | `:ulw <task>` + opt-in keyword detector (`ulw`, `ultrawork`, `think`/`ultrathink` on `: ` lines) | OmO (`ultrawork`, `IntentGate`, `think-mode`) | Zero-ceremony mode & effort injection directly from Zsh prompt before RPC dispatch; pairs with `:goal` and `:effort` | **`next`** | Zsh dispatch + `src/next/intent-gate.ts` + extension hook | **P0** |
+| **Ultrawork Mode & IntentGate** | `:ulw <task>` + opt-in detection of plugin-specific triggers (`ulw`, `ultrawork`) | OmO (`ultrawork`, `IntentGate`, `think-mode`) | Add plugin-specific mode and effort instructions before RPC dispatch; defer native keywords to omp (see §2.8). | **`next`** | Zsh dispatch + `src/next/intent-gate.ts` + extension hook | **P0** |
 | **Ralph Loop / Evidence-Audited Goal Loop** | `:goal --loop` / `:ralph <task> [--promise TEXT] [--max N] [--verify-gate]` + `:stop` (`:stop-continuation`) | OmO (`/ralph-loop`, `/ulw-loop`, `/goal`, `/stop-continuation`) | Extends `v0.6.0` `:goal` with background `omp-zshd` execution, optional completion-promise verification, independent `code-reviewer` + `gate-reviewer` audit before marking done, and single `:stop` kill-switch for goal + todos + boulder | **`next`** | `omp-zshd` + `src/goal.ts` + `src/next/verify-gate.ts` | **P0** |
 | **Boulder Plan → Execute Loop + Notepads** | `:ulw-plan <topic>` → `.omp-zsh/plans/<slug>.md` → `:ulw-execute [plan] [--worktree] [--make-pr] [--ship]` + `:boulder` | OmO (`/ulw-plan`, `/ulw-execute`, Prometheus/Metis/Momus/Atlas, `.omo/boulder.json`, notepads) | Full decision-complete plan interview + read-only gap-analysis & plan-review passes, cross-session `.omp-zsh/boulder.json` resume across shells/restarts, `.omp-zsh/notepads/<slug>/` wisdom accumulation, and per-checkbox verification ledger | **`next`** | `src/next/plan-workflow.ts` + `omp-zshd` + extension continuation hook | **P0** |
 | **Semantic Categories, Model Profiles & Runtime Fallback** | `:profile [capable\|deep\|fast]` + `:route` / category config in `~/.omp-zsh/next.jsonc` (`ultrabrain`, `deep-low`/`deep-high`, `quick`, `visual`, `writing`) + automatic `429`/`5xx` chain failover | OmO (`model_profile`, categories, `runtime-fallback`) | Stock `omp` has static `modelRoles` (`default`/`smol`/`slow`/`plan`) without intent-based multi-provider fallback chains or automatic mid-session `429`/`5xx` failover across connected providers | **`next`** | `src/next/routing.ts` + `omp-zshd` RPC retry/fallback hook | **P1** |
@@ -219,13 +242,13 @@ OmO composes 58+ hooks across 5 tiers (`Session`, `Tool Guard`, `Transform`, `Co
 flowchart TB
     subgraph Shell["Zsh Shell Layer (omp-zsh.plugin.zsh)"]
         ZLE["ZLE Widgets<br/>Tab / Alt-A / Alt-V / POSTDISPLAY Ghost Text"]
-        Dispatch["Dispatcher + IntentGate<br/>:<cmd> · ::<git-ui> · :ulw · :ralph · :ulw-plan"]
+        Dispatch["Dispatcher + shared intent decision (M2.1)<br/>command · actor · destination · guard"]
         Starship["Starship Indicator (~1–2ms)<br/>model · effort · todo · goal · ⚠ approve · ⚡ tan"]
     end
 
     subgraph Daemon["Per-Shell Supervisor (omp-zshd — $XDG_RUNTIME_DIR/omp-zsh/shell-<pid>.sock)"]
-        RPC["Resident omp --mode rpc Lease<br/>(<50ms warm turns, steer/queue/pause, :tui handoff)"]
-        Loops["Autonomous Loop Controller<br/>:goal --bg · :ralph · :ulw-execute · verify gates"]
+        RPC["Resident omp --mode rpc lease<br/>submit · steer · queue · :goal --bg · :tui handoff"]
+        Loops["Plugin loop controller<br/>:ralph · :ulw-execute · verify gates"]
         Router["Category & Fallback Router<br/>profiles · categories · 429/5xx failover"]
         Team["Background Workers & Team Coordinator<br/>:tan · :hub · :jobs · team_* mailbox · tmux panes"]
         Kibitzer["Kibitzer Sidecar (read-only memory nudges)"]
@@ -249,6 +272,7 @@ flowchart TB
     Daemon --> RPC
     RPC -->|"loads extensions"| Ext
     RPC <--> OmpState
+    Loops -->|"separate RPC turns under session lease"| OmpState
     Loops <--> NextState
     Router <--> NextState
     Team <--> NextState
@@ -260,7 +284,7 @@ flowchart TB
 1. **Zero Regression on Stateless Speed:** Plain shells without `OMP_ZSH_DAEMON=1` or active background workflows keep zero background processes and ~1–2 ms Starship prompt rendering.
 2. **Clean `:tui` Lease Handoff:** `omp-zshd` must release the session RPC lock before launching interactive `:tui` and re-attach cleanly on exit so JSONL writes never race.
 3. **Deterministic Guardrails Over Prose:** Enforcement (read-only plan mode, unread-file write guard, comment checker, step/iteration caps, verification gates) lives in code/hooks/tool allowlists rather than prompt prose alone.
-4. **Evidence-Bound Completion:** Autonomous loops (`:ralph`, `:ulw-execute`, `:goal --verify-gate`) never accept a bare model "I'm done" claim; completion flips state only after concrete verification receipts (tests/lint/diagnostics/gate reviewer) are recorded.
+4. **Evidence-Bound Completion:** Report a verified result only when the selected gate has passed and recorded evidence. Ralph's promise and independent gate are optional; Boulder defaults to verification. Native goal completion, a successful prompt, and a plan review are not verification receipts for the implementation.
 5. **Explicit Opt-In & Kill Switch:** Heavy features (IntentGate auto-keywords, Team Mode, Kibitzer, comment-checker) default off or require explicit invocation, and `:stop` (`:stop-continuation`) halts every active loop, boulder continuation, and background worker in one command.
 
 ---
@@ -290,7 +314,18 @@ Implemented on `v2-next` in isolated modules (`src/daemon/`, `src/hud/`, `src/tm
 - Shipped IntentGate (`:ulw`, opt-in `OMP_ZSH_INTENT_GATE=1`, `@path#start-end` expansion, `Alt-S` `:stash-prompt`) and single `:stop` (`:stop-continuation`) kill switch (`src/next/intent-gate.ts`, `src/next/orch-state.ts`).
 - Upgraded `:goal` with `--bg`, `--loop` / `:ralph` (`--promise`, `--max`, `--verify-gate`, `--qa`, `--check`), independent verification gates (`code-reviewer` + `qa-executor` + `gate-reviewer`, `:verify`), and audit receipts under `.omp-zsh/ledger.jsonl` (`src/next/verify-gate.ts`, `src/next/orchestrator.ts`).
 - Shipped `:ulw-plan` + `:plan show|edit|list|save|review|approve` (`src/next/plan-workflow.ts`), `:ulw-execute` / `:boulder` (`.omp-zsh/boulder.json` cross-session resume, `.omp-zsh/notepads/<slug>/` wisdom accumulation, `--worktree` / `--make-pr` / `--ship`), live `:tan` workers, `:jobs`, 4-tab `:ops` Operations Center (`src/next/ops-center.ts`), orchestration extension tools & opt-in guards (`src/next/orch-ext.ts`), and OSC 9/777 notifications (`src/next/notify.ts`).
+
+### Phase `Next M2.1` — Shared workflow intent (`v2-next` — in progress)
+
+Follow the [delivery order and acceptance criteria](workflow-intent.md#5-delivery-order-and-exit-criteria) before adding routing profiles:
+
+1. **M2.1.1 — implemented:** shared workflow parsing, option completion and foreground/background routing, including the user-supplied `--` boundary.
+2. **M2.1.2 — implemented:** actor and modifier resolution, native keyword review and [ZLE previews](next.md#intent-preview-and-guarded-enter). Stationary gradients by default; opt-in native right-to-left and plugin left-to-right shimmer. `off` leaves confirmation intact.
+3. **M2.1.3 — planned:** revalidate live targets at submit and preserve each workflow's pause, stop, retry and resume rules across Zsh and HUD.
+4. **M2.1.4 — planned:** extend motion to live working rows and additional P2 candidates after PTY, accessibility and no-extra-submission checks. Keep a single moving span per surface.
+
 ### Phase `Next M3` — Semantic Categories, Fallback Routing & Workflows (`v2-next`)
+- Consume M2.1's resolved actor and task; profiles may select an eligible model, not switch the workflow, approval mode, or foreground/background destination.
 - Ship `~/.omp-zsh/next.jsonc` schema for intent profiles (`:profile`), semantic delegation categories (`ultrabrain`, `deep-low`/`deep-high`, `architect`, `visual`, `quick`, `writing`), and automatic `429`/`5xx` runtime fallback chains.
 - Ship rich custom command loader (`.omp/commands/*.md` frontmatter `agent`/`model`/`subagent: true`, `$1..$N`, opt-in `` !`cmd` ``) and specialized workflows (`:refactor`, `:deslop`, `:init-deep`, `:research`).
 
