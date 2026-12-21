@@ -320,9 +320,9 @@ Implemented on `v2-next` in isolated modules (`src/daemon/`, `src/hud/`, `src/tm
 Follow the [delivery order and acceptance criteria](workflow-intent.md#5-delivery-order-and-exit-criteria) before adding routing profiles:
 
 1. **M2.1.1 — implemented:** shared workflow parsing, option completion and foreground/background routing, including the user-supplied `--` boundary.
-2. **M2.1.2 — implemented:** actor and modifier resolution, native keyword review and [ZLE previews](next.md#intent-preview-and-guarded-enter). Stationary gradients by default; opt-in native right-to-left and plugin left-to-right shimmer. `off` leaves confirmation intact.
+2. **M2.1.2 — implemented:** actor and modifier resolution, native keyword review and [ZLE previews](next.md#intent-preview-and-guarded-enter). Dynamic gradient by default; single-color directional shimmer; matching static color. `off` leaves confirmation intact.
 3. **M2.1.3 — implemented:** daemon-minted session/turn/workflow snapshot targets, atomic launch reservation, owner-preserving goal pause/resume, and workflow-scoped loop stop. See [live control behavior](workflow-intent.md#3-consolidation-decisions).
-4. **M2.1.4 — planned:** extend motion to live working rows and additional P2 candidates after PTY, accessibility and no-extra-submission checks. Keep a single moving span per surface.
+4. **M2.1.4 — implemented:** `gradient` is the dynamic omp-style wave; `shimmer` is a single-color directional beam and `static` holds its color. Input edits preserve sweep phase and let the current pass finish after idle. Runner, goal, daemon attach and HUD activity labels use an independent left-to-right status shimmer, disabled for no-color/reduced-motion modes and static states. First-Enter review keeps eligible action spans moving in their input direction while ambiguous words stay static. Per the selected ZLE-compatible presentation, the Enter review message stays plain text because `zle -M` escapes ANSI and ZLE has no italic style for that message. See [shimmer behavior](workflow-intent.md#4-shimmer-communicates-an-effect-not-a-match).
 
 ### Phase `Next M3` — Semantic Categories, Fallback Routing & Workflows (`v2-next`)
 - Consume M2.1's resolved actor and task; profiles may select an eligible model, not switch the workflow, approval mode, or foreground/background destination.

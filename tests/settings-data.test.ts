@@ -290,6 +290,7 @@ describe("shell preferences", () => {
     });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_MAGIC_KEYWORDS").choices).toEqual(["native", "smart", "explicit"]);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_MAGIC_HIGHLIGHT").choices).toEqual(["shimmer", "gradient", "static", "off"]);
+    expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_STATUS_SHIMMER")).toMatchObject({ value: "shimmer", choices: ["shimmer", "off"] });
     expect(result.every((entry: SettingEntry) => entry.tab === "omp-zsh" && entry.key.startsWith("OMP_ZSH_"))).toBe(true);
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_SHOW_THINKING")).toMatchObject({ value: true, defaultValue: false });
     expect(result.find((entry: SettingEntry) => entry.key === "OMP_ZSH_TERM_MAX_COMMANDS")).toMatchObject({ value: 8, defaultValue: 5 });

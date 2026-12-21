@@ -16,6 +16,7 @@ import {
   type HudAutoclosePolicy,
 } from "../tmux/layout.ts";
 import { buildHudScreenBuffer, renderHudLines, type ComposerMode } from "./render.ts";
+import { statusShimmerEnabled } from "../next/status-shimmer.ts";
 
 interface HudCliArgs {
   shellPid: number;
@@ -71,6 +72,7 @@ class HudApp {
   private composerCursor = 0;
   private expandedTodos = false;
   private spinnerFrame = 0;
+  private readonly statusShimmer = statusShimmerEnabled();
   private flashMessage: string | undefined;
   private flashTimer: ReturnType<typeof setTimeout> | undefined;
   private autocloseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -323,6 +325,7 @@ class HudApp {
       expandedTodos: this.expandedTodos,
       streamMode: this.args.streamMode,
       flashMessage: this.flashMessage,
+      statusShimmer: this.statusShimmer,
     });
     process.stdout.write(buildHudScreenBuffer(lines));
   }

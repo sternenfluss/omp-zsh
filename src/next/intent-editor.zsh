@@ -2,12 +2,13 @@
 # advisory; Enter rechecks the expanded draft before any history or dispatch.
 typeset -g _OMP_ZSH_GUARD_DRAFT='' _OMP_ZSH_GUARD_KEY='' _OMP_ZSH_GUARD_WORD='' _OMP_ZSH_GUARD_EDITS=''
 typeset -g _OMP_ZSH_GUARD_APPROVED='' _OMP_ZSH_GUARD_HINT='' _OMP_ZSH_PREVIEW_BUFFER='' _OMP_ZSH_PREVIEW_DESCRIPTION=''
-typeset -gi _OMP_ZSH_GUARD_PLUGIN=0 _OMP_ZSH_PREVIEW_FD=-1 _OMP_ZSH_PREVIEW_REV=0 _OMP_ZSH_PREVIEW_READY=0
+typeset -gi _OMP_ZSH_GUARD_PLUGIN=0 _OMP_ZSH_PREVIEW_FD=-1 _OMP_ZSH_PREVIEW_REV=0 _OMP_ZSH_PREVIEW_READY=0 _OMP_ZSH_PREVIEW_REVIEW=0
 typeset -ga _OMP_ZSH_PREVIEW_RANGES=()
 
 _omp_zsh_guard_reset() {
   _OMP_ZSH_GUARD_DRAFT='' _OMP_ZSH_GUARD_KEY='' _OMP_ZSH_GUARD_WORD='' _OMP_ZSH_GUARD_EDITS=''
   _OMP_ZSH_GUARD_APPROVED='' _OMP_ZSH_GUARD_HINT=''
+  _OMP_ZSH_PREVIEW_REVIEW=0
 }
 
 _omp_zsh_intent_candidate() {
@@ -71,7 +72,7 @@ _omp_zsh_guard_accept() {
     _omp_zsh_guard_reset
     return 0
   fi
-  if [[ "${values[1]}" == confirm && "$_OMP_ZSH_GUARD_KEY" == "$guard_key" && "${LASTWIDGET:-}" == accept-line ]] &&
+  if [[ "${values[1]}" == confirm && "$_OMP_ZSH_GUARD_KEY" == "$guard_key" && "${LASTWIDGET:-}" == (accept-line|_omp_zsh_preview_ready) ]] &&
      (( ! PENDING && ! KEYS_QUEUED_COUNT )); then
     _OMP_ZSH_GUARD_PLUGIN=1
     _omp_zsh_guard_reset
@@ -93,6 +94,8 @@ _omp_zsh_guard_accept() {
       _OMP_ZSH_GUARD_HINT+=$'\nUse an explicit :keyword alias · '
     fi
     _OMP_ZSH_GUARD_HINT+='Alt-L: make literal · edit to cancel'
+    _OMP_ZSH_PREVIEW_REVIEW=1
+    (( _OMP_ZSH_PREVIEW_READY )) && _omp_zsh_preview_send
   fi
   zle -M "$_OMP_ZSH_GUARD_HINT"
   return 1
@@ -138,7 +141,7 @@ _omp_zsh_preview_close() {
     _OMP_ZSH_PREVIEW_FD=-1
   fi
   _OMP_ZSH_PREVIEW_BUFFER='' _OMP_ZSH_PREVIEW_DESCRIPTION=''
-  _OMP_ZSH_PREVIEW_READY=0
+  _OMP_ZSH_PREVIEW_READY=0 _OMP_ZSH_PREVIEW_REVIEW=0
   _OMP_ZSH_PREVIEW_RANGES=()
 }
 
@@ -149,8 +152,10 @@ _omp_zsh_guard_finish() {
 
 _omp_zsh_preview_send() {
   local -a reply
+  local kind=preview
+  (( _OMP_ZSH_PREVIEW_REVIEW )) && kind=review
   _omp_zsh_draft_fields "$_OMP_ZSH_PREVIEW_BUFFER"
-  local frame="${(pj:\x1f:)reply}"
+  local frame="$kind"$'\x1f'"${(pj:\x1f:)reply}"
   frame="${frame//\%/%25}"
   frame="${frame//$'\n'/%0A}"
   frame="${frame//$'\r'/%0D}"
@@ -194,11 +199,6 @@ _omp_zsh_preview_redraw() {
     _omp_zsh_guard_reset
   fi
   local mode="${OMP_ZSH_MAGIC_HIGHLIGHT:-gradient}" REPLY
-  if [[ -n "$_OMP_ZSH_GUARD_HINT" ]]; then
-    # A late preview must not clear the confirmation or become LASTWIDGET.
-    _omp_zsh_preview_close
-    return 0
-  fi
   if [[ "$CONTEXT" != start || "$mode" == off || -n "${NO_COLOR:-}" || "$TERM" == dumb || "$BUFFER" == *$'\x1f'* ]] ||
      (( ${#BUFFER} > 1600 )) || ! _omp_zsh_intent_candidate "$BUFFER"; then
     if [[ -n "$_OMP_ZSH_PREVIEW_BUFFER" ]]; then
@@ -214,7 +214,7 @@ _omp_zsh_preview_redraw() {
     if (( _OMP_ZSH_PREVIEW_FD < 0 )); then
       zmodload zsh/zpty 2>/dev/null || return 0
       [[ "$mode" == (static|gradient|shimmer) ]] || mode=static
-      [[ "$mode" == shimmer && -n "${REDUCE_MOTION:-}" ]] && mode=gradient
+      [[ -n "${REDUCE_MOTION:-}" ]] && mode=static
       [[ "$TERM" != *256color* && -z "${COLORTERM:-}" ]] && mode=static
       local -x OMP_ZSH_MAGIC_KEYWORDS="${OMP_ZSH_MAGIC_KEYWORDS:-smart}" OMP_ZSH_INTENT_GATE="${OMP_ZSH_INTENT_GATE:-0}"
       zpty -b omp-zsh-preview 'exec bun "${_OMP_ZSH_DIR}/src/next/intent-preview.ts" "$mode"' || return 0

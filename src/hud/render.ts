@@ -1,5 +1,6 @@
 import type { DaemonSnapshot, TodoItem } from "../daemon/protocol.ts";
 import { isClosedTodo, selectCollapsedTodos, todoMatchesAnyDescription } from "../daemon/state.ts";
+import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled, STATUS_SWEEP_STEPS } from "../next/status-shimmer.ts";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -30,6 +31,7 @@ export interface HudRenderState {
   streamMode: boolean;
   flashMessage?: string;
   nowMs?: number;
+  statusShimmer?: boolean;
 }
 
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -159,8 +161,14 @@ export function renderHudLines(state: HudRenderState): string[] {
   const modelPart = modelShort ? ` ${DIM}${truncatePlain(modelShort, Math.max(10, Math.floor(width / 3)))}${RESET}` : "";
   lines.push(`${statusPart}${modelPart}${badges.length > 0 ? `  ${badges.join(" ")}` : ""}`);
   // Activity sub-header
-  const actText = truncatePlain(snap.activityLabel || (snap.status === "running" ? "Working..." : "Ready"), width - 2);
-  lines.push(`${DIM}${actText}${RESET}`);
+  const activityLabel = snap.activityLabel || (snap.status === "running" ? "Working..." : "Ready");
+  const actText = truncatePlain(activityLabel, width - 2);
+  const animateActivity = snap.status === "running" && snap.pendingApprovals.length === 0 &&
+    (state.statusShimmer ?? statusShimmerEnabled()) && isLiveWorkLabel(activityLabel);
+  const activityLine = animateActivity
+    ? paintWorkingLabel(actText, Math.floor(now / 80) % STATUS_SWEEP_STEPS, snap.activityItalic)
+    : `${snap.activityItalic ? DIM_ITALIC : DIM}${actText}${RESET}`;
+  lines.push(activityLine);
   lines.push(rule);
 
   // Reserve bottom 3 rows: rule + composer + footer

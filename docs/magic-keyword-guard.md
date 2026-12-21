@@ -84,12 +84,12 @@ Group repeated occurrences by keyword: one intentional occurrence already reques
 
 | Setting | Values | Scope |
 |---|---|---|
-| `OMP_ZSH_MAGIC_HIGHLIGHT` | `shimmer`, `gradient` (default), `static`, `off` | Native sweeps right to left; plugin commands sweep left to right. `off` does not disable confirmation or native notices. |
-| `OMP_ZSH_STATUS_SHIMMER` (planned) | `classic`, `kitt`, `off` | Working-status animation only, independent of the draft. |
+| `OMP_ZSH_MAGIC_HIGHLIGHT` | `shimmer`, `gradient` (default), `static`, `off` | `shimmer` sweeps one palette color; `gradient` animates the omp-style color wave; `static` holds the shimmer color. Native motion is right to left; plugin actions are left to right. `off` does not disable confirmation. |
+| `OMP_ZSH_STATUS_SHIMMER` | `shimmer`, `off` | Left-to-right single-color sweep on active working labels. `NO_COLOR`, `REDUCE_MOTION`, and `TERM=dumb` disable motion. |
 
 Use ZLE `region_highlight`, never ANSI escapes in `BUFFER`. Animate only while an eligible word is visible in the focused editor. Fall back to static styling for reduced motion or limited color support; retain the text hint with `NO_COLOR`. Stop redraws on accept, cancel, or handoff. Preserve other highlighters, selection, cursor position, multiline editing, and queued shell input. No model call or process launch per keystroke.
 
-Share motion settings and the one-moving-span limit with [workflow commands and live status](workflow-intent.md#4-shimmer-communicates-an-effect-not-a-match). An effect preview is not evidence that the model has actually delegated work. Ambiguity takes precedence over all animation.
+Share motion settings and the one-moving-span limit with [workflow commands and live status](workflow-intent.md#4-shimmer-communicates-an-effect-not-a-match). An effect preview is not evidence that the model has actually delegated work. Ambiguous spans stay underlined and stationary; during Enter review, a separate explicit action span may keep moving.
 
 ## Matching and scope
 

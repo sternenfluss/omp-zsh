@@ -27,6 +27,7 @@ import {
   shouldAutoOpenHud,
 } from "../src/tmux/layout.ts";
 import { renderHudLines } from "../src/hud/render.ts";
+import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled } from "../src/next/status-shimmer.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const STARSHIP_SCRIPT = join(REPO_ROOT, "bin", "omp-starship-model");
@@ -820,6 +821,28 @@ done
     expect(parseMidTurnKey("\x1b[115;5u")).toBeNull();
     expect(parseMidTurnKey("\x1b[I")).toBeNull();
     expect(parseMidTurnKey("\x1b[A")).toBeNull();
+  });
+
+  test("working status shimmer moves left to right and respects static-state gates", () => {
+    const first = paintWorkingLabel("Working...", 0);
+    const later = paintWorkingLabel("Working...", 10);
+    expect(stripAnsi(first)).toBe("Working...");
+    expect(stripAnsi(later)).toBe("Working...");
+    const esc = String.fromCharCode(27);
+    expect(later.indexOf(`${esc}[1;36m`)).toBeGreaterThan(first.indexOf(`${esc}[1;36m`));
+    expect(paintWorkingLabel("Thinking...", 2, true)).toContain(`${esc}[1;3;36m`);
+    expect(statusShimmerEnabled({ TERM: "xterm-256color" })).toBe(true);
+    expect(statusShimmerEnabled({ TERM: "xterm-256color", NO_COLOR: "" })).toBe(false);
+    expect(statusShimmerEnabled({ TERM: "xterm-256color", REDUCE_MOTION: "1" })).toBe(false);
+    expect(statusShimmerEnabled({ TERM: "xterm-256color", OMP_ZSH_STATUS_SHIMMER: "off" })).toBe(false);
+    expect(isLiveWorkLabel("Planning")).toBe(true);
+    for (const label of ["Retrying in 2s", "Waiting for approval", "Stale session", "Paused", "Done"]) {
+      expect(isLiveWorkLabel(label)).toBe(false);
+    }
+    const line0 = formatStatusBarLine({ cols: 40, frameChar: "⠋", label: "Working", shimmerFrame: 0 });
+    const line9 = formatStatusBarLine({ cols: 40, frameChar: "⠋", label: "Working", shimmerFrame: 9 });
+    expect(stripAnsi(line0)).toBe(stripAnsi(line9));
+    expect(line0).not.toBe(line9);
   });
 
   test("formatStatusBarLine right-aligns todo and shortcut reminder to terminal right edge without wrapping", () => {

@@ -53,6 +53,7 @@ import { summarizeToolArgs } from "./state.ts";
 import { stopAllOrchestration } from "../next/orch-state.ts";
 import { parseWorkflowOptions } from "../next/workflow-options.ts";
 import { formatGoalHelp, formatGoalStatus, normalizeGoalRecord } from "../goal.ts";
+import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled, STATUS_SWEEP_STEPS } from "../next/status-shimmer.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -420,6 +421,7 @@ export interface StatusBarFormatOptions {
   todoBadge?: string;
   hint?: string;
   italic?: boolean;
+  shimmerFrame?: number;
 }
 
 /**
@@ -463,8 +465,11 @@ export function formatStatusBarLine(opts: StatusBarFormatOptions): string {
     usableCols - displayWidth(prefix) - (rightW > 0 ? rightW + 2 : 0),
   );
   const shownLeft = sliceToWidth(cleanLabel, maxLeftBody);
-  const leftText = `${prefix}${shownLeft}`;
-  const leftW = displayWidth(leftText);
+  const shownLabel = opts.shimmerFrame === undefined
+    ? shownLeft
+    : paintWorkingLabel(shownLeft, opts.shimmerFrame, opts.italic);
+  const leftText = `${prefix}${shownLabel}`;
+  const leftW = displayWidth(prefix) + displayWidth(shownLeft);
 
   if (rightW > 0) {
     const pad = Math.max(2, usableCols - leftW - rightW);
@@ -477,6 +482,8 @@ class AttachSpinner {
   private readonly enabled: boolean;
   private timer: ReturnType<typeof setInterval> | undefined;
   private frame = 0;
+  private shimmerFrame = 0;
+  private readonly shimmerEnabled: boolean;
   private label = "Working...";
   private todoBadge = "";
   private hint = "";
@@ -489,6 +496,7 @@ class AttachSpinner {
   constructor(enabled: boolean, hint = "") {
     this.enabled = enabled;
     this.hint = hint;
+    this.shimmerEnabled = statusShimmerEnabled();
   }
 
   isActive(): boolean {
@@ -517,6 +525,7 @@ class AttachSpinner {
     if (!this.enabled || this.muted || this.timer) return;
     this.timer = setInterval(() => {
       this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
+      this.shimmerFrame = (this.shimmerFrame + 1) % STATUS_SWEEP_STEPS;
       if (!this.suspended && !this.muted) this.render();
     }, 80);
   }
@@ -592,6 +601,7 @@ class AttachSpinner {
       todoBadge: this.todoBadge,
       hint: this.hint,
       italic: this.italic,
+      shimmerFrame: this.shimmerEnabled && isLiveWorkLabel(this.label) ? this.shimmerFrame : undefined,
     });
     process.stderr.write(line);
     this.visible = true;

@@ -173,7 +173,8 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 |---|---|---|
 | `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
 | `OMP_ZSH_MAGIC_KEYWORDS` | `smart` | Next Zsh [keyword guard](magic-keyword-guard.md): `smart` confirms ambiguous words, `explicit` requires deliberate selection, `native` passes through. |
-| `OMP_ZSH_MAGIC_HIGHLIGHT` | `gradient` | Next draft previews: `shimmer` (native right-to-left, plugin left-to-right), `gradient` (still), `static` (solid), `off`. Independent of confirmation. |
+| `OMP_ZSH_MAGIC_HIGHLIGHT` | `gradient` | Intent preview: `shimmer` sweeps one color (native right-to-left, plugin left-to-right), `gradient` sweeps a moving gradient, `static` holds the shimmer color, `off` disables decoration. Independent of confirmation. |
+| `OMP_ZSH_STATUS_SHIMMER` | `shimmer` | Left-to-right single-color sweep on active working labels; `off` disables it. `NO_COLOR`, `REDUCE_MOTION`, and `TERM=dumb` also disable motion. |
 | `OMP_ZSH_INTENT_GATE` | `0` | Enable Next's optional prose modifiers; does not enable or disable native omp notices. |
 | `OMP_ZSH_PROMPT_BADGE` | `π` | Override leading Starship badge icon/text |
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |

@@ -60,22 +60,35 @@ test("explicit mode cannot be bypassed by Enter; occupied slots can authorize ju
   expect(inspectDraft(line, [], ctx, ["orchestrate", "chillax"]).action).toBe("send");
 });
 
-test("gradient positions distinguish native leftward and plugin rightward motion; warnings do not move", () => {
+test("shimmer sweeps one palette color while gradient sweeps hues in intent direction", () => {
   const { cwd, env } = fixture();
   const ctx = draftContext(cwd, env);
   for (const [line, expectedDirection] of [[": ultrathink test", -1], [":ultrawork check", 1]] as const) {
     const review = inspectDraft(line, [], ctx);
-    const colors = (phase: number) => paintDraft(review, "shimmer", phase, true).ranges.map(s => s.split(" ")[2]);
-    const start = colors(0), moved = colors(1);
-    expect(new Set(start).size).toBeGreaterThan(3);
-    const left = expectedDirection < 0 ? moved : start;
-    const right = expectedDirection < 0 ? start : moved;
-    expect(left.filter((c, i) => right[i + 1] === c).length).toBeGreaterThan(2);
+    const ranges = (mode: "shimmer" | "gradient" | "static", phase: number) => paintDraft(review, mode, phase, true).ranges;
+    const beam = ranges("shimmer", 0);
+    const beamNext = ranges("shimmer", 3);
+    const solid = ranges("static", 0);
+    expect(new Set(beam.map(s => s.split(" ")[2])).size).toBe(1);
+    expect(new Set(solid.map(s => s.split(" ")[2])).size).toBe(1);
+    expect(solid[0]!.split(" ")[2]).toBe(beam[0]!.split(" ")[2]);
+    const beamStart = Number(beam[0]!.split(" ")[0]);
+    const nextStart = Number(beamNext[0]!.split(" ")[0]);
+    expect(Math.sign(nextStart - beamStart)).toBe(expectedDirection);
+    const gradient = ranges("gradient", 0);
+    const gradientNext = ranges("gradient", 1);
+    expect(new Set(gradient.map(s => s.split(" ")[2])).size).toBeGreaterThan(3);
+    if (expectedDirection < 0) {
+      expect(gradientNext[0]!.split(" ")[2]).toBe(gradient[1]!.split(" ")[2]);
+    } else {
+      expect(gradient[0]!.split(" ")[2]).toBe(gradientNext[1]!.split(" ")[2]);
+    }
     expect(paintDraft(review, "off", 0, true).ranges).toEqual([]);
-    expect(paintDraft(review, "gradient", 1, false)).toEqual(paintDraft(review, "gradient", 0, false));
+    expect(paintDraft(review, "static", 1, true).moving).toBe(false);
   }
   const mixed = inspectDraft(":ulw please orchestrate it", [], ctx);
-  expect(paintDraft(mixed, "shimmer", 2, true).moving).toBe(false);
+  expect(paintDraft(mixed, "gradient", 2, true).moving).toBe(false);
+  expect(paintDraft(mixed, "gradient", 2, true, true).moving).toBe(true);
 });
 
 test("a custom or disabled agent reserves its alias; one-turn actor outranks the sticky one", () => {
