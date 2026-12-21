@@ -3,13 +3,15 @@ import { spawnSync } from "node:child_process";
 import { readSync, openSync, closeSync } from "node:fs";
 import { discoverPersistedSubagents, formatSubagentPreview, parsePsJson } from "../agents.ts";
 import { DaemonConnection, pingDaemon } from "../daemon/client.ts";
-import { getDaemonSocketPath, type DaemonSnapshot, type TanWorkerSummary } from "../daemon/protocol.ts";
+import { getDaemonSocketPath, targetFromSnapshot, type DaemonSnapshot, type TanWorkerSummary } from "../daemon/protocol.ts";
 import { runFzf } from "../fzf.ts";
 import {
   listLoopRecords,
   readBoulderState,
   resolveWorkspaceRoot,
   stopAllOrchestration,
+  stopBoulderPlan,
+  stopLoopById,
   type OrchLoopRecord,
 } from "./orch-state.ts";
 
@@ -33,6 +35,7 @@ export function nextOpsTab(current: OpsTab): OpsTab {
 export interface LiveJobsSummary {
   daemonRunning: boolean;
   status?: string;
+  snapshot?: DaemonSnapshot;
   orchestration?: DaemonSnapshot["orchestration"];
   boulder: ReturnType<typeof readBoulderState>;
   loops: OrchLoopRecord[];
@@ -108,6 +111,7 @@ export async function collectLiveJobsSummary(opts: {
   return {
     daemonRunning,
     status: snapshot?.status,
+    snapshot,
     orchestration: snapshot?.orchestration,
     boulder,
     loops,
@@ -248,14 +252,18 @@ async function runOpsCenterInteractive(opts: {
       const conn = await DaemonConnection.connect(socketPath);
       try {
         if (picked.key === "ctrl-x") {
-          const r = await conn.request({ type: "cancel_subagent", subagentId: id });
+          if (!summary.snapshot) {
+            process.stderr.write(`${YELLOW}Session state changed. Reopen :ops and retry.${RESET}\n`);
+            continue;
+          }
+          const r = await conn.request({ type: "cancel_subagent", subagentId: id, target: targetFromSnapshot(summary.snapshot) });
           process.stderr.write(r.ok ? `${YELLOW}Cancelled subagent ${id}.${RESET}\n` : `${RED}${r.error}${RESET}\n`);
           continue;
         }
         if (picked.key === "ctrl-t") {
           const msg = promptTtyInput(`Steer ${id} > `);
-          if (msg) {
-            const r = await conn.request({ type: "steer_subagent", subagentId: id, message: msg });
+          if (msg && summary.snapshot) {
+            const r = await conn.request({ type: "steer_subagent", subagentId: id, message: msg, target: targetFromSnapshot(summary.snapshot) });
             process.stderr.write(r.ok ? `${GREEN}Steered ${id}.${RESET}\n` : `${RED}${r.error}${RESET}\n`);
           }
           continue;
@@ -279,16 +287,25 @@ async function runOpsCenterInteractive(opts: {
 
     if (kind === "boulder" || kind === "loop") {
       if (picked.key === "ctrl-x") {
-        stopAllOrchestration(root, "ops_center_stop");
         if (await pingDaemon(socketPath)) {
+          if (!summary.snapshot) {
+            process.stderr.write(`${YELLOW}Session state changed. Reopen :ops and retry.${RESET}\n`);
+            continue;
+          }
           const conn = await DaemonConnection.connect(socketPath);
           try {
-            await conn.request({ type: "orch_stop", reason: "ops_center_stop" });
+            const r = await conn.request({ type: "orch_stop", reason: "ops_center_stop", workflowId: id, target: targetFromSnapshot(summary.snapshot) });
+            process.stderr.write(r.ok ? `${YELLOW}Stopped active orchestration.${RESET}\n` : `${RED}${r.error}${RESET}\n`);
           } finally {
             conn.close();
           }
+        } else {
+          const stoppedLoop = kind === "loop" ? stopLoopById(root, id, "ops_center_stop") : null;
+          const stoppedPlan = kind === "boulder" ? stopBoulderPlan(root, id) : null;
+          process.stderr.write(stoppedLoop || stoppedPlan
+            ? `${YELLOW}Stopped ${stoppedLoop ? `loop '${id}'` : `Boulder '${id}'`}.${RESET}\n`
+            : `${DIM}(workflow '${id}' is no longer active)${RESET}\n`);
         }
-        process.stderr.write(`${YELLOW}Stopped active orchestration.${RESET}\n`);
         continue;
       }
       if (kind === "boulder") {
@@ -318,7 +335,11 @@ async function runOpsCenterInteractive(opts: {
           continue;
         }
         if (picked.key === "ctrl-i") {
-          const r = await conn.request({ type: "tan_inject", workerId: id });
+          if (!summary.snapshot) {
+            process.stderr.write(`${YELLOW}Session state changed. Reopen :ops and retry.${RESET}\n`);
+            continue;
+          }
+          const r = await conn.request({ type: "tan_inject", workerId: id, target: targetFromSnapshot(summary.snapshot) });
           process.stderr.write(r.ok ? `${GREEN}Injected ${id} output into main session.${RESET}\n` : `${RED}${r.error}${RESET}\n`);
           return 0;
         }
@@ -385,16 +406,52 @@ if (import.meta.main) {
       const target = pos[1];
       const socketPath = getDaemonSocketPath(shellPid);
       if (target === "all") {
-        stopAllOrchestration(cwd, "jobs_kill_all");
         if (await pingDaemon(socketPath)) {
           const conn = await DaemonConnection.connect(socketPath);
           try {
-            await conn.request({ type: "orch_stop", reason: "jobs_kill_all" });
+            const current = await conn.request({ type: "get_snapshot" });
+            if (!current.ok || !current.data?.snapshot) throw new Error("Could not read the active session.");
+            const live = current.data.snapshot as DaemonSnapshot;
+            const res = await conn.request({ type: "orch_stop", reason: "jobs_kill_all", target: targetFromSnapshot(live) });
+            if (!res.ok) {
+              process.stderr.write(`${RED}${res.error}${RESET}\n`);
+              process.exit(1);
+            }
           } finally {
             conn.close();
           }
+        } else {
+          stopAllOrchestration(cwd, "jobs_kill_all");
         }
         process.stdout.write(`${YELLOW}Stopped all active loops, turns, and tan workers.${RESET}\n`);
+        process.exit(0);
+      }
+      const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+      if (await pingDaemon(socketPath)) {
+        const conn = await DaemonConnection.connect(socketPath);
+        try {
+          const current = await conn.request({ type: "get_snapshot" });
+          if (!current.ok || !current.data?.snapshot) throw new Error("Could not read the active session.");
+          const live = current.data.snapshot as DaemonSnapshot;
+          const knownWorkflow = Boolean(readLoopRecord(cwd, target) || readBoulderState(cwd)?.activePlan === target ||
+            live.orchestration?.id === target || live.orchestration?.planSlug === target);
+          if (knownWorkflow) {
+            const res = await conn.request({ type: "orch_stop", reason: "jobs_kill", workflowId: target, target: targetFromSnapshot(live) });
+            if (!res.ok) {
+              process.stderr.write(`${RED}${res.error}${RESET}\\n`);
+              process.exit(1);
+            }
+            process.stdout.write(`${YELLOW}Stopped workflow ${target}.${RESET}\\n`);
+            process.exit(0);
+          }
+        } finally {
+          conn.close();
+        }
+      } else if (stopLoopById(cwd, target, "jobs_kill")) {
+        process.stdout.write(`${YELLOW}Stopped loop ${target}.${RESET}\\n`);
+        process.exit(0);
+      } else if (stopBoulderPlan(cwd, target)) {
+        process.stdout.write(`${YELLOW}Stopped Boulder ${target}.${RESET}\\n`);
         process.exit(0);
       }
       if (target.startsWith("tan-") && (await pingDaemon(socketPath))) {
@@ -414,7 +471,9 @@ if (import.meta.main) {
       if (await pingDaemon(socketPath)) {
         const conn = await DaemonConnection.connect(socketPath);
         try {
-          const r = await conn.request({ type: "cancel_subagent", subagentId: target });
+          const current = await conn.request({ type: "get_snapshot" });
+          if (!current.ok || !current.data?.snapshot) throw new Error("Could not read the active session.");
+          const r = await conn.request({ type: "cancel_subagent", subagentId: target, target: targetFromSnapshot(current.data.snapshot as DaemonSnapshot) });
           if (r.ok) {
             process.stdout.write(`${YELLOW}Cancelled subagent ${target}.${RESET}\n`);
             process.exit(0);

@@ -9,6 +9,7 @@ import {
   getDaemonSocketPath,
   getDaemonStatusPath,
   parseStatusFile,
+  type DaemonServerFrame,
   type DaemonSnapshot,
 } from "../src/daemon/protocol.ts";
 import {
@@ -17,8 +18,9 @@ import {
   todoMatchesAnyDescription,
 } from "../src/daemon/state.ts";
 import { UiBroker } from "../src/daemon/ui-broker.ts";
+import { readLoopRecord, writeLoopRecord } from "../src/next/orch-state.ts";
 import { OmpZshDaemon } from "../src/daemon/server.ts";
-import { DaemonConnection, InlinePromptSession, formatStatusBarLine, parseMidTurnKey, resolveExecMode } from "../src/daemon/client.ts";
+import { DaemonConnection, InlinePromptSession, formatStatusBarLine, parseMidTurnKey, resolveExecMode, targetFromSnapshot } from "../src/daemon/client.ts";
 import {
   chooseHudSplit,
   shouldAutocloseHud,
@@ -52,6 +54,7 @@ let followUp = [];
 let pendingPromptTimer = null;
 let pendingUiId = null;
 let activePromptId = null;
+let pausedGoal = false;
 
 emit({
   type: "ready",
@@ -97,11 +100,35 @@ rl.on("line", (line) => {
   }
   if (cmd.type === "goal") {
     if (cmd.op === "resume") {
-      emit({ id: cmd.id, type: "response", command: "goal", success: false, error: "No paused goal to resume." });
+      if (!pausedGoal) {
+        emit({ id: cmd.id, type: "response", command: "goal", success: false, error: "No paused goal to resume." });
+        return;
+      }
+      pausedGoal = false;
+      emit({ id: cmd.id, type: "response", command: "goal", success: true, data: { goal: { objective: "Ship the fix", status: "active" } } });
+      setTimeout(() => {
+        emit({ type: "agent_start" });
+        emit({ type: "session_settled" });
+      }, 50);
+      return;
+    }
+    if (cmd.op === "pause") {
+      pausedGoal = true;
+      emit({ id: cmd.id, type: "response", command: "goal", success: true, data: { goal: { objective: "Ship the fix", status: "paused" } } });
+      setTimeout(() => emit({ type: "session_settled" }), 80);
+      return;
+    }
+    if (cmd.op === "drop") {
+      pausedGoal = false;
+      emit({ id: cmd.id, type: "response", command: "goal", success: true, data: { ok: true } });
       return;
     }
     const goal = { objective: cmd.objective, status: "active", tokenBudget: cmd.token_budget };
     emit({ id: cmd.id, type: "response", command: "goal", success: true, data: { goal } });
+    if (cmd.objective === "pause-me") {
+      emit({ type: "agent_start" });
+      return;
+    }
     // Like omp, accept the command but only start a turn in enabled continuation modes.
     const cfg = process.argv.indexOf("--config");
     if (cfg < 0 || !Bun.YAML.parse(readFileSync(process.argv[cfg + 1], "utf8")).goal?.continuationModes?.includes("rpc")) return;
@@ -610,7 +637,7 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     expect(daemon.state.getSnapshot().status).toBe("running");
 
     // Lease release must refuse while turn is running
-    const busyLease = await connB.request({ type: "release_lease" });
+    const busyLease = await connB.request({ type: "release_lease", target: targetFromSnapshot(daemon.state.getSnapshot()) });
     expect(busyLease.ok).toBe(false);
 
     // Mid-turn steer + follow_up + btw from second client
@@ -671,12 +698,15 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     expect(appEnd.status).toBe("completed");
 
     // 5. `:tui` lease handoff succeeds when idle and restores on acquire_lease
-    const rel = await connB.request({ type: "release_lease" });
+    const leaseOwner = targetFromSnapshot(daemon.state.getSnapshot());
+    const rel = await connB.request({ type: "release_lease", target: leaseOwner });
     expect(rel.ok).toBe(true);
     const tuiSnap = (await connB.request({ type: "get_snapshot" })).data?.snapshot as DaemonSnapshot;
     expect(tuiSnap.status).toBe("tui_lease");
 
-    const acq = await connB.request({ type: "acquire_lease", sessionId: "sess-tui-99", cwd: dir });
+    const staleAcquire = await connB.request({ type: "acquire_lease", sessionId: "stale-session", cwd: dir, target: { ...leaseOwner!, sessionId: "stale-session" } });
+    expect(staleAcquire.ok).toBe(false);
+    const acq = await connB.request({ type: "acquire_lease", sessionId: "sess-tui-99", cwd: dir, target: leaseOwner });
     expect(acq.ok).toBe(true);
     const postSnap = (await connB.request({ type: "get_snapshot" })).data?.snapshot as DaemonSnapshot;
     expect(postSnap.status).toBe("idle");
@@ -952,7 +982,7 @@ done
     const conn = await DaemonConnection.connect(socketPath);
     cleanups.push(() => conn.close());
     await conn.request({ type: "subscribe", role: "watch" });
-    const resume = await conn.request({ type: "goal", op: "resume" });
+    const resume = await conn.request({ type: "goal", op: "resume", target: { sessionId: "sess-mock-1234", promptId: "", orchestrationId: "" } });
     expect(resume.ok).toBe(false);
     expect(daemon.state.getSnapshot().status).toBe("idle");
 
@@ -978,6 +1008,116 @@ done
     expect(daemon.state.getSnapshot().status).toBe("idle");
     expect(daemon.state.getSnapshot().orchestration).toBeUndefined();
     expect((await conn.request({ type: "submit", prompt: "local-command" })).ok).toBe(true);
+  });
+
+  test("workflow-scoped stop changes only the selected persistent loop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-scoped-stop-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    writeLoopRecord(dir, { id: "loop-one", kind: "ralph", objective: "first", status: "running", iteration: 1, maxIterations: 3, verifyGate: false, startedAt: 1, updatedAt: 1 });
+    writeLoopRecord(dir, { id: "loop-two", kind: "ralph", objective: "second", status: "running", iteration: 1, maxIterations: 3, verifyGate: false, startedAt: 2, updatedAt: 2 });
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "daemon.sock");
+    const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, socketPath, statusPath: join(dir, "status"), ompBin: binPath, reapIntervalMs: 0 });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("scoped_stop"));
+    const conn = await DaemonConnection.connect(socketPath);
+    cleanups.push(() => conn.close());
+    const target = targetFromSnapshot(daemon.state.getSnapshot());
+    const stop = await conn.request({ type: "orch_stop", workflowId: "loop-one", target });
+    expect(stop.ok).toBe(true);
+    expect(readLoopRecord(dir, "loop-one")?.status).toBe("stopped");
+    expect(readLoopRecord(dir, "loop-two")?.status).toBe("running");
+    const stale = await conn.request({ type: "orch_stop", workflowId: "loop-two", target: { ...target!, sessionId: "wrong-session" } });
+    expect(stale.ok).toBe(false);
+    expect(stale.code).toBe("stale_target");
+    expect(readLoopRecord(dir, "loop-two")?.status).toBe("running");
+  });
+
+  test("paused goal retains its owner through settling and only the current snapshot can resume it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-goal-pause-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "daemon.sock");
+    const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, socketPath, statusPath: join(dir, "status"), ompBin: binPath, reapIntervalMs: 0 });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("pause_goal"));
+    const conn = await DaemonConnection.connect(socketPath);
+    cleanups.push(() => conn.close());
+    await conn.request({ type: "subscribe", role: "watch" });
+    const initial = targetFromSnapshot(daemon.state.getSnapshot());
+    const goalEnd = new Promise<void>((resolve) => {
+      const off = conn.onFrame((f) => { if (f.type === "turn_ended") { off(); resolve(); } });
+    });
+    const created = await conn.request({ type: "goal", op: "create", objective: "pause-me", spawn: { cwd: dir }, target: initial });
+    expect(created.ok).toBe(true);
+    const active = targetFromSnapshot(daemon.state.getSnapshot());
+    expect(daemon.state.getSnapshot().status).toBe("running");
+    const paused = await conn.request({ type: "goal", op: "pause", target: active });
+    expect(paused.ok).toBe(true);
+    expect(daemon.state.getSnapshot().orchestration?.status).toBe("paused");
+    await goalEnd;
+    const pausedSnapshot = daemon.state.getSnapshot();
+    expect(pausedSnapshot.status).toBe("idle");
+    expect(pausedSnapshot.orchestration?.status).toBe("paused");
+    const denied = await conn.request({ type: "submit", prompt: "unowned turn", target: targetFromSnapshot(pausedSnapshot) });
+    expect(denied.ok).toBe(false);
+    expect(denied.code).toBe("busy");
+    const resumed = await conn.request({ type: "goal", op: "resume", target: targetFromSnapshot(pausedSnapshot) });
+    expect(resumed.ok).toBe(true);
+    const complete = new Promise<void>((resolve) => {
+      const off = conn.onFrame((f) => { if (f.type === "turn_ended") { off(); resolve(); } });
+    });
+    await complete;
+    expect(daemon.state.getSnapshot().status).toBe("idle");
+    expect(daemon.state.getSnapshot().orchestration).toBeUndefined();
+  });
+
+  test("serializes launch admission and rejects stale targets for turns, controls and session switches", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-target-race-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath } = createMockOmpBin(dir);
+    const socketPath = join(dir, "daemon.sock");
+    const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, socketPath, statusPath: join(dir, "status"), ompBin: binPath, reapIntervalMs: 0 });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("target_race"));
+    const conn = await DaemonConnection.connect(socketPath);
+    cleanups.push(() => conn.close());
+    await conn.request({ type: "subscribe", role: "watch" });
+    const initial = targetFromSnapshot(daemon.state.getSnapshot());
+    expect(initial).toBeDefined();
+    const first = conn.request({ type: "submit", prompt: "slow-turn", spawn: { cwd: dir }, target: initial });
+    const second = conn.request({ type: "submit", prompt: "must not start twice", spawn: { cwd: dir }, target: initial });
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.ok).not.toBe(b.ok);
+    expect([a.code, b.code].find((code) => code !== undefined && !["busy", "stale_target"].includes(code))).toBeUndefined();
+    expect(readFileSync(join(dir, "spawn-count.txt"), "utf8").trim().split("\n")).toHaveLength(1);
+    const running = daemon.state.getSnapshot();
+    const current = targetFromSnapshot(running)!;
+    const oldSteer = await conn.request({ type: "steer", message: "stale", target: initial });
+    expect(oldSteer.ok).toBe(false);
+    expect(oldSteer.code).toBe("stale_target");
+    const oldQueue = await conn.request({ type: "follow_up", message: "stale queue", target: initial });
+    expect(oldQueue.ok).toBe(false);
+    expect(oldQueue.code).toBe("stale_target");
+    const oldAbort = await conn.request({ type: "abort", target: { ...current, promptId: "old-prompt" } });
+    expect(oldAbort.ok).toBe(false);
+    expect(oldAbort.code).toBe("stale_target");
+    const deniedSync = await conn.request({ type: "sync_session", sessionId: "other-session", target: { ...current, sessionId: "other-session" } });
+    expect(deniedSync.ok).toBe(false);
+    expect(deniedSync.code).toBe("stale_target");
+    const deniedLoop = await conn.request({ type: "orch_start", kind: "ralph", objective: "another loop", target: current });
+    expect(deniedLoop.ok).toBe(false);
+    expect(deniedLoop.code).toBe("busy");
+    const ended = new Promise<Extract<DaemonServerFrame, { type: "turn_ended" }>>((resolve) => {
+      const off = conn.onFrame((frame) => { if (frame.type === "turn_ended") { off(); resolve(frame); } });
+    });
+    const stopped = await conn.request({ type: "abort", target: current });
+    expect(stopped.ok).toBe(true);
+    await ended;
+    const completedTarget = targetFromSnapshot(daemon.state.getSnapshot())!;
+    const lateAbort = await conn.request({ type: "abort", target: { ...completedTarget, promptId: current.promptId } });
+    expect(lateAbort.ok).toBe(false);
+    expect(lateAbort.code).toBe("stale_target");
   });
 
   test("preserves active daemon session via --resume when a follow-up submit omits sessionId after detach + shell commands", async () => {

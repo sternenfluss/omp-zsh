@@ -117,6 +117,23 @@ export interface DaemonSnapshot {
   updatedAt: number;
 }
 
+export interface DaemonTarget {
+  sessionId?: string;
+  sessionFile?: string;
+  promptId?: string;
+  orchestrationId?: string;
+}
+
+export function targetFromSnapshot(snapshot?: DaemonSnapshot): DaemonTarget | undefined {
+  if (!snapshot) return undefined;
+  return {
+    sessionId: snapshot.sessionId ?? "",
+    sessionFile: snapshot.sessionFile ?? "",
+    promptId: snapshot.activePromptId ?? "",
+    orchestrationId: snapshot.orchestration?.id ?? "",
+  };
+}
+
 export interface OmpSpawnOptions {
   cwd?: string;
   sessionId?: string;
@@ -152,19 +169,20 @@ export type DaemonClientRequest =
       prompt: string;
       images?: RpcImageContent[];
       spawn?: OmpSpawnOptions;
+      target?: DaemonTarget;
     }
-  | { reqId: string; type: "steer"; message: string; images?: RpcImageContent[] }
-  | { reqId: string; type: "follow_up"; message: string; images?: RpcImageContent[] }
-  | { reqId: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
-  | { reqId: string; type: "promote_queued_message"; message: string }
-  | { reqId: string; type: "abort" }
+  | { reqId: string; type: "steer"; message: string; images?: RpcImageContent[]; target?: DaemonTarget }
+  | { reqId: string; type: "follow_up"; message: string; images?: RpcImageContent[]; target?: DaemonTarget }
+  | { reqId: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp"; target?: DaemonTarget }
+  | { reqId: string; type: "promote_queued_message"; message: string; target?: DaemonTarget }
+  | { reqId: string; type: "abort"; target?: DaemonTarget }
   | { reqId: string; type: "abort_and_prompt"; message: string; images?: RpcImageContent[] }
-  | { reqId: string; type: "btw"; question: string; recordId?: string }
+  | { reqId: string; type: "btw"; question: string; recordId?: string; target?: DaemonTarget }
   | { reqId: string; type: "btw_cancel"; recordId?: string }
-  | { reqId: string; type: "set_todos"; phases: TodoPhase[] }
+  | { reqId: string; type: "set_todos"; phases: TodoPhase[]; target?: DaemonTarget }
   | { reqId: string; type: "get_subagents" }
-  | { reqId: string; type: "steer_subagent"; subagentId: string; message: string }
-  | { reqId: string; type: "cancel_subagent"; subagentId: string }
+  | { reqId: string; type: "steer_subagent"; subagentId: string; message: string; target?: DaemonTarget }
+  | { reqId: string; type: "cancel_subagent"; subagentId: string; target?: DaemonTarget }
   | { reqId: string; type: "get_subagent_messages"; subagentId?: string; sessionFile?: string; fromByte?: number }
   | {
       reqId: string;
@@ -173,12 +191,13 @@ export type DaemonClientRequest =
       objective?: string;
       tokenBudget?: number;
       spawn?: OmpSpawnOptions;
+      target?: DaemonTarget;
     }
   | { reqId: string; type: "tan_spawn"; prompt: string; cwd?: string; model?: string }
   | { reqId: string; type: "tan_list" }
   | { reqId: string; type: "tan_show"; workerId: string }
   | { reqId: string; type: "tan_steer"; workerId: string; message: string }
-  | { reqId: string; type: "tan_inject"; workerId: string }
+  | { reqId: string; type: "tan_inject"; workerId: string; target?: DaemonTarget }
   | { reqId: string; type: "tan_cancel"; workerId: string }
   | {
       reqId: string;
@@ -196,15 +215,16 @@ export type DaemonClientRequest =
       ship?: boolean;
       model?: string;
       cwd?: string;
+      target?: DaemonTarget;
     }
   | { reqId: string; type: "orch_status" }
-  | { reqId: string; type: "orch_stop"; reason?: string }
+  | { reqId: string; type: "orch_stop"; reason?: string; workflowId?: string; target?: DaemonTarget }
   | { reqId: string; type: "ui_list" }
   | { reqId: string; type: "ui_claim"; requestId: string }
   | { reqId: string; type: "ui_release"; requestId: string }
   | { reqId: string; type: "ui_response"; requestId: string; response: RpcExtensionUIResponse }
   | { reqId: string; type: "set_hud_pane"; paneId?: string }
-  | { reqId: string; type: "release_lease"; force?: boolean }
+  | { reqId: string; type: "release_lease"; force?: boolean; target?: DaemonTarget }
   | {
       reqId: string;
       type: "acquire_lease";
@@ -212,10 +232,11 @@ export type DaemonClientRequest =
       sessionFile?: string;
       model?: string;
       cwd?: string;
+      target?: DaemonTarget;
     }
-  | { reqId: string; type: "sync_session"; sessionId?: string; sessionFile?: string; model?: string; cwd?: string }
-  | { reqId: string; type: "handoff"; customInstructions?: string; spawn?: OmpSpawnOptions }
-  | { reqId: string; type: "abort_compaction" }
+  | { reqId: string; type: "sync_session"; sessionId?: string; sessionFile?: string; model?: string; cwd?: string; target?: DaemonTarget }
+  | { reqId: string; type: "handoff"; customInstructions?: string; spawn?: OmpSpawnOptions; target?: DaemonTarget }
+  | { reqId: string; type: "abort_compaction"; target?: DaemonTarget }
   | { reqId: string; type: "shutdown" };
 
 export type DaemonServerFrame =

@@ -6,6 +6,7 @@ import {
   getDaemonSocketPath,
   type DaemonClientRequest,
   type DaemonServerFrame,
+  targetFromSnapshot,
   type DaemonSnapshot,
 } from "../daemon/protocol.ts";
 import {
@@ -506,7 +507,7 @@ class HudApp {
       }
       if (code === 24) {
         // Ctrl-X -> abort active turn
-        void this.sendRequest({ reqId: this.nextId(), type: "abort" })
+        void this.sendRequest({ reqId: this.nextId(), type: "abort", target: targetFromSnapshot(this.snapshot) })
           .then(() => this.setFlash("Sent abort to omp"))
           .catch((e) => this.setFlash(`Abort failed: ${e.message}`));
         continue;
@@ -519,6 +520,7 @@ class HudApp {
             reqId: this.nextId(),
             type: "promote_queued_message",
             message: firstFu,
+            target: targetFromSnapshot(this.snapshot),
           })
             .then(() => this.setFlash("Promoted queued follow-up → steer"))
             .catch((e) => this.setFlash(`Promote failed: ${e.message}`));
@@ -538,6 +540,7 @@ class HudApp {
             type: "remove_queued_message",
             message: msg,
             queue: "followUp",
+            target: targetFromSnapshot(this.snapshot),
           })
             .then(() => this.setFlash("Removed queued follow-up"))
             .catch((e) => this.setFlash(`Remove failed: ${e.message}`));
@@ -548,6 +551,7 @@ class HudApp {
             type: "remove_queued_message",
             message: msg,
             queue: "steering",
+            target: targetFromSnapshot(this.snapshot),
           })
             .then(() => this.setFlash("Removed queued steering message"))
             .catch((e) => this.setFlash(`Remove failed: ${e.message}`));
@@ -591,7 +595,7 @@ class HudApp {
 
     try {
       if (mode === "btw") {
-        const res = await this.sendRequest({ reqId: this.nextId(), type: "btw", question: text });
+        const res = await this.sendRequest({ reqId: this.nextId(), type: "btw", question: text, target: targetFromSnapshot(this.snapshot) });
         if (res.type === "response" && !res.ok) {
           this.setFlash(`btw error: ${res.error}`);
         } else {
@@ -607,6 +611,7 @@ class HudApp {
           type: "follow_up",
           message,
           images: images.length > 0 ? images : undefined,
+          target: targetFromSnapshot(this.snapshot),
         });
         if (res.type === "response" && !res.ok) {
           this.setFlash(`Queue error: ${res.error}`);
@@ -622,6 +627,7 @@ class HudApp {
           type: "steer",
           message,
           images: images.length > 0 ? images : undefined,
+          target: targetFromSnapshot(this.snapshot),
         });
         if (res.type === "response" && !res.ok) {
           this.setFlash(`Steer error: ${res.error}`);
@@ -639,6 +645,7 @@ class HudApp {
             sessionId: this.snapshot.sessionId,
             model: this.snapshot.model,
           },
+          target: targetFromSnapshot(this.snapshot),
         });
         if (res.type === "response" && !res.ok) {
           this.setFlash(`Submit error: ${res.error}`);

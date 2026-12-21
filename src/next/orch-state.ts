@@ -717,6 +717,27 @@ export interface StopOrchestrationResult {
   stoppedBoulder?: string;
 }
 
+export function stopLoopById(cwd: string, id: string, reason = "stop_command"): OrchLoopRecord | null {
+  const current = readLoopRecord(cwd, id);
+  if (!current || !["running", "verifying", "paused"].includes(current.status)) return null;
+  const stopped = writeLoopRecord(cwd, { ...current, status: "stopped", lastSummary: `Stopped (${reason})` });
+  appendLedgerEntry(cwd, {
+    kind: "loop_end", loopId: id,
+    verdict: "STOPPED", summary: `Stopped loop ${id} (${reason})`,
+  });
+  return stopped;
+}
+
+export function stopBoulderPlan(cwd: string, slug: string): BoulderState | null {
+  const current = readBoulderState(cwd);
+  if (!current || current.activePlan !== slug || !["executing", "verifying", "planning", "paused"].includes(current.status)) return null;
+  const stopped = writeBoulderState(cwd, { ...current, status: "stopped" });
+  appendLedgerEntry(cwd, {
+    kind: "stop", slug, verdict: "STOPPED", summary: `Stopped Boulder plan ${slug}`,
+  });
+  return stopped;
+}
+
 export function stopAllOrchestration(cwd: string, reason = "stop_command"): StopOrchestrationResult {
   const orchDir = getOrchDir(cwd);
   const stoppedLoops: string[] = [];

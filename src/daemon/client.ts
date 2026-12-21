@@ -43,6 +43,7 @@ import {
   getDaemonLogPath,
   getDaemonSocketPath,
   getDaemonStatusPath,
+  targetFromSnapshot,
   type DaemonClientRequest,
   type DaemonServerFrame,
   type DaemonSnapshot,
@@ -213,6 +214,8 @@ export class DaemonConnection {
     }
   }
 }
+
+export { targetFromSnapshot };
 
 export async function pingDaemon(socketPath: string): Promise<boolean> {
   if (!existsSync(socketPath)) return false;
@@ -1057,7 +1060,7 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     for (const ctrl of activeUiAborts.values()) ctrl.abort();
     activeUiAborts.clear();
     if (sigintCount === 1) {
-      void conn.request({ type: "abort" }).catch(() => {});
+      void conn.request({ type: "abort", target: targetFromSnapshot(latestSnapshot) }).catch(() => {});
       if (isStderrTTY) {
         process.stderr.write(`${DIM_GREY}Aborting turn… (Ctrl-C again to detach)${RESET}\n`);
       }
@@ -1099,13 +1102,13 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
       inlinePromptActive = false;
       if (entry && entry.text) {
         if (entry.mode === "queue") {
-          await conn.request({ type: "follow_up", message: entry.text });
+          await conn.request({ type: "follow_up", message: entry.text, target: targetFromSnapshot(latestSnapshot) });
           process.stderr.write(`${DIM_GREY}  + Queued follow-up: ${entry.text}${RESET}\n`);
         } else if (entry.mode === "btw") {
-          await conn.request({ type: "btw", question: entry.text });
+          await conn.request({ type: "btw", question: entry.text, target: targetFromSnapshot(latestSnapshot) });
           process.stderr.write(`${DIM_GREY}  ; Sent /btw: ${entry.text}${RESET}\n`);
         } else {
-          await conn.request({ type: "steer", message: entry.text });
+          await conn.request({ type: "steer", message: entry.text, target: targetFromSnapshot(latestSnapshot) });
           process.stderr.write(`${DIM_GREY}  ↪ Steered: ${entry.text}${RESET}\n`);
         }
       }
@@ -1658,9 +1661,14 @@ async function cmdSubmit(argv: string[]): Promise<number> {
   try {
     const snapRes = await conn.request({ type: "get_snapshot" });
     const snap = snapRes.ok ? (snapRes.data?.snapshot as DaemonSnapshot | undefined) : undefined;
+    if (!snap) {
+      process.stderr.write("Could not read the active session. Refresh state before submitting.\n");
+      return 1;
+    }
     const { message, images } = extractPromptImages(prompt, spawnOpts.cwd);
 
     // Steer carries only text and images. Never discard launch-time restrictions.
+    const target = targetFromSnapshot(snap);
     if (snap && snap.status === "running") {
       if (spawnOpts.tools || spawnOpts.skills || spawnOpts.systemPrompt || spawnOpts.appendSystemPrompt ||
           spawnOpts.approvalMode || spawnOpts.prewalk || spawnOpts.planYolo || spawnOpts.advisor ||
@@ -1672,6 +1680,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
         type: "steer",
         message,
         images: images.length > 0 ? images : undefined,
+        target,
       });
       if (!steerRes.ok) {
         process.stderr.write(`${RED}${steerRes.error}${RESET}\n`);
@@ -1742,6 +1751,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
           prompt: message,
           images: images.length > 0 ? images : undefined,
           spawn: spawnOpts,
+          target,
         });
         if (!subRes.ok) return { error: subRes.error };
         return {
@@ -1850,7 +1860,9 @@ async function cmdBtw(shellPid: number, socketPath: string, question: string): P
 
   try {
     await conn.request({ type: "subscribe", replay: false, role: "attach" });
-    const res = await conn.request({ type: "btw", question });
+    const current = await conn.request({ type: "get_snapshot" });
+    if (!current.ok || !current.data?.snapshot) return 1;
+    const res = await conn.request({ type: "btw", question, target: targetFromSnapshot(current.data.snapshot as DaemonSnapshot) });
     if (!res.ok) {
       process.stderr.write(`${RED}${res.error}${RESET}\n`);
       return 1;
@@ -2032,10 +2044,13 @@ async function main(): Promise<number> {
     const conn = await DaemonConnection.connect(socketPath);
     try {
       const { message, images } = extractPromptImages(rawMsg);
+      const current = await conn.request({ type: "get_snapshot" });
+      const target = current.ok ? targetFromSnapshot(current.data?.snapshot as DaemonSnapshot) : undefined;
       const res = await conn.request({
         type: subcmd === "steer" ? "steer" : "follow_up",
         message,
         images: images.length > 0 ? images : undefined,
+        target,
       });
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
@@ -2058,7 +2073,13 @@ async function main(): Promise<number> {
     }
     const conn = await DaemonConnection.connect(socketPath);
     try {
-      const res = await conn.request({ type: "abort" });
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) {
+        process.stderr.write(`${RED}Could not read the active session.\n${RESET}`);
+        return 1;
+      }
+      const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+      const res = await conn.request({ type: "abort", target });
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
         return 1;
@@ -2077,8 +2098,15 @@ async function main(): Promise<number> {
     if (await pingDaemon(socketPath)) {
       const conn = await DaemonConnection.connect(socketPath);
       try {
-        const res = await conn.request({ type: "orch_stop", reason }, 5000);
-        if (res.ok && res.data) {
+        const current = await conn.request({ type: "get_snapshot" });
+        if (!current.ok || !current.data?.snapshot) return 1;
+        const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+        const res = await conn.request({ type: "orch_stop", reason, target }, 5000);
+        if (!res.ok) {
+          process.stderr.write(`${RED}${res.error}${RESET}\n`);
+          return 1;
+        }
+        if (res.data) {
           if (res.data.abortedTurn) parts.push("active turn");
           if (res.data.stoppedLoop) parts.push("daemon loop");
           const tanN = Number(res.data.cancelledTan || 0);
@@ -2173,7 +2201,13 @@ async function main(): Promise<number> {
           return 0;
         }
         if (action === "inject") {
-          const res = await conn.request({ type: "tan_inject", workerId });
+          const current = await conn.request({ type: "get_snapshot" });
+          if (!current.ok || !current.data?.snapshot) {
+            process.stderr.write(`${RED}Could not read the active session.\n${RESET}`);
+            return 1;
+          }
+          const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+          const res = await conn.request({ type: "tan_inject", workerId, target });
           if (!res.ok) {
             process.stderr.write(`${RED}${res.error}${RESET}\n`);
             return 1;
@@ -2248,6 +2282,12 @@ async function main(): Promise<number> {
     const sock = await ensureDaemonRunning(shellPid, { cwd, socketPath });
     const conn = await DaemonConnection.connect(sock);
     try {
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) {
+        process.stderr.write(`${RED}Could not read the active session.\n${RESET}`);
+        return 1;
+      }
+      const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
       if (op) {
         const res = await conn.request({
           type: "goal",
@@ -2261,6 +2301,7 @@ async function main(): Promise<number> {
             model,
             scrollbackEnv: collectScrollbackEnv(),
           },
+          target,
         });
         if (!res.ok) {
           process.stderr.write(`${RED}${res.error}${RESET}\n`);
@@ -2294,6 +2335,7 @@ async function main(): Promise<number> {
         ship: parsed.ship,
         model,
         cwd,
+        target,
       });
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
@@ -2382,7 +2424,10 @@ async function main(): Promise<number> {
     if (!(await pingDaemon(socketPath))) return 0;
     const conn = await DaemonConnection.connect(socketPath);
     try {
-      const res = await conn.request({ type: "release_lease", force: Boolean(flags.force) }, 10000);
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) return 1;
+      const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+      const res = await conn.request({ type: "release_lease", force: Boolean(flags.force), target }, 10000);
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
         return 1;
@@ -2397,14 +2442,19 @@ async function main(): Promise<number> {
     if (!(await pingDaemon(socketPath))) return 0;
     const conn = await DaemonConnection.connect(socketPath);
     try {
-      await conn.request({
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) return 1;
+      const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+      const res = await conn.request({
         type: "acquire_lease",
         sessionId: typeof flags.session === "string" ? flags.session : undefined,
         sessionFile: typeof flags.sessionFile === "string" ? flags.sessionFile : undefined,
         model: typeof flags.model === "string" ? flags.model : undefined,
         cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+        target,
       });
-      return 0;
+      if (!res.ok) process.stderr.write(`${RED}${res.error}${RESET}\n`);
+      return res.ok ? 0 : 1;
     } finally {
       conn.close();
     }
@@ -2414,14 +2464,19 @@ async function main(): Promise<number> {
     if (!(await pingDaemon(socketPath))) return 0;
     const conn = await DaemonConnection.connect(socketPath);
     try {
-      await conn.request({
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) return 1;
+      const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+      const res = await conn.request({
         type: "sync_session",
         sessionId: typeof flags.session === "string" ? flags.session : undefined,
         sessionFile: typeof flags.sessionFile === "string" ? flags.sessionFile : undefined,
         model: typeof flags.model === "string" ? flags.model : undefined,
         cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+        target,
       });
-      return 0;
+      if (!res.ok) process.stderr.write(`${RED}${res.error}${RESET}\n`);
+      return res.ok ? 0 : 1;
     } finally {
       conn.close();
     }
@@ -2437,8 +2492,10 @@ async function main(): Promise<number> {
     const onSigint = () => {
       if (aborted) return;
       aborted = true;
-      void conn.request({ type: "abort_compaction" }, 2000).catch(() => {});
-      conn.close();
+      void conn.request({ type: "get_snapshot" }, 1000).then((current) => {
+        const target = current.ok ? targetFromSnapshot(current.data?.snapshot as DaemonSnapshot) : undefined;
+        return conn.request({ type: "abort_compaction", target }, 2000);
+      }).catch(() => {}).finally(() => conn.close());
     };
     try {
       const pingRes = await conn.request({ type: "ping" }, 2000);
@@ -2503,11 +2560,17 @@ async function main(): Promise<number> {
         serviceTier: typeof flags.serviceTier === "string" && flags.serviceTier ? flags.serviceTier : undefined,
       };
 
+      const current = await conn.request({ type: "get_snapshot" });
+      if (!current.ok || !current.data?.snapshot) {
+        process.stderr.write(`${RED}Could not read the active session.${RESET}\n`);
+        return 1;
+      }
       const res = await conn.request(
         {
           type: "handoff",
           customInstructions: focus || undefined,
           spawn: spawnOpts,
+          target: targetFromSnapshot(current.data.snapshot as DaemonSnapshot),
         },
         timeoutMs,
       );
@@ -2585,6 +2648,8 @@ async function main(): Promise<number> {
     const action = (rest[0] || "list").toLowerCase();
     const conn = await DaemonConnection.connect(socketPath);
     try {
+      const current = await conn.request({ type: "get_snapshot" });
+      const target = current.ok ? targetFromSnapshot(current.data?.snapshot as DaemonSnapshot) : undefined;
       if (action === "steer") {
         const subId = rest[1];
         const msg = rest.slice(2).join(" ").trim();
@@ -2592,7 +2657,7 @@ async function main(): Promise<number> {
           process.stderr.write(`${RED}Usage: subagents steer <id> <message>${RESET}\n`);
           return 1;
         }
-        const res = await conn.request({ type: "steer_subagent", subagentId: subId, message: msg });
+        const res = await conn.request({ type: "steer_subagent", subagentId: subId, message: msg, target });
         if (!res.ok) {
           process.stderr.write(`${RED}${res.error}${RESET}\n`);
           return 1;
@@ -2606,7 +2671,7 @@ async function main(): Promise<number> {
           process.stderr.write(`${RED}Usage: subagents cancel <id>${RESET}\n`);
           return 1;
         }
-        const res = await conn.request({ type: "cancel_subagent", subagentId: subId });
+        const res = await conn.request({ type: "cancel_subagent", subagentId: subId, target });
         if (!res.ok) {
           process.stderr.write(`${RED}${res.error}${RESET}\n`);
           return 1;

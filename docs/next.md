@@ -126,6 +126,12 @@ Foreground and background commands use the same grammar. Press Tab on an option 
 :plan execute parser --worktree --bg
 ```
 
+### Live-work controls (M2.1.3)
+
+The daemon rejects controls made from an outdated session, turn or workflow snapshot. A prompt, queue edit, abort, goal operation, TUI lease transition, handoff, worker-result injection and workflow stop can only affect the target that the client observed. Work starts reserve the session during process startup, so two tabs cannot both launch from an idle status.
+
+`:stop` and `:jobs kill all` are deliberate broad stops. `:jobs kill <loop-id|plan-slug>` and Operations Center's loop stop target one saved workflow; single-item stop does not write the workspace-wide stop flag. A stopped turn or paused goal still requires its own appropriate resume path. A stale stop reports an error and changes nothing.
+
 ### Mid-Turn & Daemon Commands
 
 | Command | Action |
@@ -148,7 +154,7 @@ Foreground and background commands use the same grammar. Press Tab on an option 
 | `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review loop) persisting `.omp-zsh/plans/<slug>.md`, syncing session `local://plan.md`, and registering `.omp-zsh/boulder.json` |
 | `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` lifecycle (`$VISUAL`/`$EDITOR` round-trip, checkbox normalization, Momus contract review) |
 | `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks one by one with wisdom notepads (`.omp-zsh/notepads/<slug>/`), independent verification gates before flipping `- [ ]` → `- [x]`, and audit receipts in `.omp-zsh/ledger.jsonl` |
-| `:goal --bg [--budget 50k] <objective>` | Run a native goal in the background. Use `:goal --bg status` to inspect it and `:watch` to follow it. `:goal --bg pause` stops further turns, not work already in flight. Continue a paused goal with `:goal --bg resume`. |
+| `:goal --bg [--budget 50k] <objective>` | Run a native goal in the background. Use `:goal --bg status` to inspect it and `:watch` to follow it. `:goal --bg pause` stops further turns, not work already in flight. Continue a paused goal with `:goal --bg resume`. The daemon keeps ownership while paused and checks the current session before pause, resume or drop. |
 | `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (also reachable via `:goal --loop ...`) |
 | `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shell restarts, view accumulated notepads, or inspect `.omp-zsh/ledger.jsonl` receipts |
 | `:verify [--plan slug] [--qa] [--check CMD] [objective]` | Run standalone deterministic + `code-reviewer` / `qa-executor` / `gate-reviewer` verification audit |
@@ -222,7 +228,8 @@ flowchart LR
 | `src/daemon/protocol.ts` | NDJSON client/server frame types, `$XDG_RUNTIME_DIR/omp-zsh/shell-<pid>.{sock,status,log}` path resolution, flat `key=value` `.status` serializer/parser, and `computeSpawnSignature()` |
 | `src/daemon/state.ts` | Pure state projection (`DaemonStateStore`) for `get_state`, `todo` `TodoToolDetails`, `queue_update`, `subagent_lifecycle`/`subagent_progress`, `message_update`, `btw_delta`/`btw_record`, `prompt_result`, `session_settled`, replay ring buffer (250 frames), plus upstream-parity `todoMatchesAnyDescription()` and `selectCollapsedTodos()` |
 | `src/daemon/ui-broker.ts` | Single-owner `UiBroker` ensuring at most one client owns `/dev/tty` for any interactive `extension_ui_request`; automatically releases claims back to `parked` and rebroadcasts if the claiming client detaches or disconnects |
-| `src/daemon/server.ts` | Per-shell Bun Unix-socket supervisor (`OmpZshDaemon`): owns resident `omp --mode rpc`, drains initial `get_state` before returning from spawn (preventing startup `running` → `idle` races), reuses warm processes across matching `computeSpawnSignature()` turns, enforces `:tui` `release_lease`/`acquire_lease` handoff, reaps itself within 5 s if parent shell PID exits, and deletes `.sock`/`.status` on shutdown |
+| `src/daemon/protocol.ts` | Snapshot-bound `DaemonTarget` for session, file, prompt and workflow identity; all workflow and transport owners use the same version |
+| `src/daemon/server.ts` | Per-shell supervisor with atomic turn admission, stale-target rejection, separate persistent workflow ownership, scoped loop/plan stop and safe TUI leases |
 | `src/daemon/client.ts` | Reusable `DaemonConnection` + CLI entrypoint (`submit`, `watch`, `steer`, `queue`, `abort`, `btw`, `approve`, `hud`, `release-lease`, `acquire-lease`, `sync-session`, `subagents`, `start`/`stop`/`status`), `parseMidTurnKey()` (legacy/CSI-u/`modifyOtherKeys`), `formatStatusBarLine()` (right-aligned, narrow-safe footer), and `AttachSpinner` with partial-line suspend guard |
 | `src/tmux/layout.ts` | Pure split planner (`chooseHudSplit`), `shouldAutoOpenHud()` / `shouldAutocloseHud()`, pane discovery/reuse via `@omp_zsh_hud_shell`, non-focus-stealing `split-window -d`, and pane focus/close helpers |
 | `src/hud/render.ts` | Pure ANSI frame builder (`renderHudLines`, `buildHudScreenBuffer`) for header, approval alert banner, phase-grouped walking-viewport todos with subagent glow (`⚡`), queue chips, subagent list, `/btw` preview, split stream tail, and pinned bottom mini-composer |

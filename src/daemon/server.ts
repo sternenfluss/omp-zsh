@@ -21,7 +21,7 @@ import {
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
-import { readBoulderState, readPlan, stopAllOrchestration } from "../next/orch-state.ts";
+import { readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
 import { resolveLoopGate } from "../next/workflow-options.ts";
 import { runBoulderExecute, runRalphLoop } from "../next/orchestrator.ts";
 import {
@@ -33,6 +33,7 @@ import {
   getDaemonStatusPath,
   type DaemonClientRequest,
   type DaemonServerFrame,
+  type DaemonTarget,
   type OmpSpawnOptions,
   type OrchestrationSummary,
   type TanWorkerSummary,
@@ -209,6 +210,7 @@ export class OmpZshDaemon {
   private tanSeq = 0;
   private activeOrchAbort: AbortController | null = null;
   private activeOrchPromise: Promise<void> | null = null;
+  private pendingRunStart: string | undefined;
 
   constructor(opts: DaemonOptions) {
     this.shellPid = opts.shellPid;
@@ -419,6 +421,36 @@ export class OmpZshDaemon {
     socket.on("error", onDisconnect);
   }
 
+  private staleTarget(target?: DaemonTarget): string | undefined {
+    if (!target) return undefined;
+    const snap = this.state.getSnapshot();
+    if (target.sessionId !== undefined && target.sessionId !== (snap.sessionId ?? "")) {
+      return "The target session changed. Refresh the live state and retry the command.";
+    }
+    if (target.sessionFile !== undefined && target.sessionFile !== (snap.sessionFile ?? "")) {
+      return "The target session file changed. Refresh the live state and retry the command.";
+    }
+    if (target.promptId !== undefined && target.promptId !== (snap.activePromptId ?? "")) {
+      return "The target turn changed or finished. Refresh the live state and retry the command.";
+    }
+    if (target.orchestrationId !== undefined && target.orchestrationId !== (snap.orchestration?.id ?? "")) {
+      return "The target workflow changed or finished. Refresh the live state and retry the command.";
+    }
+    return undefined;
+  }
+
+  private isWorkflowActive(): boolean {
+    const status = this.state.getSnapshot().orchestration?.status;
+    return !!this.activeOrchAbort || status === "running" || status === "verifying" || status === "paused";
+  }
+
+  private rejectStaleTarget(target?: DaemonTarget, replyErr?: (error: string, code?: string) => void): boolean {
+    const error = this.staleTarget(target);
+    if (!error) return false;
+    replyErr?.(error, "stale_target");
+    return true;
+  }
+
   private async handleClientRequest(client: ConnectedClient, req: DaemonClientRequest): Promise<void> {
     const replyOk = (data?: Record<string, unknown>) =>
       this.sendToClient(client, { type: "response", reqId: req.reqId, ok: true, data });
@@ -477,8 +509,9 @@ export class OmpZshDaemon {
         }
 
         case "sync_session": {
-          if (this.state.getSnapshot().status === "running") {
-            replyErr("Cannot sync session while a turn is running.", "busy");
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart || this.state.getSnapshot().status === "running" || this.isWorkflowActive()) {
+            replyErr("Cannot change session while work owns it.", "busy");
             return;
           }
           const prevId = this.state.getSnapshot().sessionId;
@@ -508,6 +541,11 @@ export class OmpZshDaemon {
         }
 
         case "release_lease": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart || this.isWorkflowActive()) {
+            replyErr("A workflow owns this session. Stop or finish it before releasing the TUI lease.", "busy");
+            return;
+          }
           if (this.state.getSnapshot().status === "running" && !req.force) {
             replyErr("A turn is still running in omp-zshd. Run :abort or wait for it to finish before releasing the session lease.", "busy");
             return;
@@ -527,6 +565,11 @@ export class OmpZshDaemon {
         }
 
         case "acquire_lease": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (!this.leaseHeldByTui || this.pendingRunStart || this.state.getSnapshot().status === "running" || this.isWorkflowActive()) {
+            replyErr("Cannot acquire a stale or busy TUI session lease.", "busy");
+            return;
+          }
           this.leaseHeldByTui = false;
           const prevId = this.state.getSnapshot().sessionId;
           if (req.sessionId === "") {
@@ -548,14 +591,18 @@ export class OmpZshDaemon {
         }
 
         case "submit": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (this.leaseHeldByTui) {
             replyErr("Session lease is currently held by :tui.", "tui_lease");
             return;
           }
-          if (this.state.getSnapshot().status === "running") {
-            replyErr("A turn is already running. Use steer or follow_up.", "busy");
+          if (this.pendingRunStart || this.state.getSnapshot().status === "running" || this.isWorkflowActive()) {
+            replyErr("Work already owns this session. Wait for it to finish or use its scoped control.", "busy");
             return;
           }
+          const launchToken = req.reqId;
+          this.pendingRunStart = launchToken;
+          try {
           this.cancelPendingRetry();
           const spawnOpts: OmpSpawnOptions = {
             cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
@@ -596,10 +643,18 @@ export class OmpZshDaemon {
             return;
           }
           replyOk({ promptId, agentInvoked: true });
+          } finally {
+            if (this.pendingRunStart === launchToken) this.pendingRunStart = undefined;
+          }
           return;
         }
 
         case "steer": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.state.getSnapshot().status !== "running" || this.isWorkflowActive()) {
+            replyErr("No steerable resident turn owns this session.", "not_running");
+            return;
+          }
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process to steer.", "not_running");
             return;
@@ -621,6 +676,11 @@ export class OmpZshDaemon {
         }
 
         case "follow_up": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.state.getSnapshot().status !== "running" || this.isWorkflowActive()) {
+            replyErr("No resident turn owns this session queue.", "not_running");
+            return;
+          }
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process to queue follow-up.", "not_running");
             return;
@@ -642,6 +702,7 @@ export class OmpZshDaemon {
         }
 
         case "remove_queued_message": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -665,6 +726,7 @@ export class OmpZshDaemon {
         }
 
         case "promote_queued_message": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -687,6 +749,11 @@ export class OmpZshDaemon {
         }
 
         case "abort": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart) {
+            replyErr("Work is starting. Wait for its owner before aborting.", "busy");
+            return;
+          }
           if (this.retryActive) {
             const pid = this.activePromptId;
             this.cancelPendingRetry();
@@ -704,6 +771,7 @@ export class OmpZshDaemon {
         }
 
         case "abort_compaction": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyOk({ aborted: false });
             return;
@@ -714,6 +782,11 @@ export class OmpZshDaemon {
         }
 
         case "handoff": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart || this.isWorkflowActive()) {
+            replyErr("A workflow owns this session. Stop or finish it before :handoff.", "busy");
+            return;
+          }
           if (this.leaseHeldByTui) {
             replyErr("Session lease is currently held by :tui.", "tui_lease");
             return;
@@ -773,6 +846,11 @@ export class OmpZshDaemon {
         }
 
         case "btw": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart) {
+            replyErr("Work is starting. Wait before opening a side question.", "busy");
+            return;
+          }
           if (!this.ompProc || this.ompStdinClosed) {
             if (this.leaseHeldByTui) {
               replyErr("Session lease is held by :tui.", "tui_lease");
@@ -816,6 +894,7 @@ export class OmpZshDaemon {
         }
 
         case "set_todos": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -847,6 +926,7 @@ export class OmpZshDaemon {
         }
 
         case "steer_subagent": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -869,6 +949,7 @@ export class OmpZshDaemon {
         }
 
         case "cancel_subagent": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -910,12 +991,35 @@ export class OmpZshDaemon {
         }
 
         case "goal": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
           if (this.leaseHeldByTui) {
             replyErr("Session lease is currently held by :tui.", "tui_lease");
             return;
           }
           const startsGoal = req.op === "create" || req.op === "resume";
           const snap = this.state.getSnapshot();
+          if (this.pendingRunStart && !startsGoal) {
+            replyErr("Work is starting. Wait for its owner before controlling a goal.", "busy");
+            return;
+          }
+          if (this.isWorkflowActive() && snap.orchestration?.kind !== "goal") {
+            replyErr("Another workflow owns this session.", "busy");
+            return;
+          }
+          const resumesPausedGoal = req.op === "resume" && snap.orchestration?.kind === "goal" && snap.orchestration.status === "paused";
+          if (startsGoal && (this.pendingRunStart || (this.isWorkflowActive() && !resumesPausedGoal))) {
+            replyErr("Another workflow owns this session. Finish or stop it before starting a goal.", "busy");
+            return;
+          }
+          if (startsGoal && snap.status === "running") {
+            replyErr("A turn is already running. Wait for it to finish or use :stop.", "busy");
+            return;
+          }
+          if (startsGoal && snap.sessionId && req.spawn?.sessionId && req.spawn.sessionId !== snap.sessionId) {
+            replyErr("The requested goal session is no longer the active session.", "stale_target");
+            return;
+          }
+          if (startsGoal) this.pendingRunStart = req.reqId;
           if (snap.status === "running") {
             if (startsGoal || (req.spawn?.sessionId && req.spawn.sessionId !== snap.sessionId)) {
               replyErr("A turn is already running. Wait for it to finish or use :stop.", "busy");
@@ -923,7 +1027,12 @@ export class OmpZshDaemon {
             }
             // Status, pause and drop must target the live child, not respawn it.
           } else {
-            await this.ensureOmpChild({ cwd: snap.cwd, ...req.spawn });
+            try {
+              await this.ensureOmpChild({ cwd: snap.cwd, ...req.spawn });
+            } catch (error) {
+              if (this.pendingRunStart === req.reqId) this.pendingRunStart = undefined;
+              throw error;
+            }
           }
           const goalId = this.nextRpcId("goal");
           const goalFrame: Record<string, unknown> = {
@@ -963,8 +1072,15 @@ export class OmpZshDaemon {
               this.finishTurn(undefined, "error", error instanceof Error ? error.message : String(error), true);
             }
             throw error;
+          } finally {
+            if (this.pendingRunStart === req.reqId) this.pendingRunStart = undefined;
           }
-          if (req.op === "pause" || req.op === "drop") {
+          if (req.op === "pause" && this.state.getSnapshot().orchestration?.kind === "goal") {
+            const current = this.state.getSnapshot().orchestration!;
+            this.state.setOrchestration({ ...current, status: "paused" });
+            this.writeStatusFile();
+            this.scheduleStateBroadcast(true);
+          } else if (req.op === "drop") {
             this.state.setOrchestration(undefined);
             this.writeStatusFile();
             this.scheduleStateBroadcast(true);
@@ -1022,6 +1138,13 @@ export class OmpZshDaemon {
         }
 
         case "tan_inject": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart || this.isWorkflowActive()) {
+            replyErr(this.pendingRunStart
+              ? "Work is starting. Wait for its owner before injecting worker output."
+              : "The main session is owned by a persistent workflow; inspect or stop that workflow before injecting worker output.", "busy");
+            return;
+          }
           const handle = this.tanWorkers.get(req.workerId);
           if (!handle) {
             replyErr(`Unknown tan worker '${req.workerId}'.`, "not_found");
@@ -1056,6 +1179,11 @@ export class OmpZshDaemon {
         }
 
         case "orch_start": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart || this.state.getSnapshot().status === "running" || this.isWorkflowActive()) {
+            replyErr("A turn is already running. Wait for it to finish before starting a workflow.", "busy");
+            return;
+          }
           if (this.activeOrchAbort) {
             replyErr("An orchestration loop is already running in this daemon. Run :stop first.", "busy");
             return;
@@ -1182,7 +1310,51 @@ export class OmpZshDaemon {
         }
 
         case "orch_stop": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (this.pendingRunStart) {
+            replyErr("Work is starting. Wait for its owner to appear before stopping it.", "busy");
+            return;
+          }
           const reason = req.reason || "stop_command";
+          if (req.workflowId) {
+            const snap = this.state.getSnapshot();
+            const current = snap.orchestration;
+            const cwd = snap.cwd;
+            const record = readLoopRecord(cwd, req.workflowId);
+            const ownsWorkflow = current?.id === req.workflowId || current?.planSlug === req.workflowId;
+            const ownsLoopRecord = !!this.activeOrchAbort && !!record && current?.kind === record.kind &&
+              current.objective === record.objective && record.sessionId === snap.sessionId;
+            const activeOwner = ownsWorkflow || ownsLoopRecord;
+            const livePlan = !!this.activeOrchAbort && ownsWorkflow && current?.kind === "ulw-execute";
+            let stoppedLoop = false;
+            let abortedTurn = false;
+            if (activeOwner && this.activeOrchAbort) {
+              this.activeOrchAbort.abort();
+              this.activeOrchAbort = null;
+              stoppedLoop = true;
+            } else {
+              stoppedLoop = Boolean(stopLoopById(cwd, req.workflowId, reason));
+            }
+            const stoppedPlan = livePlan ? null : stopBoulderPlan(cwd, req.workflowId);
+            if (activeOwner && current) {
+              if (current.kind === "goal" && this.ompProc && !this.ompStdinClosed) {
+                if (this.state.getSnapshot().status === "running") {
+                  this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
+                  abortedTurn = true;
+                }
+                this.sendOmpFrame({ id: this.nextRpcId("goal-stop"), type: "goal", op: "pause" });
+              }
+              this.state.setOrchestration({ ...current, status: "stopped" });
+            }
+            if (!activeOwner && !stoppedLoop && !stoppedPlan) {
+              replyErr(`No active workflow '${req.workflowId}'.`, "not_found");
+              return;
+            }
+            this.writeStatusFile();
+            this.scheduleStateBroadcast(true);
+            replyOk({ abortedTurn, stoppedLoop, stoppedBoulder: stoppedPlan?.activePlan || null, cancelledTan: 0, workflowId: req.workflowId });
+            return;
+          }
           let abortedTurn = false;
           if (this.state.getSnapshot().status === "running" && this.ompProc && !this.ompStdinClosed) {
             this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
@@ -1200,7 +1372,7 @@ export class OmpZshDaemon {
           const cancelledTan = this.stopAllTanWorkers();
           const fsStopped = stopAllOrchestration(this.state.getSnapshot().cwd, reason);
           const curOrch = this.state.getSnapshot().orchestration;
-          if (curOrch && (curOrch.status === "running" || curOrch.status === "verifying")) {
+          if (curOrch && (curOrch.status === "running" || curOrch.status === "verifying" || curOrch.status === "paused")) {
             this.state.setOrchestration({ ...curOrch, status: "stopped" });
           }
           this.writeStatusFile();
@@ -1734,7 +1906,7 @@ export class OmpZshDaemon {
     const model = snap.model || (sessionFile ? readSessionModel(sessionFile) || undefined : undefined);
     this.state.setSessionMeta({ sessionId, sessionFile, model });
     if (sessionSettled && !this.leaseHeldByTui) {
-      if (snap.orchestration?.kind === "goal") this.state.setOrchestration(undefined);
+      if (snap.orchestration?.kind === "goal" && snap.orchestration.status !== "paused") this.state.setOrchestration(undefined);
       this.state.setStatus("idle");
       this.activePromptId = undefined;
       this.promptResultSeen = false;

@@ -321,7 +321,7 @@ Follow the [delivery order and acceptance criteria](workflow-intent.md#5-deliver
 
 1. **M2.1.1 — implemented:** shared workflow parsing, option completion and foreground/background routing, including the user-supplied `--` boundary.
 2. **M2.1.2 — implemented:** actor and modifier resolution, native keyword review and [ZLE previews](next.md#intent-preview-and-guarded-enter). Stationary gradients by default; opt-in native right-to-left and plugin left-to-right shimmer. `off` leaves confirmation intact.
-3. **M2.1.3 — planned:** revalidate live targets at submit and preserve each workflow's pause, stop, retry and resume rules across Zsh and HUD.
+3. **M2.1.3 — implemented:** daemon-minted session/turn/workflow snapshot targets, atomic launch reservation, owner-preserving goal pause/resume, and workflow-scoped loop stop. See [live control behavior](workflow-intent.md#3-consolidation-decisions).
 4. **M2.1.4 — planned:** extend motion to live working rows and additional P2 candidates after PTY, accessibility and no-extra-submission checks. Keep a single moving span per surface.
 
 ### Phase `Next M3` — Semantic Categories, Fallback Routing & Workflows (`v2-next`)
