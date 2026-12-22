@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isThinkingLevel } from "./models.ts";
 import {
   FZF_BASE_ARGS,
   canUseInteractiveFzf,
@@ -283,6 +284,12 @@ export const BUILTIN_META_COMMANDS = new Set([
   "ok",
   "init",
   "green",
+  "profile",
+  "route",
+  "refactor",
+  "deslop",
+  "init-deep",
+  "research",
   "autoresearch",
   "ar",
   "test",
@@ -880,21 +887,9 @@ export function resolveAgentModelSelector(
   return raw;
 }
 
-const VALID_THINKING_SUFFIXES = new Set([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "auto",
-]);
-
 function hasThinkingSuffix(spec: string): boolean {
   const idx = spec.lastIndexOf(":");
-  if (idx === -1) return false;
-  return VALID_THINKING_SUFFIXES.has(spec.slice(idx + 1).toLowerCase());
+  return idx >= 0 && isThinkingLevel(spec.slice(idx + 1).toLowerCase());
 }
 
 /**
@@ -2214,26 +2209,24 @@ export interface CustomCommandEntry {
   description: string;
   source: "project" | "user";
   filePath: string;
+  body: string;
+  agent?: string;
+  model?: string;
+  subagent: boolean;
 }
 
-function parseCustomCommandDescription(raw: string): string {
-  const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  let body = raw;
-  if (fmMatch) {
-    try {
-      const parsed = asRecord(Bun.YAML.parse(fmMatch[1]));
-      const desc = asString(parsed?.description);
-      if (desc) return desc;
-    } catch {
-      // ignore malformed frontmatter
-    }
-    body = fmMatch[2] ?? "";
-  }
-  for (const line of body.split(/\r?\n/)) {
-    const cleaned = line.replace(/^#+\s*/, "").trim();
-    if (cleaned) return truncateText(cleaned, 72);
-  }
-  return "Custom omp slash command";
+function parseCommandTemplate(raw: string) {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)(?:\r?\n|$)([\s\S]*)$/);
+  const meta = fm ? asRecord(Bun.YAML.parse(fm[1]!)) : undefined;
+  const body = (fm ? fm[2]! : raw).trim();
+  const firstLine = body.split(/\r?\n/, 1)[0]?.replace(/^#+\s*/, "").trim();
+  return {
+    body,
+    description: asString(meta?.description) || truncateText(firstLine || "Custom omp slash command", 72),
+    agent: asString(meta?.agent),
+    model: asString(meta?.model),
+    subagent: meta?.subagent === true,
+  };
 }
 
 export function discoverCustomCommands(
@@ -2260,7 +2253,7 @@ export function discoverCustomCommands(
         const content = readFileSync(filePath, "utf8");
         byName.set(name, {
           name,
-          description: parseCustomCommandDescription(content),
+          ...parseCommandTemplate(content),
           source,
           filePath,
         });
@@ -2356,7 +2349,7 @@ async function main(): Promise<number> {
       const tsv = Boolean(flags["--tsv"]);
       for (const c of cmds) {
         if (tsv) {
-          process.stdout.write(`/${c.name}\t[cmd:${c.source}] ${c.description}\n`);
+          if (!BUILTIN_META_COMMANDS.has(c.name)) process.stdout.write(`${c.name}\t[cmd:${c.source}] ${c.description}\n`);
         } else {
           process.stdout.write(`/${c.name}  ${c.description} (${c.source})\n`);
         }

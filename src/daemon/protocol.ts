@@ -135,6 +135,8 @@ export function targetFromSnapshot(snapshot?: DaemonSnapshot): DaemonTarget | un
 }
 
 export interface OmpSpawnOptions {
+  /** Per-turn retry policy. Not an OMP flag or part of the child signature. */
+  fallbackModels?: string[];
   cwd?: string;
   sessionId?: string;
   model?: string;
@@ -193,7 +195,7 @@ export type DaemonClientRequest =
       spawn?: OmpSpawnOptions;
       target?: DaemonTarget;
     }
-  | { reqId: string; type: "tan_spawn"; prompt: string; cwd?: string; model?: string }
+  | { reqId: string; type: "tan_spawn"; prompt: string; cwd?: string; model?: string; agent?: string }
   | { reqId: string; type: "tan_list" }
   | { reqId: string; type: "tan_show"; workerId: string }
   | { reqId: string; type: "tan_steer"; workerId: string; message: string }

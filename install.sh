@@ -233,7 +233,7 @@ fi
 
 resolve_latest_tag() {
   git ls-remote --tags --sort=-v:refname "$1" 'refs/tags/v[0-9]*' 2>/dev/null \
-    | awk '!/\^\{\}$/ { sub(/^refs\/tags\//, "", $2); print $2; exit }'
+    | awk '{ sub(/^refs\/tags\//, "", $2) } $2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit }'
 }
 
 TARGET_REF=""

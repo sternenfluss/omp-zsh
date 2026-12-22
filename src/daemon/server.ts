@@ -3,6 +3,7 @@ import { chmodSync, existsSync, renameSync, rmSync, writeFileSync } from "node:f
 import { createServer, type Server, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
 import { GOAL_RPC_CONFIG } from "../goal.ts";
+import { compileAgentRunnerArgs, discoverAgents, findAgentByName } from "../agents.ts";
 import { splitModelSpec } from "../models.ts";
 import {
   RpcFrameDecoder,
@@ -10,7 +11,7 @@ import {
   isFireAndForgetUiMethod,
   type RpcExtensionUIRequest,
 } from "../rpc-ui.ts";
-import { extractSessionIdFromFile, findSessionFile, readSessionModel } from "../session.ts";
+import { extractSessionIdFromFile, findSessionFile, getAgentDir, readSessionModel } from "../session.ts";
 import {
   computeRetryDelayMs,
   formatRetryDuration,
@@ -23,6 +24,7 @@ import { detectScrollbackBackend } from "../next/scrollback.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
 import { readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
 import { resolveLoopGate } from "../next/workflow-options.ts";
+import { isFallbackEligible } from "../next/routing.ts";
 import { runBoulderExecute, runRalphLoop } from "../next/orchestrator.ts";
 import {
   computeSpawnSignature,
@@ -193,13 +195,14 @@ export class OmpZshDaemon {
   private readonly pendingPromptAcks = new Set<string>();
 
   private activePromptId: string | undefined;
-  private promptResultSeen = false;
+  private pendingSettlement?: Record<string, unknown>;
   private leaseHeldByTui = false;
   private lastAssistantErrorMessage: string | undefined;
   private activeTurnPromptText: string | undefined;
   private activeTurnImages: Array<{ type: "image"; mimeType: string; data: string }> | undefined;
   private activeTurnSpawnOpts: OmpSpawnOptions | undefined;
   private retryAttempt = 0;
+  private retryFallbackIndex = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTickTimer: ReturnType<typeof setInterval> | undefined;
   private retryActive = false;
@@ -611,12 +614,13 @@ export class OmpZshDaemon {
           await this.ensureOmpChild(spawnOpts);
           const promptId = this.nextRpcId("prompt");
           this.activePromptId = promptId;
-          this.promptResultSeen = false;
+          this.pendingSettlement = undefined;
           this.lastAssistantErrorMessage = undefined;
           this.activeTurnPromptText = req.prompt;
           this.activeTurnImages = req.images;
           this.activeTurnSpawnOpts = spawnOpts;
           this.retryAttempt = 0;
+          this.retryFallbackIndex = 0;
           this.state.clearReplayForNewTurn();
           this.state.setStatus("running", promptId);
           this.writeStatusFile();
@@ -824,7 +828,7 @@ export class OmpZshDaemon {
           }
           const promptId = this.nextRpcId("prompt");
           this.activePromptId = promptId;
-          this.promptResultSeen = false;
+          this.pendingSettlement = undefined;
           this.state.setStatus("running", promptId);
           this.writeStatusFile();
           const cmd: Record<string, unknown> = {
@@ -1047,7 +1051,7 @@ export class OmpZshDaemon {
           if (startsGoal) {
             // Goal continuations are autonomous: session_settled ends the run,
             // and no prompt_result will ever carry the goal command's ID.
-            this.promptResultSeen = false;
+            this.pendingSettlement = undefined;
             this.state.clearReplayForNewTurn();
             this.state.setStatus("running");
             this.state.setOrchestration({
@@ -1095,7 +1099,7 @@ export class OmpZshDaemon {
             replyErr("tan_spawn requires a non-empty prompt.");
             return;
           }
-          const worker = this.spawnTanWorker(prompt, req.cwd || this.state.getSnapshot().cwd, req.model);
+          const worker = this.spawnTanWorker(prompt, req.cwd || this.state.getSnapshot().cwd, req.model, req.agent);
           replyOk({ worker });
           return;
         }
@@ -1503,11 +1507,14 @@ export class OmpZshDaemon {
         ? { ...opts, sessionId: activeSession }
         : opts;
     const nextSig = computeSpawnSignature(effectiveOpts);
+    const modelChange = opts.model && opts.model !== this.currentSpawnModel ? splitModelSpec(opts.model) : undefined;
 
     const needsRestart =
       !this.ompProc ||
       this.ompStdinClosed ||
       nextSig !== this.currentSpawnSig ||
+      // Only the CLI resolves unqualified model selectors. RPC needs a provider and exact ID.
+      (modelChange && !modelChange.model.includes("/")) ||
       Boolean(effectiveOpts.termContextEnv?.[ENV_TERM_COMMANDS]) ||
       (requestedSession !== undefined && activeSession !== undefined && requestedSession !== activeSession) ||
       (explicitNewSession && activeSession !== undefined);
@@ -1518,31 +1525,23 @@ export class OmpZshDaemon {
       return;
     }
     // Warm resident reuse: apply dynamic model / thinking / tier changes over RPC
-    if (opts.model && opts.model !== this.currentSpawnModel) {
-      const { model, thinking } = splitModelSpec(opts.model);
-      if (model) {
-        const slashIdx = model.indexOf("/");
-        if (slashIdx > 0) {
-          const provider = model.slice(0, slashIdx);
-          const modelId = model.slice(slashIdx + 1);
-          const payload: Record<string, unknown> = {
-            id: this.nextRpcId("set-model"),
-            type: "set_model",
-            provider,
-            modelId,
-          };
-          if (thinking) payload.thinkingLevel = thinking;
-          await this.sendRpcAndWait(payload, 10000).catch(() => {});
-          this.currentSpawnModel = opts.model;
-          if (thinking) this.currentSpawnThinking = thinking;
-        }
-      }
-    }
-    if (opts.thinking && opts.thinking !== this.currentSpawnThinking) {
-      await this.sendRpcAndWait(
+    const thinking = modelChange?.thinking || opts.thinking;
+    if (modelChange) {
+      const slash = modelChange.model.indexOf("/");
+      const response = await this.sendRpcAndWait({
+        id: this.nextRpcId("set-model"), type: "set_model",
+        provider: modelChange.model.slice(0, slash), modelId: modelChange.model.slice(slash + 1),
+        thinkingLevel: thinking,
+      }, 10000);
+      if (response.success !== true) throw new Error(String(response.error || `Could not select ${opts.model}`));
+      this.currentSpawnModel = opts.model;
+      this.currentSpawnThinking = thinking;
+    } else if (opts.thinking && !splitModelSpec(opts.model || "").thinking && opts.thinking !== this.currentSpawnThinking) {
+      const response = await this.sendRpcAndWait(
         { id: this.nextRpcId("set-thinking"), type: "set_thinking_level", level: opts.thinking },
         10000,
-      ).catch(() => {});
+      );
+      if (response.success !== true) throw new Error(String(response.error || `Could not select ${opts.thinking}`));
       this.currentSpawnThinking = opts.thinking;
     }
     const desiredTier = opts.serviceTier || "";
@@ -1802,6 +1801,12 @@ export class OmpZshDaemon {
     if (!isRetryableError({ error: errObj, message: combinedMsg })) {
       return false;
     }
+    const nextModel = this.activeTurnSpawnOpts?.fallbackModels?.[this.retryFallbackIndex];
+    const fallback = nextModel && isFallbackEligible({ error: errObj, message: combinedMsg }) ? nextModel : undefined;
+    if (fallback) {
+      this.retryFallbackIndex++;
+      this.activeTurnSpawnOpts = { ...this.activeTurnSpawnOpts, model: fallback };
+    }
     const retryAfterMs = parseRetryAfterMs({ error: errObj, message: combinedMsg });
     const delayMs = computeRetryDelayMs(this.retryAttempt, policy, { retryAfterMs });
     this.retryAttempt++;
@@ -1819,7 +1824,7 @@ export class OmpZshDaemon {
       this.scheduleStateBroadcast(true);
     };
 
-    const notice = `Transient error — retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C / :abort to cancel)…`;
+    const notice = `Transient error — retrying${fallback ? ` on ${fallback}` : ""} (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C / :abort to cancel)…`;
     const notifyFrame: Record<string, unknown> = {
       type: "extension_ui_request",
       method: "notify",
@@ -1851,19 +1856,17 @@ export class OmpZshDaemon {
   private async dispatchRetryAttempt(promptId: string | undefined): Promise<void> {
     const pid = promptId || this.activePromptId || this.nextRpcId("prompt");
     this.activePromptId = pid;
-    this.promptResultSeen = false;
+    this.pendingSettlement = undefined;
     this.lastAssistantErrorMessage = undefined;
     this.state.setActivity("Retrying turn...", false);
     this.scheduleStateBroadcast(true);
 
     try {
-      if (!this.ompProc || this.ompStdinClosed) {
-        const spawnOpts: OmpSpawnOptions = {
-          ...(this.activeTurnSpawnOpts || {}),
-          cwd: this.activeTurnSpawnOpts?.cwd || this.state.getSnapshot().cwd,
-        };
-        await this.ensureOmpChild(spawnOpts);
-      }
+      const spawnOpts: OmpSpawnOptions = {
+        ...(this.activeTurnSpawnOpts || {}),
+        cwd: this.activeTurnSpawnOpts?.cwd || this.state.getSnapshot().cwd,
+      };
+      await this.ensureOmpChild(spawnOpts);
       const snap = this.state.getSnapshot();
       const hasPersistedSession = Boolean(
         snap.sessionId && (snap.sessionFile || findSessionFile(snap.sessionId)),
@@ -1909,8 +1912,9 @@ export class OmpZshDaemon {
       if (snap.orchestration?.kind === "goal" && snap.orchestration.status !== "paused") this.state.setOrchestration(undefined);
       this.state.setStatus("idle");
       this.activePromptId = undefined;
-      this.promptResultSeen = false;
+      this.pendingSettlement = undefined;
       this.retryAttempt = 0;
+      this.retryFallbackIndex = 0;
       this.activeTurnPromptText = undefined;
       this.activeTurnImages = undefined;
       this.activeTurnSpawnOpts = undefined;
@@ -2014,8 +2018,11 @@ export class OmpZshDaemon {
       return;
     }
 
+    // OMP may follow an already-settled prompt_result with session_settled.
+    // Only an explicitly unsettled prompt needs that second terminal signal.
+    if (type === "session_settled" && this.activePromptId && !this.pendingSettlement) return;
     const wasRunning = this.state.getSnapshot().status === "running";
-    const projection = this.state.applyRpcFrame(frame);
+    const projection = this.state.applyRpcFrame(frame, !!this.activePromptId);
 
     // Record streamable frames in replay buffer for late-attaching :watch / HUD clients
     if (
@@ -2043,36 +2050,24 @@ export class OmpZshDaemon {
       this.broadcast({ type: "rpc_event", event: frame });
     }
 
-    if (type === "prompt_result") {
-      const promptId = typeof frame.id === "string" ? frame.id : this.activePromptId;
-      const matchesActive = this.activePromptId
-        ? !promptId || promptId === this.activePromptId
-        : wasRunning;
-      if (matchesActive) {
-        this.promptResultSeen = true;
-        if (promptId) this.pendingPromptAcks.delete(promptId);
-        const status: "completed" | "aborted" | "error" =
-          frame.status === "aborted" ? "aborted" : frame.status === "error" ? "error" : "completed";
-        const errMsg = status === "error" ? extractPromptResultError(frame.error) : undefined;
-        const settled = frame.sessionSettled !== false;
-        void this.refreshStateFromOmp().finally(() => {
-          if (status === "error" && this.scheduleTurnRetry(promptId, frame.error, errMsg)) {
-            return;
-          }
-          this.finishTurn(promptId, status, errMsg, settled);
-        });
+    if (type === "prompt_result" || type === "session_settled") {
+      const outcome = type === "prompt_result" ? frame : this.pendingSettlement;
+      const promptId = typeof outcome?.id === "string" ? outcome.id : this.activePromptId;
+      if (this.activePromptId ? promptId !== this.activePromptId : !wasRunning) return;
+      if (promptId) this.pendingPromptAcks.delete(promptId);
+      if (type === "prompt_result" && frame.sessionSettled === false) {
+        this.pendingSettlement = frame;
+        return;
       }
-      return;
-    }
-
-    if (type === "session_settled") {
-      // Ignore a stale `session_settled` from a prior autonomous turn while an explicit
-      // client prompt (`activePromptId`) has not yet received its own `prompt_result`.
-      if (this.promptResultSeen || (wasRunning && !this.activePromptId)) {
-        void this.refreshStateFromOmp().finally(() => {
-          this.finishTurn(this.activePromptId, "completed", undefined, true);
-        });
-      }
+      this.pendingSettlement = undefined;
+      const status = outcome?.status === "aborted" ? "aborted" : outcome?.status === "error" ? "error" : "completed";
+      const errMsg = status === "error" ? extractPromptResultError(outcome?.error) : undefined;
+      const owner = this.activePromptId;
+      void this.refreshStateFromOmp().finally(() => {
+        if (this.activePromptId !== owner) return;
+        if (status === "error" && this.scheduleTurnRetry(promptId, outcome?.error, errMsg)) return;
+        this.finishTurn(promptId, status, errMsg, true);
+      });
       return;
     }
 
@@ -2098,7 +2093,7 @@ export class OmpZshDaemon {
     this.scheduleStateBroadcast(true);
   }
 
-  private spawnTanWorker(prompt: string, cwd: string, model?: string): TanWorkerSummary {
+  private spawnTanWorker(prompt: string, cwd: string, model?: string, agentName?: string): TanWorkerSummary {
     const id = `tan-${++this.tanSeq}`;
     const summary: TanWorkerSummary = {
       id,
@@ -2109,6 +2104,20 @@ export class OmpZshDaemon {
     };
     const bin = this.ompBin || this.env.OMP_ZSH_OMP_BIN?.trim() || "omp";
     const cmd = [bin, "--mode", "rpc", "--no-session"];
+    if (agentName) {
+      const agentDir = getAgentDir(this.env);
+      const agent = findAgentByName(discoverAgents(cwd, agentDir), agentName);
+      if (!agent || agent.disabled) throw new Error(`Unknown or disabled worker agent: ${agentName}`);
+      const compiled = compileAgentRunnerArgs(agent, { cwd, agentDir, hasModelOverride: Boolean(model) });
+      cmd.push(...compiled.runnerArgs);
+      if (compiled.resolvedModel) {
+        const spec = splitModelSpec(compiled.resolvedModel);
+        if (spec.thinking) {
+          cmd[cmd.indexOf("--model") + 1] = spec.model;
+          cmd.push("--thinking", spec.thinking);
+        }
+      }
+    }
     if (model) {
       const { model: m, thinking } = splitModelSpec(model);
       if (m) cmd.push("--model", m);

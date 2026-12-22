@@ -952,7 +952,7 @@ if [ -n "${OMP_ZSH_MODEL_OVERRIDE:-}" ]; then
 elif [ -n "$sess_model" ]; then
   if [ -n "$sess_tl" ]; then
     case "$sess_model" in
-      *:off|*:minimal|*:low|*:medium|*:high|*:xhigh|*:max|*:auto) raw_spec="$sess_model" ;;
+      *:off|*:minimal|*:low|*:medium|*:high|*:xhigh|*:max|*:persistent|*:auto) raw_spec="$sess_model" ;;
       *) raw_spec="${sess_model}:${sess_tl}" ;;
     esac
   else
@@ -1035,7 +1035,7 @@ fi
 base_model="$raw_spec"
 effort=""
 case "$raw_spec" in
-  *:off|*:minimal|*:low|*:medium|*:high|*:xhigh|*:max|*:auto)
+  *:off|*:minimal|*:low|*:medium|*:high|*:xhigh|*:max|*:persistent|*:auto)
     effort="${raw_spec##*:}"
     base_model="${raw_spec%:*}"
     ;;
@@ -1129,6 +1129,7 @@ case "$effort" in
   high)    effort_glyph="▆"; effort_color='\033[35m';         effort_upper="HIGH" ;;
   xhigh)   effort_glyph="▇"; effort_color='\033[1;35m';       effort_upper="XHIGH" ;;
   max)     effort_glyph="█"; effort_color='\033[1;31m';       effort_upper="MAX" ;;
+  persistent) effort_glyph="∞"; effort_color='\033[1;35m';    effort_upper="PERSISTENT" ;;
 esac
 
 tier_glyph=""

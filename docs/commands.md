@@ -67,7 +67,7 @@ For `:test` and `:lint`, an explicit command takes precedence. If omitted, `src/
 | `:config-model [--project] [spec\|q]` | `:cm [-p] [spec\|q]` | Persist `modelRoles.default` globally (`~/.omp/agent/config.yml`) or per-project (`--project` / `-p` -> `<cwd>/.omp/config.yml`). Supports `fzf` picker (no arg), `--all`, `:effort` shorthand, `list`, and `--project reset`. Also switches the active session immediately when run in a session. |
 | `:modelpreset [list\|save\|switch\|delete] [name]` | `:preset`, `:mp` | Interactive `fzf` browser over saved `config.yml` model presets (showing role overrides + thinking in preview; `Enter`: select the preset, `Ctrl-N`: save current config, `Ctrl-D`: delete). On omp 19.6.1+, switching selects `modelPreset` without overwriting base settings and syncs the effective model; older omp versions persist the preset's role values directly for compatibility. |
 | `:effort` | `:ef` | Show current active thinking effort and valid levels |
-| `:effort <level>` | `:ef <level>` | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto`) |
+| `:effort <level>` | `:ef <level>` | Set thinking effort on the active/default model (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`) |
 | `:effort pick` | `:ef pick` | Open interactive `fzf` picker for thinking levels |
 | `:effort reset` | `:ef reset`, `:effort default` | Clear `OMP_ZSH_MODEL_OVERRIDE` |
 | `:fast [on\|ultra\|off\|status]` | — | Toggle fast/priority (`priority`) or ultrafast (`ultrafast`) service tier via `OMP_ZSH_SERVICE_TIER` (`--service-tier`). Shown in Starship prompt (`⚡`/`⚡⚡`) and `:info`. |

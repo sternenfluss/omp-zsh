@@ -1,5 +1,7 @@
 import { BUILTIN_META_COMMANDS, DEFAULT_BUILTIN_AGENTS, discoverAgents, findAgentByName } from "../agents.ts";
 import { getAgentDir } from "../session.ts";
+import { splitModelSpec } from "../models.ts";
+import { resolveNextRoute } from "./routing.ts";
 import { nativeKeywords, readKeywordSettings, reviewKeywords, type KeywordMatch } from "./magic-keywords.ts";
 import { policyFor, readOnly, resolveActor } from "./prepare-turn.ts";
 import { commandKind, parseWorkflowOptions } from "./workflow-options.ts";
@@ -7,10 +9,12 @@ import { commandKind, parseWorkflowOptions } from "./workflow-options.ts";
 /** Cached only for one preview editor. Enter always resolves a fresh context. */
 export function draftContext(cwd = process.cwd(), env = process.env) {
   const dir = getAgentDir(env);
+  const route = resolveNextRoute({ cwd, env, explicitModel: env.OMP_ZSH_MODEL_OVERRIDE });
   return {
     agents: discoverAgents(cwd, dir), settings: readKeywordSettings(dir, cwd),
     policy: policyFor(env.OMP_ZSH_MAGIC_KEYWORDS), sticky: env.OMP_ZSH_AGENT || "",
     gate: env.OMP_ZSH_INTENT_GATE === "1", model: env.OMP_ZSH_MODEL_OVERRIDE, sessionModel: env.OMP_ZSH_MODEL,
+    routeModel: route?.thinking ? `${route.model}:${route.thinking}` : route?.model,
   };
 }
 type Context = ReturnType<typeof draftContext>;
@@ -144,7 +148,7 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
   const result = reviewKeywords(text, {
     policy: ctx.policy, settings: ctx.settings, tools, alias, confirmed,
     pluginEnabled: ctx.gate, allowPlugin: plugin && !restricted, explicitUltrawork: ulw,
-    hasExplicitEffort: /:(?:off|minimal|low|medium|high|xhigh|max|auto)$/i.test(ctx.model || actorModel || ctx.sessionModel || ""),
+    hasExplicitEffort: !!splitModelSpec(ctx.model || actorModel || ctx.routeModel || ctx.sessionModel || "").thinking,
   });
   const matches = result.matches;
   if (alias && !matches.some(m => m.word === alias && m.availability !== "unavailable")) {

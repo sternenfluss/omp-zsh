@@ -127,6 +127,7 @@ format = '($output )'
 | `high` | `▆` |
 | `xhigh` | `▇` |
 | `max` | `█` |
+| `persistent` | `∞` |
 
 Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to the glyph (e.g. `▆ HIGH`). Respects `NO_COLOR`.
 
@@ -173,6 +174,7 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 |---|---|---|
 | `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
 | `OMP_ZSH_MAGIC_KEYWORDS` | `smart` | Next Zsh [keyword guard](magic-keyword-guard.md): `smart` confirms ambiguous words, `explicit` requires deliberate selection, `native` passes through. |
+| `OMP_ZSH_COMMAND_SHELL` | `0` | Set to `1` only for trusted [command templates](next.md#m3-routing-and-custom-commands) to run their local shell snippets. |
 | `OMP_ZSH_MAGIC_HIGHLIGHT` | `gradient` | Intent preview: `shimmer` sweeps one color (native right-to-left, plugin left-to-right), `gradient` sweeps a moving gradient, `static` holds the shimmer color, `off` disables decoration. Independent of confirmation. |
 | `OMP_ZSH_STATUS_SHIMMER` | `shimmer` | Left-to-right single-color sweep on active working labels; `off` disables it. `NO_COLOR`, `REDUCE_MOTION`, and `TERM=dumb` also disable motion. |
 | `OMP_ZSH_INTENT_GATE` | `0` | Enable Next's optional prose modifiers; does not enable or disable native omp notices. |

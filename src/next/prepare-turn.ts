@@ -1,7 +1,9 @@
 import { compileAgentRunnerArgs, discoverAgents, findAgentByName, isPrimaryCapable, type AgentEntry } from "../agents.ts";
 import { getAgentDir } from "../session.ts";
+import { splitModelSpec } from "../models.ts";
 import { evaluateIntentGate } from "./intent-gate.ts";
 import { nativeKeywords, readKeywordSettings, reviewKeywords, type KeywordPolicy } from "./magic-keywords.ts";
+import { resolveNextRoute } from "./routing.ts";
 
 export function policyFor(raw: string | undefined): KeywordPolicy {
   return raw === "native" || raw === "explicit" ? raw : "smart";
@@ -44,6 +46,13 @@ export function prepareTurn(prompt: string, command: string, explicitUltrawork: 
     hasApprovalOverride: !!env.OMP_ZSH_APPROVAL_MODE,
   });
   const args = profile ? [...profile.runnerArgs, ...extra] : extra;
+  const explicitModel = args.includes("--model") ? args[args.lastIndexOf("--model") + 1] : env.OMP_ZSH_MODEL_OVERRIDE;
+  const route = resolveNextRoute({ explicitModel, cwd, env });
+  if (route) {
+    args.push("--model", route.model);
+    if (route.thinking && !args.includes("--thinking")) args.push("--thinking", route.thinking);
+    for (const fallback of route.fallbackModels) args.push("--fallback-model", fallback);
+  }
   const tools = args.includes("--tools") ? args[args.indexOf("--tools") + 1]?.split(",") : undefined;
   const restricted = readOnly(tools);
   if (explicitUltrawork && restricted) throw new Error("Ultrawork needs a writable agent. Switch with :build first.");
@@ -56,8 +65,8 @@ export function prepareTurn(prompt: string, command: string, explicitUltrawork: 
     }
     prompt = `${alias} ${prompt}`;
   }
-  const model = args.includes("--model") ? args[args.indexOf("--model") + 1] : env.OMP_ZSH_MODEL_OVERRIDE || env.OMP_ZSH_MODEL;
-  const hasExplicitEffort = args.includes("--thinking") || /:(off|minimal|low|medium|high|xhigh|max|auto)$/i.test(model ?? "");
+  const model = route?.model || explicitModel;
+  const hasExplicitEffort = args.includes("--thinking") || !!splitModelSpec(model || env.OMP_ZSH_MODEL || "").thinking;
   const result = evaluateIntentGate(prompt, {
     cwd,
     settings,
@@ -71,7 +80,7 @@ export function prepareTurn(prompt: string, command: string, explicitUltrawork: 
   // --thinking is independent of the chosen model, including an agent role or
   // a model inherited from the session. Never rewrite the selector to add a hint.
   if (result.effortBump) args.push("--thinking", result.effortBump);
-  return { actor, alias, model: profile?.resolvedModel, result, args };
+  return { actor, alias, model, result, args };
 }
 
 if (import.meta.main) {

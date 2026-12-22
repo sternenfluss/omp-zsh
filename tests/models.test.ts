@@ -18,6 +18,10 @@ describe("model helpers", () => {
       model: "anthropic/claude-sonnet-4-5",
       thinking: "high",
     });
+    expect(splitModelSpec("provider/model:free:persistent")).toEqual({
+      model: "provider/model:free",
+      thinking: "persistent",
+    });
     expect(splitModelSpec("openrouter/google/gemini:free")).toEqual({
       model: "openrouter/google/gemini:free",
     });

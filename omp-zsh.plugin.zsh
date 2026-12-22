@@ -13,6 +13,8 @@ if [[ "${OMP_ZSH_OWNER_PID:-}" != "$$" ]]; then
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_MODEL_OVERRIDE=""
+  export OMP_ZSH_PROFILE=""
+  export OMP_ZSH_CATEGORY=""
   export OMP_ZSH_BTW_ID=""
   export OMP_ZSH_SERVICE_TIER=""
   typeset -ga OMP_ZSH_EXTRA_DIRS=()
@@ -205,6 +207,10 @@ _omp_zsh_print_help() {
     ":ok [extra]"                     "Send a quick go-ahead prompt"
     ":init [args]"                    "Generate AGENTS.md for the current codebase (/init)"
     ":green [args]"                   "Iterate on CI failures until the branch is green (/green)"
+    ":refactor [target]"              "Refactor a target and verify behavior"
+    ":deslop [target]"                "Clean up redundant code without changing behavior"
+    ":init-deep [args]"               "Inspect repository structure and update AGENTS.md guidance"
+    ":research [topic]"               "Research a topic and report supporting evidence"
     ":autoresearch [args]"            "Autonomous optimization loop (/autoresearch [goal|off|clear]; alias: :ar)"
     ":skill:<name> [args]"            "Run a skill command (/skill:<name>; or :skill <name> [args])"
     ":test [cmd]"                     "Run tests locally; send failures to omp"
@@ -215,9 +221,10 @@ _omp_zsh_print_help() {
     ":model <spec|query>"             "Switch model (provider/model[:effort], :effort shorthand, or search; aliases: :m, :switch)"
     ":model list [query]"             "List configured models (add --all for full catalog; alias: :models)"
     ":model reset"                    "Clear shell model override"
+    ":profile [name|category <name>|list|off]" "Select shell-local model routing (alias: :route)"
     ":config-model [-p] [m]"          "Persist default model globally or per-project (--project; alias: :cm)"
     ":modelpreset [cmd]"              "Interactive fzf model presets (list|save|switch|delete; aliases: :preset, :mp)"
-    ":effort [lvl|reset]"             "Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick; alias: :ef)"
+    ":effort [lvl|reset]"             "Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|persistent|auto|pick; alias: :ef)"
     ":fast [on|ultra|off]"            "Toggle fast/priority service tier (shown in prompt & :info)"
     ":slow [on|off|status]"           "Toggle slow/flex service tier (shown in prompt & :info)"
     ":settings [tab|query]"           "Browse native omp settings by tab and shell-only omp-zsh preferences (alias: :se)"
@@ -782,7 +789,7 @@ _omp_zsh_open_tui() {
   if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
     local spec="$OMP_ZSH_MODEL_OVERRIDE"
     local suffix="${spec##*:}"
-    if [[ "$spec" == *:* ]] && [[ "$suffix" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+    if [[ "$spec" == *:* ]] && [[ "$suffix" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
       omp_args+=(--model "${spec%:*}" --thinking "$suffix")
     else
       omp_args+=(--model "$spec")
@@ -1000,23 +1007,34 @@ _omp_zsh_toggle_prev_session() {
   return $rc
 }
 
-_omp_zsh_run_oneshot_agent() {
-  local agent_cmd="$1" agent_prompt="$2"
-  if [[ -z "$agent_prompt" ]]; then
-    # No fuzzy fallback for unknown commands or for empty magic aliases.
-    local resolved
-    if ! resolved=$(bun "${_OMP_ZSH_DIR}/src/agents.ts" resolve --cwd "$PWD" --format sh -- "$agent_cmd"); then
-      if [[ "$agent_cmd" == (ultrathink|chillax|orchestrate|workflowz|jevify) ]]; then
-        _omp_zsh_err "Usage: :${agent_cmd} <prompt>"
-        return 1
-      fi
-      return 2
+_omp_zsh_run_named_command() {
+  emulate -L zsh
+  local name="$1" raw_args="$2" frame
+  local -a args fields flags
+  [[ -n "$raw_args" ]] && args=("${(@Q)${(z)raw_args}}")
+  frame=$(bun "${_OMP_ZSH_DIR}/src/next/custom-commands.ts" "$name" "${args[@]}") || return 1
+  if [[ "$frame" == (actor|keyword) ]]; then
+    if [[ -n "$raw_args" ]]; then
+      _omp_zsh_run_prompt --agent "$name" -- "$raw_args"
+    elif [[ "$frame" == keyword ]]; then
+      _omp_zsh_err "Usage: :${name} <prompt>"
+      return 1
+    else
+      _omp_zsh_switch_agent_by_name "$name"
     fi
-    [[ -n "$resolved" ]] || return 2
-    _omp_zsh_switch_agent_by_name "$agent_cmd"
     return $?
   fi
-  _omp_zsh_run_prompt --agent "$agent_cmd" -- "$agent_prompt"
+  fields=("${(@0)frame}")
+  [[ ${#fields} == 5 && "${fields[5]}" == end ]] || return 1
+  [[ -n "${fields[3]}" ]] && flags+=(--model "${fields[3]}")
+  if [[ "${fields[1]}" == worker ]]; then
+    [[ -n "${fields[2]}" ]] && flags+=(--agent "${fields[2]}")
+    bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" tan --shell-pid "$$" --cwd "$PWD" "${flags[@]}" -- spawn "${fields[4]}"
+  elif [[ -n "${fields[2]}" ]]; then
+    _omp_zsh_run_prompt --agent "${fields[2]}" -- "${fields[4]}" "${flags[@]}"
+  else
+    _omp_zsh_run_prompt -- "${fields[4]}" "${flags[@]}"
+  fi
 }
 
 # Compile the effective actor before applying plugin modifiers. Both session and
@@ -1025,7 +1043,7 @@ _omp_zsh_prepare_turn() {
   emulate -L zsh
   local sticky="${OMP_ZSH_AGENT:-}"
   (( no_agent )) && sticky=""
-  if [[ -z "$actor_cmd$sticky" && "$explicit_ulw" == 0 && "${OMP_ZSH_INTENT_GATE:-0}" != 1 && "$prompt" != *'@'*'#'[0-9Ll]* ]]; then
+  if [[ -z "$actor_cmd$sticky" && -z "${OMP_ZSH_PROFILE:-}" && -z "${OMP_ZSH_CATEGORY:-}" && "$explicit_ulw" == 0 && "${OMP_ZSH_INTENT_GATE:-0}" != 1 && "$prompt" != *'@'*'#'[0-9Ll]* ]]; then
     return 0
   fi
   local -a fields
@@ -1639,6 +1657,8 @@ _omp_zsh_print_info() {
   print -r -- "agent:    ${OMP_ZSH_AGENT_BADGE:+${OMP_ZSH_AGENT_BADGE} }${OMP_ZSH_AGENT:-build (default)}"
   print -r -- "model:    ${current:-<default>}"
   [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && print -r -- "override: $OMP_ZSH_MODEL_OVERRIDE"
+  [[ -n "$OMP_ZSH_PROFILE" ]] && print -r -- "profile:  $OMP_ZSH_PROFILE"
+  [[ -n "$OMP_ZSH_CATEGORY" ]] && print -r -- "category: $OMP_ZSH_CATEGORY"
   print -r -- "tier:     ${tier_disp}"
   if (( ${#OMP_ZSH_EXTRA_DIRS[@]} > 0 )); then
     print -r -- "dirs:     ${(j:, :)OMP_ZSH_EXTRA_DIRS}"
@@ -1810,6 +1830,26 @@ _omp_zsh_dispatch() {
         fi
         rm -f "$state_file"
         return $rc
+        ;;
+      profile|route)
+        local route_cli="${_OMP_ZSH_DIR}/src/next/routing.ts" profile_name="" category_name="" route_status
+        case "$arg" in
+          list|ls) bun "$route_cli" list; return $? ;;
+          status|show|"") bun "$route_cli" status; return $? ;;
+          off|reset|clear)
+            export OMP_ZSH_PROFILE="" OMP_ZSH_CATEGORY=""
+            _omp_zsh_dim "Cleared routing profile."
+            return 0 ;;
+          category|cat) _omp_zsh_err "Usage: :profile category <name>"; return 1 ;;
+          (category|cat)[[:space:]]*)
+            category_name="${arg#*[[:space:]]}"
+            category_name="${category_name#"${category_name%%[![:space:]]*}"}" ;;
+          *) profile_name="$arg" ;;
+        esac
+        route_status=$(OMP_ZSH_PROFILE="$profile_name" OMP_ZSH_CATEGORY="$category_name" bun "$route_cli" select) || return 1
+        export OMP_ZSH_PROFILE="$profile_name" OMP_ZSH_CATEGORY="$category_name"
+        _omp_zsh_dim "$route_status"
+        return 0
         ;;
       models)
         current=$("${_OMP_ZSH_DIR}/bin/omp-starship-model" --plain 2>/dev/null)
@@ -2727,6 +2767,18 @@ _omp_zsh_dispatch() {
         _omp_zsh_run_prompt -- "$green_prompt"
         return $?
         ;;
+      refactor|deslop|init-deep|research)
+        local workflow_prompt
+        case "$cmd" in
+          refactor) workflow_prompt="Refactor the requested target safely. Use OMP's LSP and structural tools where useful, preserve behavior, and verify the focused change." ;;
+          deslop) workflow_prompt="Remove AI-generated code slop from the requested target. Keep behavior unchanged, delete redundant wrappers and narration, and verify the resulting code." ;;
+          init-deep) workflow_prompt="Initialize this repository deeply. Inspect the full tree and create or update hierarchical AGENTS.md guidance where it improves local context. Report the files and checks used." ;;
+          research) workflow_prompt="Research the requested topic across the repository and relevant documentation. Build a concise claim and evidence map, identify uncertainty, and verify contested claims before concluding." ;;
+        esac
+        [[ -n "$arg" ]] && workflow_prompt="${workflow_prompt} Target or topic: ${arg}"
+        _omp_zsh_run_prompt -- "$workflow_prompt"
+        return $?
+        ;;
       autoresearch|ar)
         local ar_prompt="/autoresearch"
         [[ -n "$arg" ]] && ar_prompt="/autoresearch ${arg}"
@@ -3294,13 +3346,8 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "Unknown omp-zsh command: :${raw_cmd} (use ':${raw_cmd#/}' for omp-zsh commands, or ': ${raw_cmd}' for omp slash prompts)"
           return 1
         fi
-        _omp_zsh_run_oneshot_agent "$cmd" "$arg"
-        rc=$?
-        if (( rc != 2 )); then
-          return $rc
-        fi
-        _omp_zsh_err "Unknown omp-zsh command: :${raw_cmd} (try :help)"
-        return 1
+        _omp_zsh_run_named_command "$cmd" "$arg"
+        return $?
         ;;
     esac
   fi
@@ -3674,6 +3721,10 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'ok\tSend a quick go-ahead prompt'
   print -r -- $'init\tGenerate AGENTS.md for current codebase (/init)'
   print -r -- $'green\tIterate on CI failures until branch is green (/green)'
+  print -r -- $'refactor\tRefactor a target and verify behavior'
+  print -r -- $'deslop\tClean up redundant code without changing behavior'
+  print -r -- $'init-deep\tInspect repository structure and update AGENTS.md guidance'
+  print -r -- $'research\tResearch a topic and report supporting evidence'
   print -r -- $'autoresearch\tAutonomous optimization loop (/autoresearch [goal|off|clear]; alias: :ar)'
   print -r -- $'test\tRun tests locally; send failures to omp'
   print -r -- $'lint\tRun lint locally; send failures to omp'
@@ -3681,6 +3732,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'paste\tSend clipboard image or text with an optional prompt'
   print -r -- $'model\tSwitch model or open interactive model picker (aliases: :m, :switch)'
   print -r -- $'models\tList configured models (add --all for full catalog)'
+  print -r -- $'profile\tSelect an M3 routing profile or semantic category'
   print -r -- $'config-model\tPersist default model globally or per-project (alias: :cm)'
   print -r -- $'modelpreset\tInteractive fzf model presets (list|save|switch|delete; aliases: :preset, :mp)'
   print -r -- $'effort\tShow or set thinking effort level (alias: :ef)'
@@ -4544,14 +4596,14 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == :* ]]; then
           effort="${token#:}"
-          if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+          if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
             _omp_zsh_hl_add $tok_start $tok_end omp-effort
           else
             _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
           fi
         elif [[ "$token" == */* ]]; then
           effort="${token##*:}"
-          if [[ "$token" == *:* ]] && [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+          if [[ "$token" == *:* ]] && [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
             base="${token%:*}"
             colon_pos=$(( tok_start + ${#base} ))
             _omp_zsh_hl_add $tok_start $colon_pos omp-model
@@ -4656,7 +4708,7 @@ _omp_zsh_highlight_paint() {
         fi
       elif [[ "$norm_cmd" == (effort|ef) ]]; then
         local eff_tok="${token#:}"
-        if (( arg_idx == 1 )) && [[ "$eff_tok" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+        if (( arg_idx == 1 )) && [[ "$eff_tok" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-effort
         elif (( arg_idx == 1 )) && [[ "$token" == (reset|default|pick) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand

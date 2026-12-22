@@ -431,6 +431,11 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
 
     const store = new DaemonStateStore({ daemonPid: 1, shellPid: 2, cwd: "/repo" });
     store.setStatus("running", "p1");
+    store.applyRpcFrame({ type: "todo_updated", phases: [{ name: "Nested", tasks: [{ content: "Subtask", status: "in_progress" }] }] });
+    expect(store.getSnapshot()).toMatchObject({ todoTotal: 1, todoActive: "Subtask", status: "running" });
+    expect(shouldAutoOpenHud("auto", store.getSnapshot(), 50, 1500)).toBe(true);
+    store.applyRpcFrame({ type: "todo_updated", phases: [] });
+    expect(store.getSnapshot().todoTotal).toBe(0);
     // Auto-open: doesn't trigger at 200ms with no todos, triggers at 1600ms or as soon as todos appear
     expect(shouldAutoOpenHud("auto", store.getSnapshot(), 200, 1500)).toBe(false);
     expect(shouldAutoOpenHud("auto", store.getSnapshot(), 1600, 1500)).toBe(true);
@@ -1303,6 +1308,11 @@ rl.on("line", (line) => {
     emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d-retry", isStreaming: false, isSettled: true } });
     return;
   }
+  if (cmd.type === "set_model") {
+    appendFileSync(logPath, "model:" + cmd.provider + "/" + cmd.modelId + ":" + cmd.thinkingLevel + "\\n");
+    emit({ id: cmd.id, type: "response", command: "set_model", success: cmd.modelId !== "missing", error: "Model not found" });
+    return;
+  }
   if (cmd.type === "prompt") {
     count++;
     appendFileSync(logPath, cmd.message + "\\n");
@@ -1322,9 +1332,11 @@ rl.on("line", (line) => {
         type: "prompt_result",
         id: cmd.id,
         status: "error",
-        error: { message: "503 Service Unavailable", retryable: true },
+        error: { message: "Busy", httpStatus: 503, retryable: true },
         sessionSettled: true,
       });
+      // OMP 19.8.9 emits this before the daemon receives its final get_state response.
+      emit({ type: "session_settled" });
     } else {
       emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Daemon retry ok" } });
       emit({ type: "prompt_result", id: cmd.id, status: "completed", sessionSettled: true });
@@ -1369,11 +1381,15 @@ rl.on("line", (line) => {
           });
         });
       const t1 = waitTurn();
-      const r1 = await conn.request({ type: "submit", prompt: "hello", spawn: { cwd: dir } });
+      const r1 = await conn.request({ type: "submit", prompt: "hello", spawn: { cwd: dir, model: "one/primary", fallbackModels: ["two/backup:high"] } });
       expect(r1.ok).toBe(true);
       const ended1 = await t1;
       expect(ended1.status).toBe("completed");
-      expect(readFileSync(promptsLog, "utf8").trim().split("\n")).toHaveLength(2);
+      expect(readFileSync(promptsLog, "utf8").trim().split("\n")).toEqual(["hello", "model:two/backup:high", "hello"]);
+      const rejected = await conn.request({ type: "submit", prompt: "must not run", spawn: { cwd: dir, model: "two/missing" } });
+      expect(rejected.ok).toBe(false);
+      expect(rejected.error).toContain("Model not found");
+      expect(readFileSync(promptsLog, "utf8")).not.toContain("must not run");
 
       // Case 2: abort cancels an active 60s retry backoff immediately
       const waitRetryLabel = new Promise<void>((resolve) => {

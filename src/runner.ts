@@ -28,6 +28,7 @@ import {
 import { ENV_TERM_COMMANDS } from "./term-context.ts";
 import { detectScrollbackBackend } from "./next/scrollback.ts";
 import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled, STATUS_SWEEP_STEPS } from "./next/status-shimmer.ts";
+import { isFallbackEligible } from "./next/routing.ts";
 
 const RESET = "\x1b[0m";
 const DIM_GREY = "\x1b[2;38;5;245m";
@@ -44,6 +45,7 @@ export interface CliArgs {
   stateFile?: string;
   resolveSession?: string;
   approvalMode?: string;
+  fallbackModels?: string[];
   tools?: string;
   skills?: string;
   serviceTier?: string;
@@ -87,6 +89,8 @@ export function parseArgs(argv: string[]): CliArgs {
       result.noSession = true;
     } else if (arg === "--model" && i + 1 < argv.length) {
       result.model = argv[++i];
+    } else if (arg === "--fallback-model" && i + 1 < argv.length) {
+      (result.fallbackModels ??= []).push(argv[++i]!);
     } else if (arg === "--thinking" && i + 1 < argv.length) {
       result.thinking = argv[++i];
     } else if (arg === "--state-file" && i + 1 < argv.length) {
@@ -848,6 +852,7 @@ async function run(): Promise<number> {
   const isStderrTTY = Boolean(process.stderr.isTTY);
   let currentArgs: CliArgs = { ...args };
   let retryPromptOverride: string | undefined;
+  let fallbackIndex = 0;
 
   for (let attempt = 0; ; attempt++) {
     const ompCmd = buildRunnerOmpCmd(currentArgs, process.env);
@@ -866,6 +871,13 @@ async function run(): Promise<number> {
       })
     ) {
       return res.exitCode;
+    }
+
+    const nextModel = args.fallbackModels?.[fallbackIndex];
+    if (nextModel && isFallbackEligible({ error: res.errorObj, message: res.errorMessage || res.stderrText })) {
+      fallbackIndex++;
+      currentArgs = { ...currentArgs, model: nextModel };
+      process.stderr.write(`${DIM_GREY}↪ Switching to fallback model ${nextModel}${RESET}\n`);
     }
 
     // If the failed attempt created or resumed a persisted session, continue via `/retry`

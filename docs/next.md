@@ -37,7 +37,7 @@ omp-zsh-next doctor       # check branch, commit, tmux, and daemon files
 omp-zsh-next uninstall    # removes ~/.local/share/omp-zsh-next & omp-zsh-next symlink only
 ```
 
-The next branch uses package version `2.0.0-next.0`, not a stable `2.0.0` release. Git installs display `next(<short-sha>)`; an update started by an older stable updater may instead report the package version.
+The Next prerelease is `v2.0.0-next.0`. Pin it with `--version 2.0.0-next.0`, or use `--next` to follow the branch. `--version latest` selects only stable `vX.Y.Z` tags. Git installs tracking `v2-next` display `next(<short-sha>)`.
 
 From a local `v2-next` checkout, you can also link side-by-side:
 
@@ -114,6 +114,41 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 - `OMP_ZSH_MAGIC_HIGHLIGHT=gradient` is the default animated gradient preview. `shimmer` sweeps one palette color across the eligible span; `static` holds that same color; `off` disables decoration without disabling review. Native spans move **right to left** and plugin actions move **left to right**. Keystrokes update the preview without restarting its phase; after input pauses, the current sweep finishes and stops. Ambiguous matches stay underlined and stationary. `NO_COLOR` suppresses color; `REDUCE_MOTION` and limited-color terminals use static styling.
 
 Change `OMP_ZSH_MAGIC_HIGHLIGHT` and `OMP_ZSH_STATUS_SHIMMER` with `:settings` or `:config set`. Put exports in `.zshrc` for persistence. Live decoration reuses Zsh's `zpty` preview child and each working surface's existing redraw timer; ordinary shell input gets no animation process. ZLE's Enter review message remains plain text, while an eligible, unambiguous input span keeps its direction-coded sweep during review. HUD, noninteractive calls and native template expansion are not guarded by ZLE. See [keyword policy](magic-keyword-guard.md) and the [workflow design](workflow-intent.md).
+
+### M3 routing and custom commands
+
+`:profile list` lists configured profiles and semantic categories. Use `:profile <name>`, `:profile category <name>`, `:profile status`, and `:profile off` to control shell-local routing. Configuration is plugin-owned, separate from OMP's native `config.yml`:
+
+```jsonc
+{
+  "categories": {
+    "deep-high": { "models": ["provider/strong:high", "provider/backup:high"] },
+    "quick": ["provider/fast:low", "provider/backup:low"]
+  },
+  "profiles": {
+    "review": { "category": "deep-high" },
+    "docs": { "model": "provider/writer:medium" }
+  }
+}
+```
+
+Project `.omp-zsh/next.jsonc` takes precedence over `~/.omp-zsh/next.jsonc`. This is separate from OMP's `--profile` (isolated storage). Use `provider/model` IDs for warm RPC switches. Each routed turn carries its own fallback list; explicit `--model`, `:model`, or an agent's model bypass the list. OMP handles its own retries first. The plugin only switches on retryable throttling and server/gateway errors, within the normal `OMP_ZSH_AUTO_RETRY` limits. A rejected model change stops the turn instead of retrying on the previous model.
+
+Custom `.omp/commands/*.md` files use OMP's prompt-template placeholders and can opt into model or agent routing:
+
+```markdown
+---
+description: Review an area
+model: provider/reviewer:high
+---
+Review $1. Include any related details from $@[2:].
+```
+
+Save this as `.omp/commands/check-area.md` and invoke `:check-area "login flow" retries tests`. Shell commands, named agents and magic aliases take precedence over templates. Use `: /name` to send a native slash prompt to OMP. `agent` and `model` may be combined; `subagent: true` launches a separate `:tan` worker.
+
+Shell snippets (`` !`command` ``) are disabled by default. Only set `OMP_ZSH_COMMAND_SHELL=1` for trusted templates: their snippets run locally before the prompt reaches OMP, outside OMP's tool approval flow. Template arguments are passed as positional parameters, not evaluated as shell code.
+
+`:refactor`, `:deslop`, `:init-deep` and `:research` are plugin prompt shortcuts, not native slash commands. OMP owns the turn, tools and approvals.
 
 ### Workflow arguments
 

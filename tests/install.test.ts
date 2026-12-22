@@ -83,7 +83,8 @@ function setupRemoteFixture(baseDir: string): { remoteDir: string; seedDir: stri
   writeFileSync(join(seedDir, "omp-zsh.plugin.zsh"), "#!/bin/sh\n# next-m1\n");
   expect(runCmd("git", ["-C", seedDir, "add", "omp-zsh.plugin.zsh"], gitEnv).status).toBe(0);
   expect(runCmd("git", ["-C", seedDir, "commit", "-m", "feat: next m1"], gitEnv).status).toBe(0);
-  expect(runCmd("git", ["-C", seedDir, "push", "-u", "origin", "v2-next"], gitEnv).status).toBe(0);
+  expect(runCmd("git", ["-C", seedDir, "tag", "-a", "v2.0.0-next.0", "-m", "Next prerelease"], gitEnv).status).toBe(0);
+  expect(runCmd("git", ["-C", seedDir, "push", "-u", "origin", "v2-next", "--tags"], gitEnv).status).toBe(0);
 
   return { remoteDir, seedDir };
 }
@@ -201,6 +202,21 @@ describe("install.sh, bin/omp-zsh & uninstall.sh: next channel and side-by-side 
     expect(readlinkSync(join(binDir, "omp-zsh"))).toBe(join(mainDir, "bin", "omp-zsh"));
     expect(readFileSync(zshrc, "utf8")).toBe(zshrcBefore);
     expect(readFileSync(starshipCfg, "utf8")).toBe(starshipBefore);
+  });
+
+  test("latest installs a stable tag, while an explicit prerelease remains installable", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-prerelease-"));
+    dirs.push(dir);
+    const { remoteDir } = setupRemoteFixture(dir);
+    for (const [version, marker] of [["latest", "# mainline"], ["2.0.0-next.0", "# next-m1"]] as const) {
+      const home = join(dir, version);
+      const result = spawnSync("sh", ["-s", "--", "--repo", remoteDir, "--version", version, "--no-zshrc", "--no-starship"], {
+        input: readFileSync(INSTALL_SH),
+        env: { ...process.env, HOME: home, XDG_DATA_HOME: home, OMP_ZSH_BIN_DIR: join(home, "bin") },
+      });
+      expect(result.status).toBe(0);
+      expect(readFileSync(join(home, "omp-zsh", "omp-zsh.plugin.zsh"), "utf8")).toContain(marker);
+    }
   });
 
   test("in-place omp-zsh update supports --next, --version latest, and --stable channel switches", () => {

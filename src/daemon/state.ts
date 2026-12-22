@@ -403,13 +403,21 @@ export class DaemonStateStore {
   /**
    * Projects one decoded upstream `omp --mode rpc` frame onto the store.
    */
-  applyRpcFrame(frame: Record<string, unknown>): StateProjectionResult {
+  applyRpcFrame(frame: Record<string, unknown>, deferSettlement = false): StateProjectionResult {
     const result: StateProjectionResult = {
       changed: false,
       todosChanged: false,
       statusFileDirty: false,
     };
     const type = frame.type;
+
+    // OMP 19.8.7+: edits from /todo, set_todos and nested tools have no tool_execution_end.
+    if (type === "todo_updated" && Array.isArray(frame.phases)) {
+      this.snapshot.todoPhases = normalizeTodoPhases(frame.phases);
+      this.refreshTodoSummary();
+      this.snapshot.updatedAt = Date.now();
+      return { changed: true, todosChanged: true, statusFileDirty: true };
+    }
 
     if (type === "session" && typeof frame.id === "string" && frame.id) {
       if (this.snapshot.sessionId !== frame.id) {
@@ -790,7 +798,8 @@ export class DaemonStateStore {
         this.snapshot.streamTail.push(this.streamPartialLine);
         this.streamPartialLine = "";
       }
-      if (frame.sessionSettled !== false && this.snapshot.status === "running") {
+      // A resident prompt keeps ownership until the supervisor decides whether to retry.
+      if (!deferSettlement && frame.sessionSettled !== false && this.snapshot.status === "running") {
         this.setStatus("idle");
         result.statusFileDirty = true;
       }
@@ -801,7 +810,7 @@ export class DaemonStateStore {
 
     if (type === "session_settled") {
       if (
-        this.snapshot.status === "running" &&
+        !deferSettlement && this.snapshot.status === "running" &&
         (!this.snapshot.activePromptId || this.promptResultSeen)
       ) {
         this.setStatus("idle");

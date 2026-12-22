@@ -11,9 +11,55 @@ import {
   resolveRetryPolicy,
   sleepWithCountdown,
 } from "../src/retry.ts";
+import {
+  isFallbackEligible,
+  parseNextRoutingConfig,
+  resolveNextRoute,
+} from "../src/next/routing.ts";
+import { renderCustomCommand } from "../src/next/custom-commands.ts";
+import { prepareTurn } from "../src/next/prepare-turn.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const RUNNER_PATH = join(REPO_ROOT, "src", "runner.ts");
+
+test("M3 routing honors JSONC profiles, explicit models, and transient-only fallback", () => {
+  const configText = `{
+    // comments are valid in next.jsonc
+    "categories": { "deep-high": { "models": ["one/model:high", "two/model:high", "one/model:low",] } },
+    "profiles": { "review": { "category": "deep-high" } },
+  }`;
+  const config = parseNextRoutingConfig(configText);
+  const dir = mkdtempSync(join(tmpdir(), "omp-zsh-route-"));
+  const env = { OMP_ZSH_NEXT_CONFIG: join(dir, "next.jsonc"), OMP_ZSH_PROFILE: "review", PI_CODING_AGENT_DIR: dir };
+  try {
+    writeFileSync(env.OMP_ZSH_NEXT_CONFIG, configText);
+    expect(config.profiles.review?.category).toBe("deep-high");
+    const route = resolveNextRoute({ env });
+    expect(route?.model).toBe("one/model:high");
+    expect(route?.fallbackModels).toEqual(["two/model:high"]);
+    expect(prepareTurn("read", "", false, [], env).args).toEqual(["--model", "one/model:high", "--fallback-model", "two/model:high"]);
+    // Even a pin to the primary model is not permission to fail over.
+    expect(prepareTurn("read", "", false, ["--model", "one/model:high"], env).args).toEqual(["--model", "one/model:high"]);
+    expect(prepareTurn("read", "", false, [], { ...env, OMP_ZSH_MODEL_OVERRIDE: "local/pinned" }).args).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  expect(isFallbackEligible({ message: "HTTP 429 Too Many Requests" })).toBe(true);
+  expect(isFallbackEligible({ message: "503 Service Unavailable" })).toBe(true);
+  expect(isFallbackEligible({ message: "401 Unauthorized" })).toBe(false);
+  expect(isFallbackEligible({ error: { httpStatus: 429, retryable: true, message: "Busy" } })).toBe(true);
+  expect(isFallbackEligible({ error: { httpStatus: 503, retryable: false } })).toBe(false);
+  expect(isFallbackEligible({ error: { httpStatus: 401, message: "Retry after 500 seconds" } })).toBe(false);
+  expect(isFallbackEligible({ message: "context_length_exceeded" })).toBe(false);
+});
+
+test("M3 custom commands match OMP substitutions and opt-in shell expansion", () => {
+  expect(renderCustomCommand("Review $1 and $@[2:1]. All: $@.", ["auth", "retry", "tests"])).toBe("Review auth and retry. All: auth retry tests.");
+  expect(renderCustomCommand("Summarize this", ["src/app.ts"])).toBe("Summarize this\n\nsrc/app.ts");
+  expect(() => renderCustomCommand("Context: !`printf ready`", [])).toThrow("OMP_ZSH_COMMAND_SHELL");
+  expect(renderCustomCommand("Context: !`printf ready` $1", ["!`printf data`"], true)).toBe("Context: ready !`printf data`");
+  expect(renderCustomCommand("$1 -- $@[2:]", ["$2", "--format", "sh"])).toBe("$2 -- --format sh");
+});
 
 describe("retry classification and exponential backoff", () => {
   test("classifies transient provider, rate-limit, 5xx, and network errors as retryable", () => {
@@ -117,7 +163,7 @@ rl.on("line", (line) => {
     return;
   }
   if (cmd.type === "prompt") {
-    appendFileSync(logFile, JSON.stringify({ attempt, message: cmd.message }) + "\\n");
+    appendFileSync(logFile, JSON.stringify({ attempt, message: cmd.message, model: process.argv[process.argv.indexOf("--model") + 1] }) + "\\n");
     emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
     if (attempt === 1) {
       emit({
@@ -142,7 +188,7 @@ rl.on("line", (line) => {
       );
       chmodSync(fakeOmp, 0o755);
 
-      const res = Bun.spawnSync([process.execPath, RUNNER_PATH, "--no-session", "--", "hello"], {
+      const res = Bun.spawnSync([process.execPath, RUNNER_PATH, "--no-session", "--model", "one/model", "--fallback-model", "two/model:persistent", "--", "hello"], {
         env: {
           ...process.env,
           PATH: `${binDir}:${process.env.PATH || ""}`,
@@ -161,8 +207,11 @@ rl.on("line", (line) => {
       const attempts = readFileSync(logPath, "utf8")
         .trim()
         .split("\n")
-        .map((l) => JSON.parse(l) as { attempt: number; message: string });
-      expect(attempts).toHaveLength(2);
+        .map((l) => JSON.parse(l));
+      expect(attempts).toEqual([
+        { attempt: 1, message: "hello", model: "one/model" },
+        { attempt: 2, message: "hello", model: "two/model" },
+      ]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

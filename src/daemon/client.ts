@@ -855,6 +855,7 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   let deferredThinkingBuf = "";
   let deferredBtwBuf = "";
   let turnEnded = false;
+  let finalStateWritten = false;
 
   const activeUiAborts = new Map<string, AbortController>();
   let uiChain: Promise<void> = Promise.resolve();
@@ -1458,6 +1459,7 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
           sessionFile: frame.sessionFile,
           model: frame.model,
         });
+        finalStateWritten = true;
       }
       exitCode = frame.status === "aborted" ? 130 : frame.status === "error" ? 1 : 0;
       finishLoop(exitCode);
@@ -1524,7 +1526,8 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     }
 
     const code = await donePromise;
-    if (opts.stateFile) {
+    // A throttled snapshot can still describe the pre-fallback model at turn_ended.
+    if (opts.stateFile && !finalStateWritten) {
       let snapForState = latestSnapshot;
       if (!snapForState?.sessionId || !snapForState?.sessionFile) {
         const fresh = await conn.request({ type: "get_snapshot" }, 2000).catch(() => null);
@@ -1631,6 +1634,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
     else if (a === "--cwd" && i + 1 < argv.length) spawnOpts.cwd = argv[++i];
     else if (a === "--session" && i + 1 < argv.length) spawnOpts.sessionId = argv[++i];
     else if (a === "--model" && i + 1 < argv.length) spawnOpts.model = argv[++i];
+    else if (a === "--fallback-model" && i + 1 < argv.length) (spawnOpts.fallbackModels ??= []).push(argv[++i]!);
     else if (a === "--thinking" && i + 1 < argv.length) spawnOpts.thinking = argv[++i];
     else if (a === "--approval-mode" && i + 1 < argv.length) spawnOpts.approvalMode = argv[++i];
     else if (a === "--tools" && i + 1 < argv.length) spawnOpts.tools = argv[++i];
@@ -1726,6 +1730,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
         prompt: message,
         images: images.length > 0 ? images : undefined,
         spawn: spawnOpts,
+        target,
       });
       if (!subRes.ok) {
         process.stderr.write(`${RED}${subRes.error}${RESET}\n`);
@@ -1913,6 +1918,7 @@ function parseCommonFlags(argv: string[]): {
     else if (a === "--session" && i + 1 < argv.length) flags.session = argv[++i];
     else if (a === "--session-file" && i + 1 < argv.length) flags.sessionFile = argv[++i];
     else if (a === "--model" && i + 1 < argv.length) flags.model = argv[++i];
+    else if (a === "--agent" && i + 1 < argv.length) flags.agent = argv[++i];
     else if (a === "--service-tier" && i + 1 < argv.length) flags.serviceTier = argv[++i];
     else if (a === "--cwd" && i + 1 < argv.length) flags.cwd = argv[++i];
     else if (a === "--position" && i + 1 < argv.length) flags.position = argv[++i];
@@ -2260,6 +2266,7 @@ async function main(): Promise<number> {
         prompt,
         cwd,
         model: typeof flags.model === "string" ? flags.model : undefined,
+        agent: typeof flags.agent === "string" ? flags.agent : undefined,
       });
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);
