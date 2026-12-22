@@ -149,6 +149,7 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | Variable | Default | Description |
 |---|---|---|
 | `OMP_ZSH_SHOW_THINKING` | `0` | Set to `1` to stream full dimmed italic thinking blocks instead of a single-line `Thinking...` status |
+| `OMP_ZSH_STATUS_SHIMMER` | enabled | Set to `off` to disable the optional color sweep on live working status; disabled by `NO_COLOR`, `REDUCE_MOTION`, or `TERM=dumb` |
 | `OMP_ZSH_PROMPT_BADGE` | `π` | Override leading Starship badge icon/text |
 | `OMP_ZSH_PROMPT_EFFORT_LABEL` | `0` | Set to `1` to show uppercase effort label beside the height block |
 | `OMP_ZSH_PROMPT_TODO` | `0` | Set to `1` to embed the todo progress badge (`☐ 1/3` / `✓ 3/3`) directly inside `[custom.omp]` (useful when `format` omits `$all`) |
