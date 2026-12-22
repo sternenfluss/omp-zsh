@@ -15,6 +15,7 @@ import { extractSessionIdFromFile, findSessionFile, getAgentDir, readSessionMode
 import {
   computeRetryDelayMs,
   formatRetryDuration,
+  formatRetryReason,
   isRetryableError,
   parseRetryAfterMs,
   resolveRetryPolicy,
@@ -1817,14 +1818,15 @@ export class OmpZshDaemon {
       this.writeStatusFile();
     }
     const attemptLabel = `${this.retryAttempt}/${policy.maxAttempts}`;
+    const retryReason = formatRetryReason({ error: errObj, message: combinedMsg });
     const deadline = Date.now() + delayMs;
     const emitCountdown = (remainingMs: number) => {
-      const label = `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} (Ctrl-C to cancel)...`;
+      const label = `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} · ${retryReason} (Ctrl-C to cancel)...`;
       this.state.setActivity(label, true);
       this.scheduleStateBroadcast(true);
     };
 
-    const notice = `Transient error — retrying${fallback ? ` on ${fallback}` : ""} (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C / :abort to cancel)…`;
+    const notice = `Transient error: ${retryReason} — retrying${fallback ? ` on ${fallback}` : ""} (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C / :abort to cancel)…`;
     const notifyFrame: Record<string, unknown> = {
       type: "extension_ui_request",
       method: "notify",

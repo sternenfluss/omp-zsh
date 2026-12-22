@@ -20,6 +20,7 @@ import {
 import {
   computeRetryDelayMs,
   formatRetryDuration,
+  formatRetryReason,
   isRetryableError,
   parseRetryAfterMs,
   resolveRetryPolicy,
@@ -896,19 +897,18 @@ async function run(): Promise<number> {
     });
     const delayMs = computeRetryDelayMs(attempt, policy, { retryAfterMs });
     const attemptLabel = `${attempt + 1}/${policy.maxAttempts}`;
+    const retryReason = formatRetryReason({ error: res.errorObj, message: res.errorMessage || res.stderrText });
+    const renderRetryLabel = (remainingMs: number) =>
+      `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} · ${retryReason} (Ctrl-C to cancel)...`;
     const sleepAbort = new AbortController();
     const onSleepSigint = () => sleepAbort.abort();
     process.on("SIGINT", onSleepSigint);
 
     const waitSpinner = new StatusSpinner(isStderrTTY);
     if (!isStderrTTY) {
-      process.stderr.write(
-        `${DIM_GREY}⟳ Transient error — retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C to cancel)…${RESET}\n`,
-      );
+      process.stderr.write(`${DIM_GREY}⟳ ${renderRetryLabel(delayMs)}${RESET}\n`);
     } else {
-      waitSpinner.start(
-        `Retrying (${attemptLabel}) in ${formatRetryDuration(delayMs)} (Ctrl-C to cancel)...`,
-      );
+      waitSpinner.start(renderRetryLabel(delayMs));
     }
     let slept = false;
     try {
@@ -916,9 +916,7 @@ async function run(): Promise<number> {
         signal: sleepAbort.signal,
         onTick: isStderrTTY
           ? (remainingMs) => {
-              waitSpinner.update(
-                `Retrying (${attemptLabel}) in ${formatRetryDuration(remainingMs)} (Ctrl-C to cancel)...`,
-              );
+              waitSpinner.update(renderRetryLabel(remainingMs));
             }
           : undefined,
       });

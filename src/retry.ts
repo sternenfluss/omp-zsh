@@ -147,9 +147,11 @@ function readObjectFields(value: unknown): {
   const code =
     typeof obj.code === "string"
       ? obj.code
-      : typeof obj.status === "number"
-        ? String(obj.status)
-        : undefined;
+      : typeof obj.httpStatus === "number"
+        ? String(obj.httpStatus)
+        : typeof obj.status === "number"
+          ? String(obj.status)
+          : undefined;
   const retryable = typeof obj.retryable === "boolean" ? obj.retryable : undefined;
   let retryAfterMs: number | undefined;
   if (typeof obj.retryAfterMs === "number" && Number.isFinite(obj.retryAfterMs) && obj.retryAfterMs > 0) {
@@ -253,6 +255,29 @@ export function parseRetryAfterMs(input: unknown): number | null {
   }
 
   return null;
+}
+
+/** Returns a bounded, terminal-safe reason string for a retry status row. */
+export function formatRetryReason(input: unknown): string {
+  const outer = input && typeof input === "object" ? input as Record<string, unknown> : undefined;
+  const nested = readObjectFields(outer && "error" in outer ? outer.error : input);
+  const rawMessage =
+    (typeof outer?.message === "string" && outer.message) ||
+    nested.message ||
+    (typeof input === "string" ? input : "");
+  let reason = rawMessage
+    .replace(/\x1b\](?:[^\x07]|\x1b(?!\\))*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/gi, "https://[redacted]@")
+    .replace(/\b(authorization|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token)\s*[:=]\s*(?:bearer\s+)?[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  const status = nested.code && /^(?:4|5)\d{2}$/.test(nested.code) ? nested.code : undefined;
+  if (!reason) reason = status ? `HTTP ${status}` : nested.code || "Transient provider error";
+  else if (status && !new RegExp(`\\b${status}\\b`).test(reason)) reason = `HTTP ${status}: ${reason}`;
+  const chars = Array.from(reason);
+  return chars.length > 72 ? `${chars.slice(0, 71).join("")}…` : reason;
 }
 
 /**

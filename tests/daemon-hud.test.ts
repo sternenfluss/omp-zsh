@@ -1392,9 +1392,11 @@ rl.on("line", (line) => {
       expect(readFileSync(promptsLog, "utf8")).not.toContain("must not run");
 
       // Case 2: abort cancels an active 60s retry backoff immediately
+      let retryLabel = "";
       const waitRetryLabel = new Promise<void>((resolve) => {
         const unsub = conn.onFrame((f) => {
           if (f.type === "state_update" && f.snapshot.activityLabel.startsWith("Retrying")) {
+            retryLabel = f.snapshot.activityLabel;
             unsub();
             resolve();
           }
@@ -1404,6 +1406,8 @@ rl.on("line", (line) => {
       const r2 = await conn.request({ type: "submit", prompt: "abort-during-wait", spawn: { cwd: dir } });
       expect(r2.ok).toBe(true);
       await waitRetryLabel;
+      expect(retryLabel).toContain("1m");
+      expect(retryLabel).toContain("429 Too Many Requests");
       const abortRes = await conn.request({ type: "abort" });
       expect(abortRes.ok).toBe(true);
       const ended2 = await t2;

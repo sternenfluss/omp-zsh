@@ -6,6 +6,7 @@ import {
   DEFAULT_RETRY_MAX_MS,
   computeRetryDelayMs,
   formatRetryDuration,
+  formatRetryReason,
   isRetryableError,
   parseRetryAfterMs,
   resolveRetryPolicy,
@@ -121,6 +122,16 @@ describe("retry classification and exponential backoff", () => {
     expect(computeRetryDelayMs(12, policy, { rng: () => 1 })).toBe(1_200_000);
   });
 
+  test("formats retry failure reasons without terminal controls or credential values", () => {
+    expect(formatRetryReason({ error: { httpStatus: 503, message: "Temporary provider overload" } })).toBe(
+      "HTTP 503: Temporary provider overload",
+    );
+    expect(formatRetryReason({ error: { message: "\x1b[31mHTTP 429 Too Many Requests\x1b[0m" } })).toBe(
+      "HTTP 429 Too Many Requests",
+    );
+    expect(formatRetryReason("authorization: Bearer secret-token")).toBe("authorization=[redacted]");
+  });
+
   test("formats durations and supports immediate abort during countdown sleep", async () => {
     expect(formatRetryDuration(5_000)).toBe("5s");
     expect(formatRetryDuration(60_000)).toBe("1m");
@@ -171,7 +182,7 @@ rl.on("line", (line) => {
         id: cmd.id,
         agentInvoked: true,
         status: "error",
-        error: { message: "HTTP 429 Too Many Requests (Retry-After: 100ms)", retryable: true },
+        error: { message: "HTTP 429 Too Many Requests (Retry-After: 1500ms)", retryable: true },
         sessionSettled: true,
       });
     } else {
@@ -194,7 +205,7 @@ rl.on("line", (line) => {
           PATH: `${binDir}:${process.env.PATH || ""}`,
           OMP_ZSH_AUTO_RETRY: "1",
           OMP_ZSH_RETRY_BASE_WAIT: "1",
-          OMP_ZSH_RETRY_MAX_WAIT: "1",
+          OMP_ZSH_RETRY_MAX_WAIT: "2",
           OMP_ZSH_RETRY_MAX_ATTEMPTS: "3",
         },
         stdout: "pipe",
@@ -203,7 +214,9 @@ rl.on("line", (line) => {
 
       expect(res.exitCode).toBe(0);
       expect(res.stdout.toString("utf8")).toContain("Recovered on attempt 2");
-      expect(res.stderr.toString("utf8")).toContain("retrying (1/3)");
+      expect(res.stderr.toString("utf8")).toContain("Retrying (1/3)");
+      expect(res.stderr.toString("utf8")).toContain("in 2s");
+      expect(res.stderr.toString("utf8")).toContain("HTTP 429 Too Many Requests");
       const attempts = readFileSync(logPath, "utf8")
         .trim()
         .split("\n")
