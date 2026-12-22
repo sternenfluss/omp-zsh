@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.6
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.7
 # or switch an existing installation:
-omp-zsh update --version 1.0.6
+omp-zsh update --version 1.0.7
 ```
-Environment variables `OMP_ZSH_VERSION=1.0.6` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=1.0.7` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v1.0.6
+bun add -g github:sternenfluss/omp-zsh#v1.0.7
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.6"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.6"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.7"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.7"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v1.0.6"
+  # tag = "v1.0.7"
   ```
 - **Local development checkout:**
   ```sh
@@ -103,6 +103,7 @@ format = '($output )'
 | `high` | `▆` |
 | `xhigh` | `▇` |
 | `max` | `█` |
+| `persistent` | `∞` |
 
 Set `OMP_ZSH_PROMPT_EFFORT_LABEL=1` to append the uppercase level name next to the glyph (e.g. `▆ HIGH`). Respects `NO_COLOR`.
 

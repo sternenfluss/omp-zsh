@@ -117,7 +117,7 @@ _omp_zsh_print_help() {
     ":model reset"                    "Clear shell model override"
     ":config-model [-p] [m]"          "Persist default model globally or per-project (--project; alias: :cm)"
     ":modelpreset [cmd]"              "Interactive fzf model presets (list|save|switch|delete; aliases: :preset, :mp)"
-    ":effort [lvl|reset]"             "Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|auto|pick; alias: :ef)"
+    ":effort [lvl|reset]"             "Show or set thinking effort (off|minimal|low|medium|high|xhigh|max|persistent|auto|pick; alias: :ef)"
     ":fast [on|ultra|off]"            "Toggle fast/priority service tier (shown in prompt & :info)"
     ":slow [on|off|status]"           "Toggle slow/flex service tier (shown in prompt & :info)"
     ":settings [tab|query]"           "Browse native omp settings by tab and shell-only omp-zsh preferences (alias: :se)"
@@ -624,7 +624,7 @@ _omp_zsh_open_tui() {
   if [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]]; then
     local spec="$OMP_ZSH_MODEL_OVERRIDE"
     local suffix="${spec##*:}"
-    if [[ "$spec" == *:* ]] && [[ "$suffix" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+    if [[ "$spec" == *:* ]] && [[ "$suffix" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
       omp_args+=(--model "${spec%:*}" --thinking "$suffix")
     else
       omp_args+=(--model "$spec")
@@ -3881,14 +3881,14 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == :* ]]; then
           effort="${token#:}"
-          if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+          if [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
             _omp_zsh_hl_add $tok_start $tok_end omp-effort
           else
             _omp_zsh_hl_add $tok_start $tok_end omp-command-unknown
           fi
         elif [[ "$token" == */* ]]; then
           effort="${token##*:}"
-          if [[ "$token" == *:* ]] && [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+          if [[ "$token" == *:* ]] && [[ "$effort" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
             base="${token%:*}"
             colon_pos=$(( tok_start + ${#base} ))
             _omp_zsh_hl_add $tok_start $colon_pos omp-model
@@ -3993,7 +3993,7 @@ _omp_zsh_highlight_paint() {
         fi
       elif [[ "$norm_cmd" == (effort|ef) ]]; then
         local eff_tok="${token#:}"
-        if (( arg_idx == 1 )) && [[ "$eff_tok" == (off|minimal|low|medium|high|xhigh|max|auto) ]]; then
+        if (( arg_idx == 1 )) && [[ "$eff_tok" == (off|minimal|low|medium|high|xhigh|max|persistent|auto) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-effort
         elif (( arg_idx == 1 )) && [[ "$token" == (reset|default|pick) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand

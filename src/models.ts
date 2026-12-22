@@ -11,6 +11,7 @@ export const THINKING_LEVELS = [
   "high",
   "xhigh",
   "max",
+  "persistent",
   "auto",
 ] as const;
 
