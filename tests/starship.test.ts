@@ -153,7 +153,7 @@ describe("omp-starship-model", () => {
     }
   });
 
-  test("maps all eight effort levels to distinct height-stepped solid blocks and supports label toggle", () => {
+  test("maps effort levels to distinct indicators and supports label toggle", () => {
     const expected: Array<[string, string, string]> = [
       ["off", "▁", "OFF"],
       ["minimal", "▂", "MINIMAL"],
@@ -163,6 +163,7 @@ describe("omp-starship-model", () => {
       ["high", "▆", "HIGH"],
       ["xhigh", "▇", "XHIGH"],
       ["max", "█", "MAX"],
+      ["persistent", "∞", "PERSISTENT"],
     ];
     for (const [level, glyph, label] of expected) {
       const out = runIndicator({

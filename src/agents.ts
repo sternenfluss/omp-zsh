@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isThinkingLevel } from "./models.ts";
 import {
   FZF_BASE_ARGS,
   canUseInteractiveFzf,
@@ -838,21 +839,9 @@ export function resolveAgentModelSelector(
   return raw;
 }
 
-const VALID_THINKING_SUFFIXES = new Set([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "auto",
-]);
-
 function hasThinkingSuffix(spec: string): boolean {
   const idx = spec.lastIndexOf(":");
-  if (idx === -1) return false;
-  return VALID_THINKING_SUFFIXES.has(spec.slice(idx + 1).toLowerCase());
+  return idx >= 0 && isThinkingLevel(spec.slice(idx + 1).toLowerCase());
 }
 
 /**
