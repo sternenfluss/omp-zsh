@@ -115,9 +115,14 @@ When a supported terminal backend is detected (`tmux`, `zellij`, `kitty`, `wezte
 | `:clear` | Appends `reset_boundary` entry | Resets model context in-place; keeps session ID | Resets displayed tokens to `0` (hidden); preserves cumulative `$cost` |
 | `:compact` | Appends `compaction` entry (`tokensBefore`, `tokensAfter`) | Summarizes / compacts context | Updates displayed tokens to `tokensAfter` (or hides stale pre-compaction count if omitted); preserves cumulative `$cost` |
 | `:handoff` | Appends handoff compaction entry | Summarizes for handoff | Same as `:compact` |
+| `:handoff --local` | Saves a separate JSON artifact | No compaction, model call or session switch | Unchanged |
 | `:shake` | Prunes heavy tool results / images / thinking | Reduces context weight mechanically | Updates on next turn |
 | `:run` (`:!`) | Appends native `bashExecution` entry | Adds command + stdout/stderr to next turn (0 tokens) | No immediate model turn; updates on next turn |
 | `:btw` (`:;`) | Written to separate BTW sidecar store | Zero tokens added to main transcript | No change to main session tokens |
 | `:goal` (`:>`) | Appends `mode_change` (`goal` / `goal_paused` / `none`) and `custom` (`goal-completed`) | Autonomous continuation turns until completion or `Ctrl-C` pause | Updates goal badge in `[custom.omp_todo]` (`◎`/`⏸`/`⚠`/`✓`) and `:info`; aborted turns preserve previous context token length |
+
+The local brief records requests on the current branch since the last reset, file paths named by tool calls, tool outcomes and the number of images to reattach. It is not a generated summary or a verified list of changes. Review the requests and paths before sharing the file.
+
+A running daemon saves the brief from the idle session it already holds. Otherwise OMP reopens the session and may log activation and exit events. Neither path adds a conversation turn. If the daemon predates local handoff or OMP was replaced while it was running, restart the daemon before saving.
 
 `bin/omp-starship-model` caches parsed JSONL metadata (model, thinking level, context tokens, cost, todo counts, and goal state) in `${TMPDIR:-/tmp}/omp-zsh-starship-<uid>/` keyed by `v5:<mtime>:<size>` to keep prompt rendering around ~1–2 ms on repeat prompts while immediately invalidating on any JSONL append (including `:clear`, `:compact`, todo updates, and goal transitions). Zero-usage assistant entries (`stopReason: "aborted"` / `"error"`) preserve the last valid context length instead of zeroing it out.

@@ -26,6 +26,7 @@ import { sendOrchestrationNotification } from "../next/notify.ts";
 import { readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
 import { resolveLoopGate } from "../next/workflow-options.ts";
 import { isFallbackEligible } from "../next/routing.ts";
+import { captureOmpRuntime, localHandoffPath, requireLocalHandoff, type OmpRuntime } from "../next/local-handoff.ts";
 import { runBoulderExecute, runRalphLoop } from "../next/orchestrator.ts";
 import {
   computeSpawnSignature,
@@ -183,6 +184,7 @@ export class OmpZshDaemon {
   private rpcSeq = 0;
 
   private ompProc: ReturnType<typeof Bun.spawn> | null = null;
+  private ompRuntime?: OmpRuntime;
   private ompStdinClosed = false;
   private ompReady = false;
   private ompReadyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
@@ -468,7 +470,7 @@ export class OmpZshDaemon {
             daemonPid: process.pid,
             shellPid: this.shellPid,
             status: this.state.getSnapshot().status,
-            capabilities: ["handoff", "abort_compaction"],
+            capabilities: ["handoff", "local_handoff", "abort_compaction"],
           });
           return;
         }
@@ -798,6 +800,26 @@ export class OmpZshDaemon {
           }
           if (this.state.getSnapshot().status === "running") {
             replyErr("A turn is already running in omp-zshd. Wait for it to finish or run :abort before :handoff.", "busy");
+            return;
+          }
+          if (req.local) {
+            if (req.customInstructions !== undefined) {
+              replyErr("Local handoff does not take custom instructions.");
+              return;
+            }
+            const sessionId = req.spawn?.sessionId ?? req.target?.sessionId;
+            const active = this.state.getSnapshot().sessionId;
+            if (!sessionId || (active && sessionId !== active)) {
+              replyErr("No matching active session for local handoff.", "stale_target");
+              return;
+            }
+            this.pendingRunStart = req.reqId;
+            try {
+              const savedPath = await this.saveLocalHandoff(sessionId, req.spawn?.cwd);
+              replyOk({ data: { savedPath }, snapshot: this.state.getSnapshot() });
+            } finally {
+              this.pendingRunStart = undefined;
+            }
             return;
           }
           const spawnOpts: OmpSpawnOptions = {
@@ -1499,6 +1521,22 @@ export class OmpZshDaemon {
     });
   }
 
+  private async saveLocalHandoff(sessionId: string, cwd?: string): Promise<string> {
+    // A synced shell may have no resident child yet. Don't start a persistent
+    // session or reconfigure a warm child's model, tier or tools for a save.
+    const proc = this.ompProc;
+    if (!proc) {
+      const { saveLocalHandoff } = await import("../rpc-cmd.ts");
+      const bin = this.ompBin || this.env.OMP_ZSH_OMP_BIN?.trim() || "omp";
+      return saveLocalHandoff(sessionId, captureOmpRuntime(bin, cwd || this.state.getSnapshot().cwd, this.env));
+    }
+    await requireLocalHandoff(this.ompRuntime!);
+    if (this.ompProc !== proc || !this.ompReady || this.ompStdinClosed || this.state.getSnapshot().sessionId !== sessionId) {
+      throw new Error("OMP session changed before the local handoff.");
+    }
+    return localHandoffPath(await this.sendRpcAndWait({ type: "handoff", local: true }));
+  }
+
   private async ensureOmpChild(opts: OmpSpawnOptions): Promise<void> {
     const requestedSession = opts.sessionId || undefined;
     const activeSession = this.state.getSnapshot().sessionId || this.currentSpawnSessionId;
@@ -1575,14 +1613,18 @@ export class OmpZshDaemon {
       this.state.setSessionMeta({ cwd: opts.cwd });
     }
 
+    const cwd = opts.cwd || this.state.getSnapshot().cwd;
+    const runtime = captureOmpRuntime(cmd[0]!, cwd, childEnv);
+    if (runtime.path) cmd[0] = runtime.path;
     const proc = Bun.spawn(cmd, {
-      cwd: opts.cwd || this.state.getSnapshot().cwd,
+      cwd,
       env: childEnv,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
     this.ompProc = proc;
+    this.ompRuntime = runtime;
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1617,6 +1659,7 @@ export class OmpZshDaemon {
     const proc = this.ompProc;
     if (!proc) return;
     this.ompProc = null;
+    this.ompRuntime = undefined;
     this.ompReady = false;
 
     for (const [id, pending] of this.pendingRpcCalls) {
@@ -1670,6 +1713,7 @@ export class OmpZshDaemon {
 
   private handleOmpExit(exitCode: number): void {
     this.ompProc = null;
+    this.ompRuntime = undefined;
     this.ompStdinClosed = true;
     this.ompReady = false;
 

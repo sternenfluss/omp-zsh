@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { formatFzfHeader, getFzfPaneWidth, getFzfPreviewWindow, getPreviewWidth } from "./fzf.ts";
 import { StreamingMarkdownRenderer, wrapAnsiLine } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
+import { captureOmpRuntime, localHandoffPath, requireLocalHandoff, wantsLocalHandoff, type OmpRuntime } from "./next/local-handoff.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
 import { copyToClipboard, discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
 import {
@@ -2499,6 +2500,16 @@ interface OpenRpcSessionOptions {
   noSession?: boolean;
   model?: string;
   serviceTier?: string;
+  localHandoff?: OmpRuntime;
+}
+
+export async function saveLocalHandoff(sessionId: string, runtime = captureOmpRuntime()): Promise<string> {
+  const rpc = await openRpcSession({ sessionId, localHandoff: runtime });
+  try {
+    return localHandoffPath(await rpc.request({ type: "handoff", local: true }, parseEnvTimeoutMs("OMP_ZSH_HANDOFF_TIMEOUT")));
+  } finally {
+    await rpc.close();
+  }
 }
 
 async function openRpcSession(
@@ -2506,7 +2517,9 @@ async function openRpcSession(
 ): Promise<RpcSessionHandle> {
   const options: OpenRpcSessionOptions =
     typeof opts === "string" ? { sessionId: opts } : opts || {};
-  const ompCmd = ["omp", "--mode", "rpc", "--no-ui"];
+  const local = options.localHandoff;
+  const ompCmd = [local ? await requireLocalHandoff(local) : "omp", "--mode", "rpc", "--no-ui"];
+  if (local) ompCmd.push("--no-title", "--no-tools");
   if (options.noSession || !options.sessionId) {
     ompCmd.push("--no-session");
   } else {
@@ -2522,6 +2535,8 @@ async function openRpcSession(
   }
 
   const proc = Bun.spawn(ompCmd, {
+    cwd: local?.cwd,
+    env: local?.env,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -3339,6 +3354,10 @@ async function main(): Promise<number> {
 
   let rpc: RpcSessionHandle | null = null;
   try {
+    if (sub === "handoff" && wantsLocalHandoff(rest)) {
+      process.stdout.write(`${await saveLocalHandoff(sessionId!)}\n`);
+      return 0;
+    }
     if (run && !run.yes && process.stdin.isTTY && process.stdout.isTTY &&
         !confirmBashInjection(run.command)) {
       process.stderr.write(`${DIM}Cancelled.${RESET}\n`);

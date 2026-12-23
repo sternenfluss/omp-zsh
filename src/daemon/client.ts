@@ -52,6 +52,7 @@ import {
 import { summarizeToolArgs } from "./state.ts";
 import { stopAllOrchestration } from "../next/orch-state.ts";
 import { parseWorkflowOptions } from "../next/workflow-options.ts";
+import { wantsLocalHandoff } from "../next/local-handoff.ts";
 import { formatGoalHelp, formatGoalStatus, normalizeGoalRecord } from "../goal.ts";
 import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled, STATUS_SWEEP_STEPS } from "../next/status-shimmer.ts";
 
@@ -2500,6 +2501,7 @@ async function main(): Promise<number> {
   }
 
   if (subcmd === "handoff") {
+    const local = wantsLocalHandoff(rest);
     if (!(await pingDaemon(socketPath))) return 75;
     const conn = await DaemonConnection.connect(socketPath);
     const isTTY = Boolean(process.stderr.isTTY);
@@ -2519,6 +2521,21 @@ async function main(): Promise<number> {
       const caps = Array.isArray(pingRes.ok ? pingRes.data?.capabilities : undefined)
         ? (pingRes.data!.capabilities as unknown[])
         : [];
+      if (local) {
+        if (!caps.includes("local_handoff")) throw new Error("Restart omp-zshd to enable local handoff.");
+        const current = await conn.request({ type: "get_snapshot" });
+        if (!current.ok || !current.data?.snapshot) throw new Error("Could not read the active session.");
+        const res = await conn.request({
+          type: "handoff", local: true,
+          spawn: { sessionId: flags.session, cwd: flags.cwd },
+          target: targetFromSnapshot(current.data.snapshot as DaemonSnapshot),
+        });
+        if (!res.ok) throw new Error(res.error);
+        const data = res.data?.data as { savedPath?: string } | undefined;
+        if (!data?.savedPath) throw new Error("No local handoff path returned.");
+        process.stdout.write(`${data.savedPath}\n`);
+        return 0;
+      }
       if (!caps.includes("handoff")) {
         return 75;
       }

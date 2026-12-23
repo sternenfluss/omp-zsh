@@ -140,7 +140,8 @@ The **omp-zsh** category is deliberately separate from native **Shell** (which c
 | `:context` | Show context window usage breakdown (tokens, percentage, messages, cost) for the active session via RPC |
 | `:clear [-f]` | Clear live model context in-place by appending a native `reset_boundary` JSONL entry (keeps session ID and on-disk history; checks lease unless `-f`/`--force`) |
 | `:compact [mode] [focus]` *(alias `:co`)* | Compact active session context via RPC. Optional mode: `soft`, `remote`, `snapcompact`, `handoff`. Reports `tokensBefore → tokensAfter` when available. |
-| `:handoff [focus]` *(alias `:ho`)* | Generate a handoff summary for the active session via RPC |
+| `:handoff [focus]` *(alias `:ho`)* | Ask the model to summarize the active session, optionally focusing on the supplied instructions |
+| `:handoff --local` *(alias `:ho --local`)* | Save a JSON brief without a model call and print only its file path. Requires OMP 19.8.3 or newer and a recorded task. Takes no focus text and never falls back to model-backed handoff. |
 | `:shake [elide\|images\|thinking]` | Mechanically prune heavy tool results (`elide`), images (`images`), or thinking blocks (`thinking`) without an LLM call |
 | `:ctx` | Inspect pending Tier 1 shell commands queued for the next turn in the current repo |
 | `:ctx clear` | Clear the in-memory shell command ring buffer |

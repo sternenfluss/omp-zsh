@@ -240,6 +240,7 @@ _omp_zsh_print_help() {
     ":clear [-f]"                     "Clear live model context in-place (append reset_boundary, keep session)"
     ":compact [mode] [msg]"           "Compact session context (optional mode: soft|remote|snapcompact|handoff; alias: :co)"
     ":handoff [focus]"                "Generate a handoff summary for the current session (alias: :ho)"
+    ":handoff --local"                "Save a brief without a model call and print its path (alias: :ho --local)"
     ":shake [mode]"                   "Prune heavy history (elide|images|thinking)"
     ":rename [title]"                 "Rename current session (omit title to auto-generate; alias: :rn)"
     ":fork"                           "Fork current session into a new session and switch to it (alias: :clone)"
@@ -2000,32 +2001,34 @@ _omp_zsh_dispatch() {
           _omp_zsh_err "No active session in this shell. Start one with ': <prompt>' or attach with :resume."
           return 1
         fi
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
-        local -a parsed_ho=()
+        local -a parsed_ho=() ho_args=(handoff --session "$OMP_ZSH_SESSION_ID")
         [[ -n "$arg" ]] && parsed_ho=("${(Q)${(z)arg}[@]}")
+        state_file=""
+        if [[ "${parsed_ho[1]:-}" != --local ]]; then
+          state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
+          ho_args+=(--state-file "$state_file")
+          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
+          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+        fi
+        (( ${#parsed_ho[@]} > 0 )) && ho_args+=(-- "${parsed_ho[@]}")
         rc=75
         if _omp_zsh_daemon_is_running; then
-          local -a d_ho_args=(handoff --shell-pid "$$" --cwd "$PWD" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+          local -a d_ho_args=(handoff --shell-pid "$$" --cwd "$PWD")
           [[ -n "$OMP_ZSH_SESSION_FILE" ]] && d_ho_args+=(--session-file "$OMP_ZSH_SESSION_FILE")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && d_ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && d_ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
-          (( ${#parsed_ho[@]} > 0 )) && d_ho_args+=(-- "${parsed_ho[@]}")
-          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" "${d_ho_args[@]}"
+          bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" "${d_ho_args[@]}" "${ho_args[@]:1}"
           rc=$?
         fi
         if (( rc == 75 )); then
-          local -a ho_args=(handoff --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
-          [[ -n "$OMP_ZSH_MODEL_OVERRIDE" ]] && ho_args+=(--model "$OMP_ZSH_MODEL_OVERRIDE")
-          [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && ho_args+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
-          (( ${#parsed_ho[@]} > 0 )) && ho_args+=(-- "${parsed_ho[@]}")
           _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${ho_args[@]}"
           rc=$?
         fi
-        if (( rc == 0 )); then
-          _omp_zsh_apply_session_state "$state_file"
-          rc=$?
+        if [[ -n "$state_file" ]]; then
+          if (( rc == 0 )); then
+            _omp_zsh_apply_session_state "$state_file"
+            rc=$?
+          fi
+          rm -f "$state_file"
         fi
-        rm -f "$state_file"
         return $rc
         ;;
       btw|';')
@@ -3749,7 +3752,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'new\tClear current shell session so next \x27:\x27 starts fresh (alias: :n)'
   print -r -- $'clear\tClear live model context in-place (keep session)'
   print -r -- $'compact\tCompact session context (soft|remote|snapcompact|handoff; alias: :co)'
-  print -r -- $'handoff\tGenerate a handoff summary for current session (alias: :ho)'
+  print -r -- $'handoff\tGenerate a summary or use --local to save a brief without a model call (alias: :ho)'
   print -r -- $'shake\tPrune heavy history (elide|images|thinking)'
   print -r -- $'rename\tRename current session (alias: :rn)'
   print -r -- $'fork\tFork current session into a new session (alias: :clone)'

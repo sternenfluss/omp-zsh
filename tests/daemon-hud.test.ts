@@ -1424,12 +1424,14 @@ rl.on("line", (line) => {
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const spawnLog = join(dir, "spawns.log");
     const mockOmp = join(dir, "mock-omp-handoff.mjs");
+    const brief = join(dir, "warm brief.log");
     writeFileSync(
       mockOmp,
       `#!${process.execPath}
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+if (process.argv.includes("--version")) { console.log("omp/19.8.11"); process.exit(0); }
 appendFileSync(${JSON.stringify(spawnLog)}, "spawn\\n");
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 emit({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2] });
@@ -1451,6 +1453,12 @@ rl.on("line", (line) => {
   if (cmd.type === "prompt") {
     emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
     emit({ type: "prompt_result", id: cmd.id, status: "completed", sessionSettled: true });
+    return;
+  }
+  if (cmd.type === "handoff" && cmd.local && cmd.customInstructions === undefined) {
+    const savedPath = ${JSON.stringify(brief)};
+    appendFileSync(savedPath, "local\\n");
+    emit({ id: cmd.id, type: "response", command: "handoff", success: true, data: { savedPath } });
     return;
   }
   if (cmd.type === "handoff") {
@@ -1500,8 +1508,27 @@ rl.on("line", (line) => {
       );
       expect(hoRes.ok).toBe(true);
       expect((hoRes.data?.data as Record<string, unknown>)?.instructions).toBe("focus on tests");
-      // Resident omp child was reused (only 1 spawn total!)
+      const local = { type: "handoff", local: true, spawn: { cwd: dir, sessionId: "sess-warm-1" } } as const;
+      const stale = await conn.request({ ...local, spawn: { sessionId: "other" } });
+      expect(stale.ok).toBe(false);
+      expect((await conn.request({ ...local, customInstructions: "focus" })).ok).toBe(false);
+      expect(existsSync(brief)).toBe(false);
+
+      const save = Bun.spawn([
+        process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), "handoff", "--socket", socketPath,
+        "--session", "sess-warm-1", "--cwd", tmpdir(), "--model", "other/model", "--", "--local",
+      ], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      expect(await save.exited).toBe(0);
+      expect(await new Response(save.stdout).text()).toBe(`${brief}\n`);
+      expect(daemon.state.getSnapshot().sessionId).toBe("sess-warm-1");
       expect(readFileSync(spawnLog, "utf8").trim().split("\n")).toHaveLength(1);
+
+      // A version check of a replacement executable cannot vouch for the old child.
+      writeFileSync(mockOmp, "\n// replaced", { flag: "a" });
+      const replaced = await conn.request(local);
+      expect(replaced.ok).toBe(false);
+      if (!replaced.ok) expect(replaced.error).toContain("Restart the daemon");
+      expect(readFileSync(brief, "utf8")).toBe("local\n");
     } finally {
       conn.close();
       await daemon.shutdown("test_end");

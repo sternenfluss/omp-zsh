@@ -237,7 +237,7 @@ export type DaemonClientRequest =
       target?: DaemonTarget;
     }
   | { reqId: string; type: "sync_session"; sessionId?: string; sessionFile?: string; model?: string; cwd?: string; target?: DaemonTarget }
-  | { reqId: string; type: "handoff"; customInstructions?: string; spawn?: OmpSpawnOptions; target?: DaemonTarget }
+  | { reqId: string; type: "handoff"; local?: boolean; customInstructions?: string; spawn?: OmpSpawnOptions; target?: DaemonTarget }
   | { reqId: string; type: "abort_compaction"; target?: DaemonTarget }
   | { reqId: string; type: "shutdown" };
 
