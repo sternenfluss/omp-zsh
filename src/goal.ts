@@ -13,6 +13,7 @@ import {
 } from "./rpc-ui.ts";
 import { findSessionFile, readSessionModel, truncateText, writeStateFile } from "./session.ts";
 import { ENV_TERM_COMMANDS } from "./term-context.ts";
+import { isLiveWorkLabel, paintWorkingLabel, statusShimmerEnabled, STATUS_SWEEP_STEPS } from "./status-shimmer.ts";
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";
@@ -459,6 +460,8 @@ class StatusSpinner {
   private readonly enabled: boolean;
   private timer: ReturnType<typeof setInterval> | undefined;
   private frame = 0;
+  private shimmerFrame = 0;
+  private readonly shimmerEnabled = statusShimmerEnabled();
   private label = "Working...";
   private italic = false;
   private active = false;
@@ -476,6 +479,7 @@ class StatusSpinner {
     if (!this.timer) {
       this.timer = setInterval(() => {
         this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
+        this.shimmerFrame = (this.shimmerFrame + 1) % STATUS_SWEEP_STEPS;
         this.render();
       }, 80);
     }
@@ -508,7 +512,10 @@ class StatusSpinner {
     const clean = this.label.replace(/[\r\n\t]+/g, " ").trim();
     const shown = clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
     const style = this.italic ? DIM_ITALIC : DIM_GREY;
-    process.stderr.write(`\r\x1b[2K${style}${prefix}${shown}${RESET}`);
+    const label = this.shimmerEnabled && isLiveWorkLabel(clean)
+      ? paintWorkingLabel(shown, this.shimmerFrame, this.italic)
+      : `${style}${shown}${RESET}`;
+    process.stderr.write(`\r\x1b[2K${style}${prefix}${label}${RESET}`);
   }
 }
 
