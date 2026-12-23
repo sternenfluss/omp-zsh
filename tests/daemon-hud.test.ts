@@ -803,6 +803,7 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: on" });
     expect((await conn.request({ type: "submit", prompt: "/plan off", spawn: { sessionId: "other" } })).ok).toBe(false);
     expect((await conn.request({ type: "submit", prompt: "change tools", spawn: { tools: "read" } })).ok).toBe(false);
+    expect((await conn.request({ type: "submit", prompt: "change pane", spawn: { scrollbackEnv: { TMUX: "/tmp/other", TMUX_PANE: "%7" } } })).ok).toBe(false);
     const ended = nextFrame("turn_ended");
     expect((await conn.request({ type: "submit", prompt: "refine this", spawn: { termContextEnv: { _OMP_ZSH_TERM_COMMANDS: "pwd" } } })).ok).toBe(true);
     expect((await ended).status).toBe("completed");

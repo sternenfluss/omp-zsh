@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { computeSpawnSignature } from "../src/daemon/protocol.ts";
 import { resolve } from "node:path";
 import { BUILTIN_META_COMMANDS } from "../src/agents.ts";
 import { buildDaemonOmpCmd } from "../src/daemon/server.ts";
@@ -205,9 +205,9 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
         "linux",
       ),
     ).toEqual({ name: "tmux", target: "%3" });
-    expect(detectScrollbackBackend({ ZELLIJ_SESSION_NAME: "dev", KITTY_WINDOW_ID: "12" }, "linux")).toEqual({
+    expect(detectScrollbackBackend({ ZELLIJ_SESSION_NAME: "dev", ZELLIJ_PANE_ID: "4", KITTY_WINDOW_ID: "12" }, "linux")).toEqual({
       name: "zellij",
-      target: "dev",
+      target: "4",
     });
     expect(detectScrollbackBackend({ KITTY_WINDOW_ID: "9" }, "linux")).toEqual({ name: "kitty", target: "9" });
     expect(detectScrollbackBackend({ WEZTERM_PANE: "7" }, "linux")).toEqual({ name: "wezterm", target: "7" });
@@ -293,27 +293,24 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
     expect(rTmux.text).toBe("PASS\nfail at line 42");
     expect(calls[0]).toEqual({ cmd: "tmux", args: ["capture-pane", "-p", "-J", "-S", "-90", "-t", "%9"] });
 
-    // zellij (writes into temp dumpPath)
+    // Zellij 0.44+ returns the selected pane on stdout even if focus moved.
     calls.length = 0;
     const zellijExec: CommandExecutor = (cmd, args) => {
       calls.push({ cmd, args });
-      const dumpPath = args[2];
-      writeFileSync(dumpPath, "zellij screen output\n", "utf8");
-      return { status: 0, stdout: "", stderr: "" };
+      return { status: 0, stdout: "zellij screen output\n", stderr: "" };
     };
     const rZellij = captureTerminalScrollback({
       lines: 80,
-      env: { ZELLIJ_SESSION_NAME: "work" },
+      env: { ZELLIJ_SESSION_NAME: "work", ZELLIJ_PANE_ID: "11" },
       exec: zellijExec,
     });
     expect(rZellij.ok).toBe(true);
     expect(rZellij.backend).toBe("zellij");
     expect(rZellij.text).toBe("zellij screen output");
     expect(calls[0].cmd).toBe("zellij");
-    expect(calls[0].args.slice(0, 2)).toEqual(["action", "dump-screen"]);
-    expect(calls[0].args).toContain("--full");
+    expect(calls[0].args).toEqual(["--session", "work", "action", "dump-screen", "--pane-id", "11", "--full"]);
 
-    // kitty last_command falls back to --extent=screen when last_cmd_output is empty
+    // Empty kitty output is not permission to disclose the rest of the screen.
     calls.length = 0;
     const kittyExec: CommandExecutor = (cmd, args) => {
       calls.push({ cmd, args });
@@ -327,10 +324,10 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
     });
     expect(rKitty.ok).toBe(true);
     expect(rKitty.backend).toBe("kitty");
-    expect(rKitty.text).toBe("kitty screen fallback");
-    expect(calls).toHaveLength(2);
+    expect(rKitty.text).toBe("");
+    expect(calls).toHaveLength(1);
     expect(calls[0].args).toContain("--extent=last_cmd_output");
-    expect(calls[1].args).toContain("--extent=screen");
+    expect(calls[0].args).toContain("id:4");
 
     // wezterm
     calls.length = 0;
@@ -355,7 +352,7 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
       return { status: 0, stdout: "iterm2 pane contents\n", stderr: "" };
     };
     const rIterm = captureTerminalScrollback({
-      env: { TERM_PROGRAM: "iTerm.app" },
+      env: { TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "w0t3p2:abc-123" },
       platform: "darwin",
       exec: itermExec,
     });
@@ -363,11 +360,51 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
     expect(rIterm.backend).toBe("iterm2");
     expect(rIterm.text).toBe("iterm2 pane contents");
     expect(calls[0].cmd).toBe("osascript");
+    expect(calls[0].args.at(-1)).toBe("abc-123");
 
     // Unavailable backend returns actionable error
     const rNone = captureTerminalScrollback({ env: {}, platform: "linux" });
     expect(rNone.ok).toBe(false);
     expect(formatScrollbackToolText(rNone)).toContain("cmd 2>&1 | : <prompt>");
+  });
+
+  test("unidentified or unsupported scopes do not capture a focused or outer window", () => {
+    for (const env of [
+      { TMUX: "tmux", KITTY_WINDOW_ID: "9" }, { OMP_ZSH_SCROLLBACK_BACKEND: "tmux" },
+      { KITTY_LISTEN_ON: "unix:/tmp/kitty" }, { ZELLIJ_SESSION_NAME: "work" }, { TERM_PROGRAM: "iTerm.app" },
+    ]) expect(detectScrollbackBackend(env, "darwin")).toBeNull();
+    const result = captureTerminalScrollback({ scope: "last_command", env: { TMUX: "tmux", TMUX_PANE: "%8" },
+      exec() { throw new Error("must not read the pane"); } });
+    expect(result.ok).toBeFalse();
+    expect(result.error).toContain("last_command");
+  });
+
+  test("tool requests cannot widen explicit caps, and a failed backend cannot disclose raw diagnostics", () => {
+    const env = { TMUX: "tmux", TMUX_PANE: "%5", OMP_ZSH_SCROLLBACK_MAX_LINES: "2", OMP_ZSH_SCROLLBACK_MAX_BYTES: "512" };
+    const capped = captureTerminalScrollback({ env, lines: 500, maxBytes: 1024,
+      exec: () => ({ status: 0, stdout: "old\nlog\nnewest", stderr: "" }) });
+    expect(capped.text).toBe("log\nnewest");
+    expect(capped.truncated).toBeTrue();
+    const bytes = captureTerminalScrollback({ env, maxBytes: 2048,
+      exec: () => ({ status: 0, stdout: "漢".repeat(400), stderr: "" }) });
+    expect(bytes.bytes).toBe(510);
+    expect(bytes.text).not.toContain("\ufffd");
+    const failed = captureTerminalScrollback({ env, exec: () => ({ status: 1, stdout: "unrelated", stderr: "\x1b[31mfailed --token private-one\npassword: private-two" }) });
+    expect(failed.ok).toBeFalse();
+    expect(formatScrollbackToolText(failed)).not.toMatch(/private-|unrelated|\x1b/);
+    expect(formatScrollbackToolText(failed)).toContain("failed");
+    expect(sanitizeScrollback("log\n-----BEGIN PRIVATE KEY-----\nkey-fragment").text).not.toContain("key-fragment");
+    expect(sanitizeScrollback("ok\x1b]52;c;unfinished").text).toBe("ok");
+  });
+
+  test("oversized producers are drained and only the newest complete UTF-8 log rows enter the prompt", () => {
+    const result = spawnSync(process.execPath, [resolve(import.meta.dir, "../src/next/scrollback.ts"), "sanitize-pipe"], {
+      input: "older\n" + "αβγ\n".repeat(300000) + "\nfinal @image.png @code.ts#2-3\nAPI_KEY=private-one\n",
+      encoding: "utf8", env: { ...process.env, OMP_ZSH_PIPE_MAX_LINES: "2" }, timeout: 5000,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("final \\@image.png \\@code.ts#2-3\nAPI_KEY=[REDACTED]");
+    expect(result.stdout).not.toMatch(/older|private-one|αβγ|\ufffd/);
   });
 
   test("term-context-ext registers pull-based terminal_scrollback tool only when backend exists and adds hint to <shell_activity>", async () => {
@@ -427,6 +464,9 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
     expect(toolRes.content[0].text).toContain("AssertionError: expected 1 to be 2");
     expect(toolRes.content[0].text).toContain("TOKEN=[REDACTED]");
     expect(toolRes.content[0].text).not.toContain("secretvalue12345");
+    const nested = await toolsB[0].execute("call-2", {}, undefined, undefined, { agent: { kind: "sub" } });
+    expect(nested.isError).toBeTrue();
+    expect(nested.content[0].text).not.toContain("AssertionError");
   });
 
   test("runner & daemon load -e term-context-ext.ts whenever scrollback backend is active (even without Tier 1 delta)", () => {
@@ -444,6 +484,12 @@ describe("Next Plan §2.6: Tier 2 Terminal Scrollback Capture & Pipe Fallback", 
     const daemonCmd = buildDaemonOmpCmd({ cwd: "/repo", scrollbackEnv: tmuxEnv }, {});
     expect(daemonCmd).toContain("-e");
     expect(daemonCmd.some((a) => a.endsWith("term-context-ext.ts"))).toBe(true);
+    const cleared = buildDaemonOmpCmd({ cwd: "/repo", scrollbackEnv: {} }, tmuxEnv);
+    expect(cleared).not.toContain("-e");
+    const signature = (env: Record<string, string>) => computeSpawnSignature({ cwd: "/repo", scrollbackEnv: env });
+    expect(signature(tmuxEnv)).not.toBe(signature({ ...tmuxEnv, TMUX_PANE: "%2" }));
+    expect(signature(tmuxEnv)).not.toBe(signature({ ...tmuxEnv, OMP_ZSH_SCROLLBACK_MAX_LINES: "1" }));
+    expect(signature(tmuxEnv)).toBe(signature({ TMUX_PANE: "%1", TMUX: "/tmp/tmux,1,0" }));
   });
 
   test("pipe fallback parses top-level pipes into : / :1 / :0 / :ask while preserving POSIX `cmd | :` and quotes, and sanitizes piped stdin", () => {

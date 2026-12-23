@@ -74,13 +74,15 @@ Implemented via `src/daemon/`, `src/hud/`, `src/tmux/`, and `src/next/ops-center
 
 - **Editable plan loop:** `:plan save` imports a named `local://<slug>-plan.md` proposal or `local://PLAN.md`. Workspace edits and verified checklist progress sync back to OMP. A successful contract review marks the revision `reviewed`; only `:plan approve` marks it `approved`. Editing invalidates the decision. `:plan execute` is a separate action.
 - **Native planning and proposal review:** `:plan native on|off|status|<task>` uses OMP's resident `/plan` and live session state. When OMP proposes a plan, review the full file, refine, dismiss or explicitly approve and execute. No separate `/plan-review` command is required. See [Planning](next.md#planning).
+
 ### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next` — *Implemented*)
 
-Implemented via `src/next/scrollback.ts`, `src/term-context-ext.ts` (`terminal_scrollback` tool via `pi.registerTool(...)`), `src/runner.ts`, `src/daemon/`, and ZLE pipe rewriting in `omp-zsh.plugin.zsh`:
+[Upgrade and troubleshooting guide](next.md#terminal-output-after-upgrading)
 
-- **Backends:** `tmux` (`tmux capture-pane -p -J -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output|all`, paired with existing OSC 133 markers), `wezterm` (`wezterm cli get-text`), optional macOS `iTerm2`.
-- **Hygiene:** Strip ANSI & alternate-screen frames (`\e[?1049h`..`\e[?1049l`), collapse `\r` progress overwrites, scrub secrets in-place, cap tail lines/bytes (default 120 lines / 16 KiB; configurable via `:settings` / `OMP_ZSH_SCROLLBACK*`), and preview via `:ctx scrollback [lines]`.
-- **Pipe Fallback for Non-API Terminals:** Supports `cmd 2>&1 | : fix this` (and `|&`, `| :1`, `| :0`, `| :ask`, …) via ZLE rewrite without shadowing Zsh's `:` builtin.
+- **[On-demand capture](context.md#preview-terminal-output):** `terminal_scrollback` uses the shell's tmux, Zellij 0.44+, kitty, WezTerm or macOS iTerm2 pane. The daemon refreshes its target and limits on a changed shell environment. Only kitty supports `last_command`; an empty result never broadens the requested scope.
+- **Hygiene:** Strip terminal controls, alternate screens and progress rewrites, redact recognizable secrets and retain a bounded UTF-8 tail. Preview locally with `:ctx scrollback [lines]`. [Capture settings](configuration.md#terminal-output-capture) default to 120 lines / 16 KiB.
+- **[Pipe fallback](context.md#pipe-only-the-output-you-choose):** `cmd 2>&1 | : fix this`, `|& :1`, `| :0` and `| :ask` work without pane access. A bare `cmd | :` remains a null sink.
+
 ### 2.7 Autocomplete, Next-Prompt Suggestion & 2-Tier Intent Detection (*Implemented on `v2-next`*)
 
 - **Word autocomplete:** OMP 19.8.11 exposes `predict_word` and `predict_word_feedback` on the resident RPC child. Asynchronous ZLE ghost text is scoped to `: `, `:>` and `:;` and does not replace another plugin's suggestion.

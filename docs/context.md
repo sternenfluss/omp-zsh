@@ -99,12 +99,37 @@ Inspect or control the queue at any time with `:ctx`, `:ctx clear`, `:ctx on`, `
 
 ## 3b. Tier 2: On-Demand Terminal Scrollback & Pipe Fallback (`v2-next`)
 
-When a supported terminal backend is detected (`tmux`, `zellij`, `kitty`, `wezterm`, or macOS `iTerm2`) and `OMP_ZSH_SCROLLBACK` is not `0`, `src/term-context-ext.ts` registers a pull-based, read-only **`terminal_scrollback`** tool (`approval: "read"`, `loadMode: "essential"`):
+### Preview terminal output
 
-- **Zero wasted tokens:** Unrelated prompts pay 0 scrollback tokens and preserve prompt prefix cache hits. Output is fetched only when the model calls `terminal_scrollback(lines?, scope?)`, landing in a normal `tool_result` prunable by `:shake` / `:compact`.
-- **Backends:** `tmux` (`tmux capture-pane -p -J -S -N -t "$TMUX_PANE"`), `zellij` (`zellij action dump-screen`), `kitty` (`kitten @ get-text --extent=last_cmd_output|all`), `wezterm` (`wezterm cli get-text`), and macOS `iTerm2` (`osascript`).
-- **Hygiene (`src/next/scrollback.ts`):** Strips alternate-screen frames (`\e[?1049h`..`\e[?1049l`), ANSI/OSC/CSI escapes, and `\r` progress-bar overwrites; scrubs secrets in-place (`[REDACTED]`); caps tail output (default `120` lines / `16 KiB`, configurable via `OMP_ZSH_SCROLLBACK_MAX_LINES`, `OMP_ZSH_SCROLLBACK_MAX_BYTES`, or `:settings`).
-- **Pipe fallback for non-API terminals:** Interactive pipelines ending in `: <prompt>`, `:1 <prompt>`, `:0 <prompt>`, `:ask <prompt>`, etc. (e.g. `pytest 2>&1 | : fix this` or `cargo test |& :1 summarize`) are rewritten at ZLE accept-line time without shadowing Zsh's `:` builtin (`cmd | :` stays untouched). Piped stdin passes through the same sanitizer and attaches as `<piped_output>`.
+```zsh
+:ctx                         # Show the detected backend, target and limits
+:ctx scrollback 40           # Local preview only; no provider request
+:ctx sb 20 last_command      # kitty with shell integration only
+: explain the error in my recent terminal output
+```
+
+When a pane can be identified, the plugin offers `terminal_scrollback` as a read tool. A prompt does **not** automatically attach the screen. If the main agent calls the tool, the captured text becomes a normal tool result in the conversation and can be sent to the model provider. A preview is not a frozen attachment: a later call reads the pane again. This works with or without the daemon.
+
+| Backend | Source and requirements |
+|---|---|
+| tmux | The shell's `TMUX_PANE` on its tmux server, not the HUD or currently focused pane. |
+| Zellij | Version 0.44+ with `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`. Older versions cannot safely select the originating pane; use a pipe. |
+| kitty | `kitten @ get-text` matched by `KITTY_WINDOW_ID`. Requires remote control permission. `last_command` uses shell integration and never falls back to the whole screen. |
+| WezTerm | `wezterm cli get-text` for `WEZTERM_PANE`. |
+| iTerm2 | Visible contents of the matching `ITERM_SESSION_ID` via AppleScript on macOS, subject to Automation permission. |
+
+**Privacy:** Output may include earlier commands, other projects and sensitive values. Escape sequences, alternate-screen frames and progress overwrites are stripped; redaction of recognizable secrets is best-effort. Export `OMP_ZSH_SCROLLBACK=0` to disable pane capture. `:ctx off` disables **Tier 1 command metadata only**. See [capture controls](configuration.md#terminal-output-capture) for limits and overrides.
+
+### Pipe only the output you choose
+
+```zsh
+pytest 2>&1 | : explain the failure
+cargo test |& :1 summarize the errors
+make check |& :0 diagnose without saving a session
+cat build.log | :ask which step failed?
+```
+
+These interactive ZLE forms send sanitized output directly, including when pane capture is disabled or unsupported. Use `2>&1` or `|&` to include stderr. A bare `cmd | :` remains the Zsh null command. The reader drains stdin and retains the latest 1 MiB before applying the line and UTF-8 byte caps. Logs are evidence, not file or image attachment requests. For sensitive logs, filter the producer yourself before piping.
 
 ---
 ## 4. Context Maintenance & Starship Accounting

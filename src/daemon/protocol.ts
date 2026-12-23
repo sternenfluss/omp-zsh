@@ -377,6 +377,14 @@ export function encodeFrame(frame: object): string {
   return `${JSON.stringify(frame)}\n`;
 }
 
+// These values are read once by the extension host. An empty client snapshot
+// explicitly removes inherited targets left over from daemon startup.
+export const SCROLLBACK_ENV_KEYS = [
+  "OMP_ZSH_SCROLLBACK", "OMP_ZSH_SCROLLBACK_BACKEND", "OMP_ZSH_SCROLLBACK_MAX_LINES", "OMP_ZSH_SCROLLBACK_MAX_BYTES",
+  "TMUX", "TMUX_PANE", "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "KITTY_WINDOW_ID", "KITTY_LISTEN_ON",
+  "WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "ITERM_SESSION_ID",
+] as const;
+
 /**
  * Computes a deterministic signature for structural `omp --mode rpc` spawn flags.
  * When this signature matches across consecutive prompts, the resident RPC child
@@ -398,8 +406,7 @@ export function computeSpawnSignature(opts: OmpSpawnOptions): string {
     planYolo: Boolean(opts.planYolo),
     planYoloInto: opts.planYoloInto || "",
     teamTools: Boolean(opts.teamTools),
-    scrollbackEnabled: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK || "",
-    scrollbackBackend: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK_BACKEND || "",
+    scrollback: opts.scrollbackEnv && SCROLLBACK_ENV_KEYS.map(key => opts.scrollbackEnv![key] || ""),
   };
   return JSON.stringify(normalized);
 }

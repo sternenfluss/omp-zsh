@@ -321,7 +321,7 @@ describe("shell preferences", () => {
       const entries = await settings.loadSettings(cwd);
       const get = name => entries.find(e => e.key === 'OMP_ZSH_' + name);
       const errors = [];
-      for (const [name, value] of [['SHOW_THINKING','yes'], ['TERM_BUFFER_SIZE','0'], ['TERM_MAX_COMMANDS','-1'], ['TERM_TTL_SECONDS','1.5'], ['TERM_MAX_COMMANDS','9007199254740992'], ['OSC133','sometimes'], ['TEST_CMD','bad\\0value']]) {
+      for (const [name, value] of [['SHOW_THINKING','yes'], ['TERM_BUFFER_SIZE','0'], ['TERM_MAX_COMMANDS','-1'], ['TERM_TTL_SECONDS','1.5'], ['TERM_MAX_COMMANDS','9007199254740992'], ['OSC133','sometimes'], ['TEST_CMD','bad\\0value'], ['SCROLLBACK_MAX_LINES','501'], ['SCROLLBACK_MAX_BYTES','131073'], ['SCROLLBACK_BACKEND','unknown']]) {
         try { await settings.changeSetting(get(name), value, cwd); } catch (error) { errors.push(String(error)); }
       }
       await settings.changeSetting(get('SHOW_THINKING'), 'TRUE', cwd);
@@ -333,7 +333,7 @@ describe("shell preferences", () => {
       const refreshed = await settings.loadSettings(cwd);
       return { errors, state: settings.shellState(), thinking: process.env.OMP_ZSH_SHOW_THINKING, buffer: process.env.OMP_ZSH_TERM_BUFFER_SIZE, value: refreshed.find(e => e.key === 'OMP_ZSH_SHOW_THINKING').value };
     `);
-    expect(result.errors).toHaveLength(7);
+    expect(result.errors).toHaveLength(10);
     expect(result.thinking).toBeUndefined();
     expect(result.buffer).toBe("2");
     expect(result.value).toBe(false);

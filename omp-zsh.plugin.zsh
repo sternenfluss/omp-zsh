@@ -317,7 +317,8 @@ _omp_zsh_print_help() {
     ":hyperplan <topic>"             "Five read-only critics, cross-critique and a reviewed implementation plan"
     ":jobs [kill <id|all>]"           "Live view of daemon turns, loops, boulder, subagents, :tan workers, and omp ps"
     ":stash-prompt [push|pop|list]"   "Stash or pop half-written prompts across shell turns (Alt-S)"
-    ":ctx [clear|on|off|scrollback]"  "Inspect pending shell context, terminal scrollback, clear buffer, or toggle capture"
+    ":ctx [clear|on|off]"             "Inspect shell context or control command capture (Tier 1)"
+    ":ctx scrollback [lines]"         "Preview sanitized pane output locally (:ctx sb; optional last_command in kitty)"
     ":login [provider|q]"             "Interactive fzf provider login picker (Enter: login, Ctrl-X: logout)"
     ":logout [provider]"              "Log out of an LLM provider"
     ":doctor"                         "Check omp-zsh installation and dependencies"
@@ -659,7 +660,7 @@ _omp_zsh_ctx_cmd() {
     scrollback|sb)
       local -a sb_args=(capture)
       if [[ -n "$rest" ]]; then
-        local -a sb_parts=("${(Q)${(z)rest}[@]}")
+        local -a sb_parts=("${(@Q)${(z)rest}}")
         sb_args+=("${sb_parts[@]}")
       fi
       bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" "${sb_args[@]}"
@@ -683,7 +684,7 @@ _omp_zsh_ctx_cmd() {
       if [[ -n "$sb_backend" && "$sb_backend" != "none" ]]; then
         print -r -- "scrollback: ${sb_backend}${sb_target:+ (${sb_target})} (pull tool active, max: ${sb_lines} lines / ${sb_bytes}B)"
       else
-        print -r -- "scrollback: <none> (use 'cmd 2>&1 | : <prompt>' pipe fallback)"
+        print -r -- "scrollback: <none> (disabled or no target; use 'cmd 2>&1 | : <prompt>' pipe fallback)"
       fi
       if _omp_zsh_term_collect_delta "$OMP_ZSH_SESSION_ID"; then
         print -r -- "pending (${_OMP_ZSH_DELTA_COUNT}):"
@@ -1060,7 +1061,12 @@ _omp_zsh_prepare_turn() {
   fi
   local -a fields
   # Compile the review actor and route, but don't interpret a patch as composer input.
-  local frame draft="$prompt"
+  local frame draft="$prompt" suffix=""
+  if [[ -n "${_omp_piped_output:-}" && "$draft" == *"$_omp_piped_output" ]]; then
+    # Parse only the user's instructions, not keywords or @file ranges in logs.
+    suffix=$'\n\n'"$_omp_piped_output"
+    draft="${draft%"$suffix"}"
+  fi
   (( ${git_review:-0} )) && draft=""
   frame=$(print -rn -- "$draft" | OMP_ZSH_AGENT="$sticky" OMP_ZSH_INTENT_GATE="${OMP_ZSH_INTENT_GATE:-0}" \
     OMP_ZSH_MAGIC_KEYWORDS="${OMP_ZSH_MAGIC_KEYWORDS:-smart}" _OMP_ZSH_CONFIRMED_PLUGIN="${_omp_confirmed_plugin:-0}" \
@@ -1068,7 +1074,7 @@ _omp_zsh_prepare_turn() {
   fields=("${(@0)frame}")
   [[ "${fields[1]}" == turn && "${fields[-1]}" == end ]] || return 1
   local agent_name="${fields[2]}" agent_model="${fields[3]}"
-  [[ -n "${fields[4]}" ]] && prompt="${fields[4]}"
+  [[ -n "${fields[4]}" ]] && prompt="${fields[4]}${suffix}"
   if [[ "${fields[5]}" == ulw ]]; then
     _omp_zsh_dim "Ultrawork mode active${fields[6]:+ (effort=${fields[6]})}"
   elif [[ -n "${fields[6]}" ]]; then
@@ -1565,7 +1571,7 @@ _omp_zsh_run_prompt() {
     runner_args+=("${extra_args[@]}")
   fi
   local prompt_file=""
-  if (( ${#prompt} > 32768 )); then
+  if (( ${#prompt} > 32768 )) || [[ -n "${_omp_piped_output:-}" ]]; then
     prompt_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-prompt.XXXXXX") || { rm -f "$state_file"; return 1; }
     print -rn -- "$prompt" > "$prompt_file"
     runner_args+=(--prompt-file "$prompt_file")
@@ -1681,7 +1687,7 @@ _omp_zsh_run_oneshot() {
     runner_args+=("${extra_args[@]}")
   fi
   local prompt_file=""
-  if (( ${#prompt} > 32768 )); then
+  if (( ${#prompt} > 32768 )) || [[ -n "${_omp_piped_output:-}" ]]; then
     prompt_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-prompt.XXXXXX") || { [[ -n "$oneshot_state" ]] && rm -f "$oneshot_state"; return 1; }
     print -rn -- "$prompt" > "$prompt_file"
     runner_args+=(--prompt-file "$prompt_file")
@@ -3791,14 +3797,15 @@ _omp_zsh_find_pipe_prompt() {
 }
 
 _omp_zsh_pipe_dispatch() {
-  local rhs="$1"
-  local piped_block=""
+  local rhs="$1" _omp_confirmed_plugin="$_OMP_ZSH_GUARD_PLUGIN"
+  _OMP_ZSH_GUARD_PLUGIN=0
+  local _omp_piped_output=""
   if [[ ! -t 0 ]]; then
-    piped_block=$(bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" sanitize-pipe)
+    _omp_piped_output=$(bun "${_OMP_ZSH_DIR}/src/next/scrollback.ts" sanitize-pipe) || return 1
   fi
   local combined="$rhs"
-  if [[ -n "$piped_block" ]]; then
-    combined="${rhs}"$'\n\n'"${piped_block}"
+  if [[ -n "$_omp_piped_output" ]]; then
+    combined="${rhs}"$'\n\n'"${_omp_piped_output}"
   fi
   if (: </dev/tty) 2>/dev/null; then
     _omp_zsh_dispatch "$combined" </dev/tty
@@ -3846,9 +3853,10 @@ _omp_zsh_accept_line() {
     fi
   elif [[ "$CONTEXT" == start ]] && _omp_zsh_find_pipe_prompt "$BUFFER"; then
     local raw="$BUFFER"
-    print -s -- "$raw" 2>/dev/null
     local REPLY=""
     _omp_zsh_expand_paste_markers "$_OMP_ZSH_PIPE_RHS"
+    _omp_zsh_guard_accept "$REPLY" || return 0
+    print -s -- "$raw" 2>/dev/null
     POSTDISPLAY=""
     zle -R
     BUFFER="${_OMP_ZSH_PIPE_LHS}${_OMP_ZSH_PIPE_OP} _omp_zsh_pipe_dispatch ${(q)REPLY}"
@@ -3978,7 +3986,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'verify\tRun independent code-reviewer + gate-reviewer verification audit (alias: :vg)'
   print -r -- $'ops\t4-tab Operations Center (Subagents · Loops/Boulder · Tan · Services; Ctrl-G tabs)'
   print -r -- $'stash-prompt\tStash or pop half-written prompts across shell turns (Alt-S)'
-  print -r -- $'ctx\tInspect pending shell context, scrollback, clear, or toggle capture'
+  print -r -- $'ctx\tShell context (clear|on|off) or preview terminal output: scrollback [lines] [last_command]'
   print -r -- $'doctor\tCheck omp-zsh installation and dependencies'
   print -r -- $'login\tInteractive fzf provider login picker (Enter: log in, Ctrl-X: log out)'
   print -r -- $'logout\tLog out of an LLM provider'

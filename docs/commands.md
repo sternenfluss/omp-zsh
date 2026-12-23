@@ -147,6 +147,8 @@ The **omp-zsh** category is deliberately separate from native **Shell** (which c
 | `:ctx` | Inspect pending Tier 1 shell commands queued for the next turn in the current repo |
 | `:ctx clear` | Clear the in-memory shell command ring buffer |
 | `:ctx on` / `:ctx off` | Enable or disable Tier 1 shell command capture in the current shell |
+| `:ctx scrollback [lines] [last_command]` (`:ctx sb`) | [Preview Tier 2 terminal output](context.md#preview-terminal-output) locally. `last_command` is kitty-only. Use `OMP_ZSH_SCROLLBACK=0` to disable pane capture separately. |
+| `cmd 2>&1 \| : <prompt>` / `cmd \|& :ask <prompt>` | Send selected command output instead of reading a pane. Also works with `:1` and `:0`. |
 
 See [Context & Session Handling](./context.md) for details on how each operation interacts with prompt caching, Starship indicators, and TUI handoff.
 

@@ -1,6 +1,6 @@
 # `v2-next` Features Guide — `omp-zshd`, Live Todo HUD & Unified Orchestration Layer
 
-This guide documents installation, daily usage, and implementation details for features shipped on the **`v2-next`** development track (**Next M1**, **§2.4 Live Operations**, **§2.5 Plan Artifacts**, **§2.6 Tier 2 Scrollback**, and **Next M2 Orchestration**). For remaining roadmap milestones (`M3`–`M4`), see [docs/next-plan.md](next-plan.md).
+This guide covers the **`v2-next`** development track through M4: the resident daemon, [planning](#planning), [routing and custom commands](#m3-routing-and-custom-commands), [Team Mode and Hyperplan](#team-mode), [Kibitzer](#kibitzer) and [predictive ZLE](#predictive-zle). See the [roadmap](next-plan.md) for the remaining backlog.
 ---
 
 ## 1. Installing or Upgrading to `v2-next`
@@ -103,6 +103,19 @@ Starting `:daemon start` or `:hud open` also enables the daemon for the current 
 ---
 
 ## 3. Daily Usage & Keybindings
+
+### Terminal output after upgrading
+
+Run `:ctx` in the shell that produced the output. Check the `scrollback:` target, then use `:ctx sb 20` for a local preview. Changing focus to a HUD or another pane does not change the source of a pending request. A warm daemon picks up a new target or a tighter limit on the next turn.
+
+| Symptom | What to do |
+|---|---|
+| `scrollback: <none>` | Check `OMP_ZSH_SCROLLBACK` and the backend in `:settings omp-zsh`. Forcing a backend cannot substitute for a missing pane ID. Use `cmd 2>&1 \| : explain this` if no pane API is available. |
+| Zellij rejects `--pane-id` | Upgrade to Zellij 0.44 or newer, or pipe the output. Older versions only capture the focused pane. |
+| `last_command` returns nothing | Check kitty shell integration. For a wider scope, explicitly request `:ctx sb 20` instead. |
+| A changed setting would restart OMP during native planning | Finish planning or use `:plan native off` before retrying. The plugin will not silently drop plan mode. |
+
+See [what reaches the provider](context.md#preview-terminal-output) and [how to set separate pane and pipe limits](configuration.md#terminal-output-capture).
 
 ### Intent preview and guarded Enter
 
@@ -210,6 +223,22 @@ The daemon rejects controls made from an outdated session, turn or workflow snap
 | `:log [-a\|-r\|list] [query]` | Searchable chronological conversation log view of the active branch (`Ctrl-T` toggles between `:log` and `:tree`; searches full message bodies using case-insensitive, space-separated substring terms, all required) |
 | `:redo [N] [-n\|--no-prefill]` | Go back `N` turns (default `1`) in-place within the current session (`navigate_tree`, no fork, no new session) and preload the prompt into ZLE |
 
+### M4 quick start
+
+Enable only what you need **before** the plugin is sourced in `.zshrc`. Start a fresh interactive shell after changing the editor or daemon configuration.
+
+```zsh
+export OMP_ZSH_DAEMON=1
+# Optional: allow the model to create teams. Not needed for :team create.
+export OMP_ZSH_TEAM=1
+export OMP_ZSH_KIBITZER=1
+export OMP_ZSH_PREDICT_WORD=1
+```
+
+Run `:team help` to inspect the commands without starting a worker. For a read-only trial, run `:team create audit 'reader:scout=Locate the test entrypoints' --panes tmux`, inspect `:team status`, then run `:team stop`. Omit `--panes tmux` outside tmux. A member without `--worktrees` works in your checkout. A task claim coordinates work; it does not lock files or sandbox a worker.
+
+**Compatibility:** OMP 19.8.11 provides the RPC sessions, extension tools and word prediction used here. The plugin coordinates [OmO-style teams](https://github.com/code-yeongyu/oh-my-openagent/blob/68d298948374f2a550dc4138df2317b7c96139ec/docs/guide/team-mode.md); no OmO installation is needed. `tmux` and `cmux` are optional. `cmux` requires `new-split --surface … --command … --focus false`; when unavailable the team still runs without viewers. Next-prompt inference and bare-draft classification have separate opt-ins below.
+
 ### Team Mode
 
 With `OMP_ZSH_DAEMON=1`, create a team explicitly, or export `OMP_ZSH_TEAM=1` to expose team creation to ordinary lead turns. An active team enables the tools for its lead. Native planning and restricted tool profiles do not get a wider tool set. Team Mode does not replace OMP's native task agents or `:tan`.
@@ -233,7 +262,7 @@ With `OMP_ZSH_DAEMON=1`, create a team explicitly, or export `OMP_ZSH_TEAM=1` to
 
 The 12 lead tools are `team_create`, `team_list`, `team_status`, `team_delete`, `team_send_message`, `team_shutdown_request`, `team_approve_shutdown`, `team_reject_shutdown`, `team_task_create`, `team_task_list`, `team_task_get` and `team_task_update`. Workers cannot create, delete or initiate shutdown of teams.
 
-**Adversarial planning:** `:hyperplan --slug migration review the storage migration` runs five independent investigations, five peer critiques and a synthesis before the regular draft, gap audit and contract review. This can cost at least 14 model turns. It cannot skip review or run the checklist automatically. Use `:plan show migration` to inspect the result. Ctrl-C cancels the run.
+**Adversarial planning:** `:hyperplan --slug migration review the storage migration` runs five independent investigations, five peer critiques and a synthesis before the regular draft, gap audit and contract review. A successful first pass takes 14 model turns. Finish any active team first. `--fast` and `--no-review` are unavailable here. Ctrl-C cancels the run and waits for the workers to stop. Inspect the result with `:plan show migration`: a passing review records `reviewed`, not explicit approval or execution. Use [managed planning](#planning) to revise, approve or execute it.
 
 ### Kibitzer
 
@@ -333,15 +362,18 @@ flowchart LR
 | `src/next/verify-gate.ts` | Independent verification gate: Gate 0 deterministic Git diff + local check fail-fast, `code-reviewer`, optional `qa-executor`, and `gate-reviewer` writing receipts to `.omp-zsh/ledger.jsonl` and `verification.md` |
 | `src/next/orchestrator.ts` | Unified autonomous loop & Boulder execution controller (`:ralph`, `:goal --loop`, `:ulw-execute`, `:boulder`, `--worktree`, `--make-pr`, `--ship`) |
 | `src/next/ops-center.ts` | Unified 4-tab Operations Center (`:ops`), live `:hub`, and live `:jobs` (`Subagents` · `Loops & Boulder` · `Tan Workers` · `Services`) |
+| `src/next/team/` | Lead/member tools, shared mailbox and task claims, worker sessions, pane viewers, safe worktree cleanup and `:hyperplan` critic rounds |
+| `src/next/kibitzer.ts` | Same-project evidence search and per-session suppression of repeated nudges |
+| `src/next/predict-editor.zsh`, `predict-bridge.ts`, `predictions.ts` | ZLE draft ownership, asynchronous suggestion transport, native word feedback, per-turn follow-up cache and loopback-only classifier |
 | `src/next/orch-ext.ts` | Bundled `omp -e` orchestration tools (`boulder_status`, `notepad_append`) and opt-in discipline hooks (`OMP_ZSH_WRITE_GUARD=1`, `OMP_ZSH_RULES_INJECTOR=1`) |
 | `src/next/notify.ts` | Non-blocking OSC 9 / OSC 777 / tmux DCS passthrough terminal & optional desktop notifications (`OMP_ZSH_NOTIFY=1`) |
 | `src/term-context-ext.ts` | Bundled `omp -e` extension hosting Tier 1 `<shell_activity>`, Tier 2 `terminal_scrollback`, orchestration tools, and discipline hooks |
 
-### Oneshot Modes, Orchestration Settings & Tier 2 Scrollback (`v2-next`)
+### Oneshot Modes & Orchestration Settings (`v2-next`)
 - **`:1 <prompt>`** (`:once`, `:oneshot`) runs a stateless isolated turn in a new saved session without changing `OMP_ZSH_SESSION_ID` or colliding with a background `omp-zshd` turn; `:continue` (`:c`) / `:continue -` (`:c -`) / `:resume <id>` resumes it anytime.
 - **`:0 <prompt>`** (`:tmp`, `:temp`, `:ephemeral`) runs ephemerally with `omp --no-session` so nothing is saved to disk.
 - **Opt-in Orchestration & Discipline Settings (`:settings omp-zsh`):** `OMP_ZSH_INTENT_GATE`, `OMP_ZSH_VERIFY_GATE`, `OMP_ZSH_NOTIFY`, `OMP_ZSH_WRITE_GUARD`, `OMP_ZSH_RULES_INJECTOR` (all default `0` so plain shells stay zero-overhead).
-- **`terminal_scrollback` & `cmd 2>&1 | : <prompt>`:** Pull-based scrollback tool across `tmux`/`zellij`/`kitty`/`wezterm`/`iTerm2` plus ZLE pipe fallback (`:ctx scrollback` previews sanitized output; configure via `OMP_ZSH_SCROLLBACK`, `OMP_ZSH_SCROLLBACK_MAX_LINES`, `OMP_ZSH_SCROLLBACK_MAX_BYTES`).
+
 ### Key Invariants
 1. **Zero overhead on plain shells:** Without `OMP_ZSH_DAEMON=1` / `OMP_ZSH_NEXT=1` or an active `shell-$$.sock`, Zsh dispatches directly to `src/runner.ts` and `bin/omp-starship-model` skips daemon parsing after a single `[ -f ... ]` stat.
 2. **No `running` → `idle` race on cold spawn:** `spawnOmpChild()` drains initial `get_state` before `submit` marks `status = "running"`, and `DaemonStateStore` refuses `get_state` `isStreaming: false` transitions while `activePromptId` is active.

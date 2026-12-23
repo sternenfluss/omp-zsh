@@ -1,15 +1,12 @@
 #!/usr/bin/env bun
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 export type ScrollbackBackendName = "tmux" | "zellij" | "kitty" | "wezterm" | "iterm2";
 export type ScrollbackScope = "scrollback" | "last_command";
 
 export interface DetectedScrollbackBackend {
   name: ScrollbackBackendName;
-  target?: string;
+  target: string;
 }
 
 export interface CommandExecResult {
@@ -65,13 +62,7 @@ export const DEFAULT_SCROLLBACK_BYTES = 16 * 1024; // 16 KiB
 export const MAX_SCROLLBACK_BYTES = 128 * 1024; // 128 KiB
 export const DEFAULT_PIPE_MAX_INPUT_BYTES = 1024 * 1024; // 1 MiB read guard
 
-const VALID_BACKENDS: Record<string, ScrollbackBackendName> = {
-  tmux: "tmux",
-  zellij: "zellij",
-  kitty: "kitty",
-  wezterm: "wezterm",
-  iterm2: "iterm2",
-};
+export const SCROLLBACK_BACKENDS = ["tmux", "zellij", "kitty", "wezterm", "iterm2"] as const;
 
 function parseClampedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (!raw) return fallback;
@@ -87,14 +78,13 @@ export function resolveScrollbackLimits(
 ): { maxLines: number; maxBytes: number } {
   const envLines = parseClampedInt(env.OMP_ZSH_SCROLLBACK_MAX_LINES, DEFAULT_SCROLLBACK_LINES, 1, MAX_SCROLLBACK_LINES);
   const envBytes = parseClampedInt(env.OMP_ZSH_SCROLLBACK_MAX_BYTES, DEFAULT_SCROLLBACK_BYTES, 512, MAX_SCROLLBACK_BYTES);
-  const maxLines =
-    typeof requestedLines === "number" && Number.isFinite(requestedLines)
-      ? Math.max(1, Math.min(MAX_SCROLLBACK_LINES, Math.floor(requestedLines)))
-      : envLines;
-  const maxBytes =
-    typeof requestedBytes === "number" && Number.isFinite(requestedBytes)
-      ? Math.max(512, Math.min(MAX_SCROLLBACK_BYTES, Math.floor(requestedBytes)))
-      : envBytes;
+  // Unset limits supply defaults. An explicit user cap is never widened by a tool call.
+  const maxLines = typeof requestedLines === "number" && Number.isFinite(requestedLines)
+    ? Math.max(1, Math.min(env.OMP_ZSH_SCROLLBACK_MAX_LINES ? envLines : MAX_SCROLLBACK_LINES, Math.floor(requestedLines)))
+    : envLines;
+  const maxBytes = typeof requestedBytes === "number" && Number.isFinite(requestedBytes)
+    ? Math.max(512, Math.min(env.OMP_ZSH_SCROLLBACK_MAX_BYTES ? envBytes : MAX_SCROLLBACK_BYTES, Math.floor(requestedBytes)))
+    : envBytes;
   return { maxLines, maxBytes };
 }
 
@@ -107,56 +97,40 @@ export function detectScrollbackBackend(
   env: Record<string, string | undefined> = process.env,
   platform: NodeJS.Platform = process.platform,
 ): DetectedScrollbackBackend | null {
-  if (env.OMP_ZSH_SCROLLBACK === "0" || env.OMP_ZSH_SCROLLBACK === "false" || env.OMP_ZSH_SCROLLBACK === "off") {
-    return null;
-  }
-  const forced = (env.OMP_ZSH_SCROLLBACK_BACKEND || "").trim().toLowerCase();
-  if (forced === "off" || forced === "none" || forced === "0") {
-    return null;
-  }
-
-  const checkTmux = (): DetectedScrollbackBackend | null => {
-    const pane = (env.TMUX_PANE || "").trim();
-    if (env.TMUX && pane) return { name: "tmux", target: pane };
-    return null;
-  };
-  const checkZellij = (): DetectedScrollbackBackend | null => {
-    const session = (env.ZELLIJ_SESSION_NAME || env.ZELLIJ || "").trim();
-    if (session) return { name: "zellij", target: session };
-    return null;
-  };
-  const checkKitty = (): DetectedScrollbackBackend | null => {
-    const wid = (env.KITTY_WINDOW_ID || "").trim();
-    const listen = (env.KITTY_LISTEN_ON || "").trim();
-    if (wid || listen) return { name: "kitty", target: wid || listen };
-    return null;
-  };
-  const checkWezterm = (): DetectedScrollbackBackend | null => {
-    const pane = (env.WEZTERM_PANE || "").trim();
-    if (pane) return { name: "wezterm", target: pane };
-    return null;
-  };
-  const checkIterm2 = (): DetectedScrollbackBackend | null => {
-    if (platform !== "darwin") return null;
-    const sid = (env.ITERM_SESSION_ID || "").trim();
-    if (sid || env.TERM_PROGRAM === "iTerm.app") {
-      return { name: "iterm2", target: sid || "current" };
+  if (/^(?:0|false|off)$/i.test(env.OMP_ZSH_SCROLLBACK?.trim() || "")) return null;
+  const forced = env.OMP_ZSH_SCROLLBACK_BACKEND?.trim().toLowerCase();
+  // A forced backend is a preference, not permission to read the focused
+  // window. In particular, focus can move while a daemon turn is detached.
+  for (const name of SCROLLBACK_BACKENDS) {
+    if (forced && forced !== "auto" && forced !== name) continue;
+    let target: string | undefined;
+    switch (name) {
+      case "tmux":
+        if (!env.TMUX) continue;
+        target = env.TMUX_PANE;
+        if (!target || !/^%\d+$/.test(target)) return null;
+        break;
+      case "zellij":
+        if (!env.ZELLIJ && !env.ZELLIJ_SESSION_NAME) continue;
+        target = env.ZELLIJ_PANE_ID;
+        if (!target || !/^(?:terminal_)?\d+$/.test(target) || !env.ZELLIJ_SESSION_NAME) return null;
+        break;
+      case "kitty":
+        target = env.KITTY_WINDOW_ID;
+        if (!target || !/^\d+$/.test(target)) continue;
+        break;
+      case "wezterm":
+        target = env.WEZTERM_PANE;
+        if (!target || !/^\d+$/.test(target)) continue;
+        break;
+      case "iterm2":
+        target = env.ITERM_SESSION_ID;
+        if (platform !== "darwin" || !target || !/^(?:[\w.-]+:)?[\w-]+$/.test(target)) continue;
+        break;
     }
-    return null;
-  };
-
-  if (forced && forced !== "auto") {
-    const backend = VALID_BACKENDS[forced];
-    if (!backend) return null;
-    if (backend === "tmux") return checkTmux() ?? { name: "tmux" };
-    if (backend === "zellij") return checkZellij() ?? { name: "zellij" };
-    if (backend === "kitty") return checkKitty() ?? { name: "kitty" };
-    if (backend === "wezterm") return checkWezterm() ?? { name: "wezterm" };
-    if (backend === "iterm2") return platform === "darwin" ? (checkIterm2() ?? { name: "iterm2" }) : null;
+    return { name, target };
   }
-
-  // Priority order: multiplexers first (innermost pane), then terminal emulators
-  return checkTmux() || checkZellij() || checkKitty() || checkWezterm() || checkIterm2();
+  return null;
 }
 
 /**
@@ -166,13 +140,8 @@ export function detectScrollbackBackend(
  */
 export function stripAlternateScreen(raw: string): string {
   if (!raw || !raw.includes("\x1b[?")) return raw;
-  // Remove paired alternate-screen frames
-  let out = raw.replace(/\x1b\[\?(?:1049|1047|47)h[\s\S]*?\x1b\[\?(?:1049|1047|47)l/g, "");
-  // If an unclosed alternate-screen frame remains at the end, drop it
-  out = out.replace(/\x1b\[\?(?:1049|1047|47)h[\s\S]*$/g, "");
-  // Strip any orphan alt-screen exit sequences
-  out = out.replace(/\x1b\[\?(?:1049|1047|47)l/g, "");
-  return out;
+  return raw.replace(/\x1b\[\?(?:1049|1047|47)h[\s\S]*?(?:\x1b\[\?(?:1049|1047|47)l|$)/g, "")
+    .replace(/\x1b\[\?(?:1049|1047|47)l/g, "");
 }
 
 /**
@@ -183,11 +152,11 @@ export function stripAnsiAndControls(raw: string): string {
   if (!raw) return "";
   let s = stripAlternateScreen(raw);
   // OSC sequences: ESC ] ... (BEL | ST)
-  s = s.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  s = s.replace(/(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)/g, "");
   // DCS / SOS / PM / APC strings: ESC (P|X|^|_) ... ST
-  s = s.replace(/\x1b[PX^_][\s\S]*?\x1b\\/g, "");
+  s = s.replace(/(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g, "");
   // CSI sequences: ESC [ params intermediates final
-  s = s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+  s = s.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "");
   // Remaining 2-byte ESC sequences and charset designations
   s = s.replace(/\x1b[()][A-Za-z0-9]/g, "");
   s = s.replace(/\x1b[@-Z\\-_]/g, "");
@@ -221,12 +190,12 @@ interface SecretRule {
 const SCROLLBACK_SECRET_RULES: SecretRule[] = [
   // PEM private key blocks
   {
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
     replace: "[REDACTED PRIVATE KEY]",
   },
   // HTTP Authorization / Proxy-Authorization headers
   {
-    pattern: /\b((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey)\s+)([^\s'"`,;]+)/gi,
+    pattern: /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*(?:(?:Bearer|Basic|Token|ApiKey)[ \t]+)?)([^\s'"`,;]+)/gi,
     replace: "$1[REDACTED]",
   },
   // Cookie / Set-Cookie headers
@@ -236,7 +205,7 @@ const SCROLLBACK_SECRET_RULES: SecretRule[] = [
   },
   // URL embedded credentials: scheme://user:pass@host
   {
-    pattern: /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)(@)/g,
+    pattern: /(\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)(@)/g,
     replace: "$1$2:[REDACTED]$4",
   },
   // Environment / key=value assignments for secret-looking identifiers
@@ -248,8 +217,12 @@ const SCROLLBACK_SECRET_RULES: SecretRule[] = [
   // JSON / YAML style secret fields: "api_key": "..." or api_key: "..."
   {
     pattern:
-      /(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|private[_-]?key|credentials|authorization)["']?\s*:\s*)(?:"[^"\r\n]+"|'[^'\r\n]+')/gi,
+      /((?<![\w.-])["']?[\w.-]*(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|private[_-]?key|credentials|authorization(?=["']))["']?[ \t]*:[ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s,;}]+)/gi,
     replace: '$1"[REDACTED]"',
+  },
+  {
+    pattern: /(--(?:password|passwd|token|api[-_]key|client-secret|access-token|auth-token)(?:=|[ \t]+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
+    replace: "$1[REDACTED]",
   },
   // Known provider / cloud / VCS token prefixes
   {
@@ -304,17 +277,16 @@ export function sanitizeScrollback(
   const cleaned = stripAnsiAndControls(raw);
   const { text: scrubbed, redactedCount } = scrubScrollbackSecrets(cleaned);
 
-  // Split lines, trim trailing whitespace on each line, and drop trailing blank pane rows
-  const allLines = scrubbed.split("\n").map((l) => l.replace(/[ \t]+$/g, ""));
-  while (allLines.length > 0 && allLines[allLines.length - 1] === "") {
-    allLines.pop();
+  // Count rows, but materialize only the tail. Long runs of blank padding
+  // or a megabyte of single-character lines should not grow a huge array.
+  const rows = scrubbed.trimEnd().replace(/^[ \t\n]*\n/, "");
+  let totalLines = rows ? 1 : 0;
+  let startRow = 0;
+  for (let pos = rows.lastIndexOf("\n"); pos >= 0; pos = rows.lastIndexOf("\n", pos - 1)) {
+    if (totalLines === maxLines) startRow = pos + 1;
+    totalLines++;
+    if (!pos) break;
   }
-  // Drop leading blank rows only if whole capture is empty or starts with blank padding
-  while (allLines.length > 0 && allLines[0] === "") {
-    allLines.shift();
-  }
-
-  const totalLines = allLines.length;
   if (totalLines === 0) {
     return {
       text: "",
@@ -328,12 +300,8 @@ export function sanitizeScrollback(
     };
   }
 
-  let kept = allLines;
-  let truncatedLines = 0;
-  if (kept.length > maxLines) {
-    truncatedLines = kept.length - maxLines;
-    kept = kept.slice(-maxLines);
-  }
+  const kept = rows.slice(startRow).split("\n").map(line => line.trimEnd());
+  const truncatedLines = totalLines - kept.length;
 
   // Enforce UTF-8 byte cap from the tail upward so the newest output is preserved
   const keptTail: string[] = [];
@@ -388,17 +356,18 @@ export function sanitizeScrollback(
   };
 }
 
-function defaultExec(cmd: string, args: string[], timeoutMs = 4000): CommandExecResult {
+function defaultExec(env: Record<string, string | undefined>, cmd: string, args: string[], timeoutMs = 4000): CommandExecResult {
   const res = spawnSync(cmd, args, {
+    env,
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return {
-    status: typeof res.status === "number" ? res.status : 1,
-    stdout: typeof res.stdout === "string" ? res.stdout : "",
-    stderr: typeof res.stderr === "string" ? res.stderr : "",
+    status: res.error ? 1 : (res.status ?? 1),
+    stdout: res.stdout || "",
+    stderr: res.error?.message || res.stderr || "",
   };
 }
 
@@ -412,10 +381,12 @@ function captureFromBackend(
   // Ask the terminal for slightly more lines than maxLines to allow for trailing blank rows
   const fetchLines = Math.min(MAX_SCROLLBACK_LINES * 2, maxLines + 40);
 
+  if (scope === "last_command" && backend.name !== "kitty") {
+    return { ok: false, raw: "", error: `last_command requires kitty shell integration; ${backend.name} supports scope=scrollback.` };
+  }
   switch (backend.name) {
     case "tmux": {
-      const args = ["capture-pane", "-p", "-J", "-S", `-${fetchLines}`];
-      if (backend.target) args.push("-t", backend.target);
+      const args = ["capture-pane", "-p", "-J", "-S", `-${fetchLines}`, "-t", backend.target];
       const res = exec("tmux", args);
       if (res.status !== 0) {
         return { ok: false, raw: "", error: res.stderr.trim() || `tmux capture-pane failed (exit ${res.status})` };
@@ -424,49 +395,19 @@ function captureFromBackend(
     }
 
     case "zellij": {
-      const tmpDir = mkdtempSync(join(tmpdir(), "omp-zsh-zellij-"));
-      const dumpPath = join(tmpDir, "screen.txt");
-      try {
-        const args = ["action", "dump-screen", dumpPath];
-        if (fetchLines > 50) args.push("--full");
-        let res = exec("zellij", args);
-        if (res.status !== 0 && args.includes("--full")) {
-          res = exec("zellij", ["action", "dump-screen", dumpPath]);
-        }
-        if (res.status !== 0) {
-          return { ok: false, raw: "", error: res.stderr.trim() || `zellij dump-screen failed (exit ${res.status})` };
-        }
-        try {
-          const content = readFileSync(dumpPath, "utf8");
-          return { ok: true, raw: content };
-        } catch (err) {
-          return {
-            ok: false,
-            raw: "",
-            error: `Failed to read zellij screen dump: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      } finally {
-        try {
-          rmSync(tmpDir, { recursive: true, force: true });
-        } catch {
-          // ignore cleanup failure
-        }
-      }
+      // Zellij 0.44+ supports stdout and explicit pane selection. A legacy
+      // positional dump path would target whichever pane currently has focus.
+      const res = exec("zellij", ["--session", env.ZELLIJ_SESSION_NAME!, "action", "dump-screen", "--pane-id", backend.target, "--full"]);
+      if (res.status !== 0) return { ok: false, raw: "", error: `Zellij pane capture requires 0.44+ with --pane-id: ${res.stderr.trim()}` };
+      return { ok: true, raw: res.stdout };
     }
 
     case "kitty": {
       const baseArgs = ["@"];
       if (env.KITTY_LISTEN_ON) baseArgs.push("--to", env.KITTY_LISTEN_ON);
-      baseArgs.push("get-text");
-      if (env.KITTY_WINDOW_ID) baseArgs.push("--match", `id:${env.KITTY_WINDOW_ID}`);
-
-      const primaryExtent = scope === "last_command" ? "last_cmd_output" : "all";
-      let res = exec("kitten", [...baseArgs, `--extent=${primaryExtent}`]);
-      if ((res.status !== 0 || !res.stdout.trim()) && scope === "last_command") {
-        // Fallback when shell integration / OSC 133 command output extent is empty
-        res = exec("kitten", [...baseArgs, "--extent=screen"]);
-      }
+      baseArgs.push("get-text", "--match", `id:${backend.target}`);
+      const extent = scope === "last_command" ? "last_cmd_output" : "all";
+      const res = exec("kitten", [...baseArgs, `--extent=${extent}`]);
       if (res.status !== 0) {
         return {
           ok: false,
@@ -480,12 +421,7 @@ function captureFromBackend(
     }
 
     case "wezterm": {
-      const baseArgs = ["cli", "get-text"];
-      if (backend.target) baseArgs.push("--pane-id", backend.target);
-      let res = exec("wezterm", [...baseArgs, "--start-line", `-${fetchLines}`]);
-      if (res.status !== 0) {
-        res = exec("wezterm", baseArgs);
-      }
+      const res = exec("wezterm", ["cli", "get-text", "--pane-id", backend.target, "--start-line", `-${fetchLines}`]);
       if (res.status !== 0) {
         return { ok: false, raw: "", error: res.stderr.trim() || `wezterm cli get-text failed (exit ${res.status})` };
       }
@@ -493,14 +429,20 @@ function captureFromBackend(
     }
 
     case "iterm2": {
-      const script = [
-        'tell application "iTerm2"',
-        "  tell current session of current window",
-        "    return contents",
-        "  end tell",
-        "end tell",
-      ].join("\n");
-      const res = exec("osascript", ["-e", script]);
+      const script = `on run argv
+  set sid to item 1 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if (unique id of s) is sid then return contents of s
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  error "The original iTerm2 session is no longer available."
+end run`;
+      const res = exec("osascript", ["-e", script, backend.target.split(":").at(-1)!]);
       if (res.status !== 0) {
         return { ok: false, raw: "", error: res.stderr.trim() || `iTerm2 osascript failed (exit ${res.status})` };
       }
@@ -515,7 +457,7 @@ function captureFromBackend(
 export function captureTerminalScrollback(opts: CaptureScrollbackOptions = {}): CaptureScrollbackResult {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
-  const exec = opts.exec ?? defaultExec;
+  const exec = opts.exec ?? defaultExec.bind(null, env);
   const scope: ScrollbackScope = opts.scope === "last_command" ? "last_command" : "scrollback";
   const { maxLines, maxBytes } = resolveScrollbackLimits(env, opts.lines, opts.maxBytes);
 
@@ -548,7 +490,7 @@ export function captureTerminalScrollback(opts: CaptureScrollbackOptions = {}): 
       bytes: 0,
       truncated: false,
       redactedCount: 0,
-      error: rawRes.error || `Failed to capture scrollback from ${backend.name}`,
+      error: rawRes.error ? sanitizeScrollback(rawRes.error, { maxLines: 3, maxBytes: 512 }).text : `Failed to capture scrollback from ${backend.name}`,
     };
   }
 
@@ -615,28 +557,35 @@ export function formatPipedOutputBlock(
     ? `[... truncated earlier piped output; showing last ${sanitized.lines} lines ...]\n`
     : "";
   return {
-    block: `<piped_output ${meta.join(" ")}>\n${prefix}${sanitized.text}\n</piped_output>`,
+    // A log line is data, not a request for OMP to attach a local file or switch model.
+    block: `<piped_output ${meta.join(" ")}>\n${prefix}${sanitized.text.replace(/(^|[\s([{<,"'`])([@^])(?=\S)/g, "$1\\$2")}\n</piped_output>`,
     sanitized,
   };
 }
 
-function readBoundedStdin(maxInputBytes = DEFAULT_PIPE_MAX_INPUT_BYTES): string {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    const raw = readFileSync(0);
-    if (raw.length <= maxInputBytes) {
-      return raw.toString("utf8");
+async function readBoundedStdin(): Promise<string> {
+  const capacity = DEFAULT_PIPE_MAX_INPUT_BYTES;
+  // Drain the producer but retain at most the most recent MiB, including
+  // when a single chunk exceeds the budget. Don't re-copy the tail per read.
+  const ring = Buffer.allocUnsafe(capacity);
+  let cursor = 0;
+  let wrapped = false;
+  for await (const data of process.stdin) {
+    const chunk = data.length > capacity ? data.subarray(-capacity) : data;
+    const first = Math.min(capacity - cursor, chunk.length);
+    ring.set(chunk.subarray(0, first), cursor);
+    cursor += first;
+    if (cursor === capacity) {
+      wrapped = true;
+      cursor = chunk.length - first;
+      if (cursor) ring.set(chunk.subarray(first));
     }
-    // Keep the tail of oversized piped output (errors/tracebacks are usually at the end)
-    let start = raw.length - maxInputBytes;
-    while (start < raw.length && (raw[start] & 0xc0) === 0x80) start++;
-    chunks.push(raw.subarray(start));
-    total = raw.length - start;
-  } catch {
-    return "";
   }
-  return total > 0 ? Buffer.concat(chunks).toString("utf8") : "";
+  if (!wrapped) return ring.toString("utf8", 0, cursor);
+  const tail = cursor ? Buffer.concat([ring.subarray(cursor), ring.subarray(0, cursor)]) : ring;
+  let start = 0;
+  while ((tail[start] & 0xc0) === 0x80) start++;
+  return tail.toString("utf8", start);
 }
 
 if (import.meta.main) {
@@ -652,12 +601,14 @@ if (import.meta.main) {
     process.exit(0);
   }
   if (sub === "capture") {
-    const linesArg = rest[0] ? Number.parseInt(rest[0], 10) : undefined;
-    const scopeArg: ScrollbackScope = rest[1] === "last_command" ? "last_command" : "scrollback";
-    const res = captureTerminalScrollback({
-      lines: Number.isFinite(linesArg) ? linesArg : undefined,
-      scope: scopeArg,
-    });
+    const lines = /^\d+$/.test(rest[0] || "") ? Number(rest.shift()) : undefined;
+    const scope = rest.shift() ?? "scrollback";
+    if (rest.length || (lines !== undefined && (lines < 1 || lines > MAX_SCROLLBACK_LINES)) ||
+        (scope !== "scrollback" && scope !== "last_command")) {
+      console.error(`Usage: :ctx scrollback [1-${MAX_SCROLLBACK_LINES}] [scrollback|last_command]`);
+      process.exit(1);
+    }
+    const res = captureTerminalScrollback({ lines, scope });
     if (!res.ok) {
       process.stderr.write(`${res.error || "scrollback capture failed"}\n`);
       process.exit(1);
@@ -666,7 +617,7 @@ if (import.meta.main) {
     process.exit(0);
   }
   if (sub === "sanitize-pipe") {
-    const raw = readBoundedStdin();
+    const raw = await readBoundedStdin();
     const { block } = formatPipedOutputBlock(raw, process.env);
     if (block) {
       process.stdout.write(block);

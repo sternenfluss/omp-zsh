@@ -45,6 +45,7 @@ import {
   type DaemonClientRequest,
   type DaemonServerFrame,
   type DaemonTarget,
+  SCROLLBACK_ENV_KEYS,
   type OmpSpawnOptions,
   type OrchestrationSummary,
   type TanWorkerSummary,
@@ -82,6 +83,18 @@ export interface DaemonOptions {
   reapIntervalMs?: number;
   ompBin?: string;
   env?: Record<string, string | undefined>;
+}
+
+function childEnvironment(opts: OmpSpawnOptions, env: Record<string, string | undefined>) {
+  const child = { ...env, ...opts.termContextEnv };
+  if (opts.scrollbackEnv) {
+    for (const key of SCROLLBACK_ENV_KEYS) {
+      const value = opts.scrollbackEnv[key];
+      if (value) child[key] = value;
+      else delete child[key];
+    }
+  }
+  return child;
 }
 
 export function buildDaemonOmpCmd(
@@ -149,11 +162,7 @@ export function buildDaemonOmpCmd(
   if (opts.teamTools && !opts.tools) {
     cmd.push("-e", fileURLToPath(new URL("../next/team/tools.ts", import.meta.url)));
   }
-  const effectiveEnv = {
-    ...env,
-    ...(opts.scrollbackEnv || {}),
-    ...(opts.termContextEnv || {}),
-  };
+  const effectiveEnv = childEnvironment(opts, env);
   if (
     effectiveEnv[ENV_TERM_COMMANDS] ||
     effectiveEnv.OMP_ZSH_ORCH === "1" ||
@@ -200,6 +209,7 @@ export class OmpZshDaemon {
   private ompReady = false;
   private ompReadyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private currentSpawnSig = "";
+  private currentScrollbackEnv?: OmpSpawnOptions["scrollbackEnv"];
   private supportsNativePlan?: boolean;
   private currentSpawnPlanYolo = false;
   private currentSpawnSessionId: string | undefined;
@@ -1753,10 +1763,13 @@ export class OmpZshDaemon {
     const activeSession = snapshot.sessionId || this.currentSpawnSessionId;
     const planning = snapshot.planModeEnabled && !this.currentSpawnPlanYolo;
     const explicitNewSession = opts.sessionId === "";
-    const effectiveOpts: OmpSpawnOptions =
-      !requestedSession && !explicitNewSession && activeSession
-        ? { ...opts, sessionId: activeSession }
-        : opts;
+    // HUD/approval clients do not own the terminal. If they omit a snapshot,
+    // keep the lead's last one, including an explicit empty (disabled) target.
+    const effectiveOpts: OmpSpawnOptions = {
+      ...opts,
+      sessionId: requestedSession || (explicitNewSession ? "" : activeSession),
+      scrollbackEnv: opts.scrollbackEnv ?? this.currentScrollbackEnv,
+    };
     const nextSig = computeSpawnSignature(effectiveOpts);
     const modelChange = opts.model && opts.model !== this.currentSpawnModel ? splitModelSpec(opts.model) : undefined;
 
@@ -1812,16 +1825,13 @@ export class OmpZshDaemon {
 
   private async spawnOmpChild(opts: OmpSpawnOptions, spawnSig: string): Promise<void> {
     const cmd = buildDaemonOmpCmd(opts, this.env, this.ompBin);
-    const childEnv: Record<string, string | undefined> = {
-      ...this.env,
-      ...(opts.scrollbackEnv || {}),
-      ...(opts.termContextEnv || {}),
-    };
+    const childEnv = childEnvironment(opts, this.env);
     this.ompDecoder = new RpcFrameDecoder();
     this.ompStdinClosed = false;
     this.ompReady = false;
     this.ompReadyWaiters = [];
     this.currentSpawnSig = spawnSig;
+    this.currentScrollbackEnv = opts.scrollbackEnv;
     this.supportsNativePlan = undefined;
     this.currentSpawnPlanYolo = !!opts.planYolo;
     this.currentSpawnSessionId = opts.sessionId;

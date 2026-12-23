@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { SCROLLBACK_BACKENDS, DEFAULT_SCROLLBACK_LINES, DEFAULT_SCROLLBACK_BYTES, MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_BYTES } from "./next/scrollback.ts";
 
 export interface SettingEntry {
   key: string;
@@ -142,6 +143,7 @@ interface ShellDefinition {
   description: string;
   choices?: string[];
   minimum?: number;
+  maximum?: number;
 }
 
 const SHELL_SETTINGS: ShellDefinition[] = [
@@ -168,8 +170,9 @@ const SHELL_SETTINGS: ShellDefinition[] = [
   { name: "TMUX_TODO_AUTOCLOSE", type: "enum", defaultValue: "done", choices: ["done", "idle", "never"], description: "When to autoclose the tmux HUD pane: done (when no open todos remain), idle, or never." },
   { name: "HUD_POSITION", type: "enum", defaultValue: "auto", choices: ["auto", "right", "bottom"], description: "Dock position for the tmux HUD pane: auto (right if >=130 cols else bottom), right, or bottom." },
   { name: "SCROLLBACK", type: "boolean", defaultValue: true, description: "Expose pull-based terminal_scrollback tool when a supported terminal backend (tmux/zellij/kitty/wezterm/iTerm2) is detected." },
-  { name: "SCROLLBACK_MAX_LINES", type: "number", defaultValue: 120, minimum: 1, description: "Default line cap for on-demand terminal_scrollback capture and pipe fallback." },
-  { name: "SCROLLBACK_MAX_BYTES", type: "number", defaultValue: 16384, minimum: 512, description: "Default byte cap for on-demand terminal_scrollback capture and pipe fallback." },
+  { name: "SCROLLBACK_BACKEND", type: "enum", defaultValue: "auto", choices: ["auto", ...SCROLLBACK_BACKENDS, "off"], description: "Select a terminal API. An identified pane is required; off leaves explicit pipes enabled." },
+  { name: "SCROLLBACK_MAX_LINES", type: "number", defaultValue: DEFAULT_SCROLLBACK_LINES, minimum: 1, maximum: MAX_SCROLLBACK_LINES, description: "Maximum lines for on-demand terminal capture and pipe fallback (1–500)." },
+  { name: "SCROLLBACK_MAX_BYTES", type: "number", defaultValue: DEFAULT_SCROLLBACK_BYTES, minimum: 512, maximum: MAX_SCROLLBACK_BYTES, description: "Maximum UTF-8 bytes for on-demand terminal capture and pipe fallback (512–131072)." },
   { name: "INTENT_GATE", type: "boolean", defaultValue: false, description: "Enable plugin prose modifiers (ulw, ultrawork, think hard, deep think and megathink). Native effort keywords remain owned by omp." },
   { name: "MAGIC_KEYWORDS", type: "enum", defaultValue: "smart", choices: ["native", "smart", "explicit"], description: "Review ambiguous keywords before submitting a Zsh prompt. Native passes them through; explicit requires an alias or deliberate choice." },
   { name: "MAGIC_HIGHLIGHT", type: "enum", defaultValue: "gradient", choices: ["shimmer", "gradient", "static", "off"], description: "Zsh intent preview: single-color shimmer, animated gradient, matching static color, or off. Off does not disable confirmation." },
@@ -246,6 +249,7 @@ export async function changeSetting(entry: SettingEntry, value: string | null, c
         if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(number) || number < def.minimum!) {
           throw new Error(`Expected an integer of at least ${def.minimum}.`);
         }
+        if (def.maximum !== undefined && number > def.maximum) throw new Error(`Expected at most ${def.maximum}.`);
         normalized = String(number);
       } else if (def.choices && !def.choices.includes(value)) {
         throw new Error(`Expected one of: ${def.choices.join(", ")}.`);

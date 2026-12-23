@@ -217,6 +217,30 @@ The **omp-zsh** category is justified because inline display, Starship badges an
 | `OMP_ZSH_TERM_TTL_SECONDS` | `900` | Drop commands older than this many seconds (`0` disables TTL) |
 | `OMP_ZSH_TERM_BUFFER_SIZE` | `20` | In-memory shell ring buffer capacity across repos |
 
+### Terminal output capture
+
+On `v2-next`, `:settings omp-zsh` controls the pane backend and limits for the current shell. Use exports for persistence. Changes apply to the next turn, not one already running. A change that needs a fresh RPC child must wait until native planning is off. [Preview and pipe examples](context.md#preview-terminal-output).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OMP_ZSH_SCROLLBACK` | `1` | Set to `0` to disable the pane tool and local pane preview. Explicit pipes still work. |
+| `OMP_ZSH_SCROLLBACK_BACKEND` | `auto` | `tmux`, `zellij`, `kitty`, `wezterm`, `iterm2` or `off`. A forced backend still requires an identified pane. |
+| `OMP_ZSH_SCROLLBACK_MAX_LINES` | `120` | Default tail length. If explicitly set, also caps tool requests and previews. Range: 1–500. |
+| `OMP_ZSH_SCROLLBACK_MAX_BYTES` | `16384` | UTF-8 payload limit in bytes, 512–131072. |
+| `OMP_ZSH_PIPE_MAX_LINES`, `OMP_ZSH_PIPE_MAX_BYTES` | Inherit the pane limits | Optional separate caps for explicit pipes, with the same ranges. |
+
+### M4 opt-ins (`v2-next`)
+
+Use `OMP_ZSH_DAEMON=1` and export these before loading the plugin. See [M4 quick start](next.md#m4-quick-start) for a first team and [predictive ZLE](next.md#predictive-zle) for keybindings and model requirements.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OMP_ZSH_TEAM` | `0` | Allow ordinary lead turns to initiate a team without a preceding `:team create`. |
+| `OMP_ZSH_KIBITZER` | `0` | Show local, source-labelled recall hints; no additional model request. |
+| `OMP_ZSH_PREDICT_WORD` | `0` | Ask the warm OMP process for word completions on prompt lines. |
+| `OMP_ZSH_PREDICT_NEXT` | `0` | Suggest a follow-up after a turn. On OMP 19.8.11 this sends a turn excerpt to the configured smol provider and can incur charges. |
+| `OMP_ZSH_INTENT_MODEL` | unset | Exact `provider/model` for ambiguous prose. Only a configured loopback OpenAI-compatible endpoint is eligible. |
+
 ### Persistent Daemon & Live HUD (`v2-next`)
 | Variable | Default | Description |
 |---|---|---|

@@ -17,7 +17,7 @@ Zsh inline `:` command integration, interactive `fzf` pickers, inline tool appro
 - [**Configuration & Customization**](docs/configuration.md) — install methods, Starship setup, persistent default models, env vars, syntax-highlighting styles
 - [**Architecture**](docs/architecture.md) — component layout, ZLE/RPC flows, and test suites
 - [**Next Plan (`v2-next`)**](docs/next-plan.md) — dual-branch `v1.x` / `v2-next` roadmap, remaining backlog, and OpenCode / Oh My OpenAgent (`omo`) porting design
-- [**`v2-next` Features Guide**](docs/next.md) — `omp-zshd` daemon, docked `tmux` live todo HUD, mid-turn steering/queue, side-by-side `next` install & architecture
+- [**`v2-next` Features Guide**](docs/next.md) — side-by-side install, daemon and HUD, [M4 setup](docs/next.md#m4-quick-start), Team Mode, Hyperplan, memory recall and predictive ZLE
 
 ## Prerequisites
 - **Required:** `zsh`, `bun` (≥ 1.1), `omp` (Oh My Pi), `fzf` (≥ 0.45)
@@ -55,7 +55,10 @@ omp-zsh uninstall         # clean removal
 | `:copy` (`:y`) / `:local` / `:browse` (`:url`, `:open`) / `:dump` / `:export` / `:share` | Copy items, open `local://` artifacts in `$EDITOR`, open session URLs in browser, dump Markdown, export HTML, or share |
 | `:tools` / `:mcp` / `:ssh` / `:plugins` (`:pl`) / `:skills` (`:sk`) / `:status` (`:ex`) | Interactive `fzf` browsers for tools, SSH hosts, plugins, skills (Enter runs `/skill:<name>` or `:skill:<name>`), and Extension Control Center (`:status`/`:extensions`/`:ex`) |
 | `:login` / `:logout` / `:usage` / `:stats` / `:commit` (`:gc`) / `:undo` (`:u`) / `:tui` (`:+`) / `:info` (`:i`) | Manage provider auth, view usage/stats, generate commits, rollback, open `:tui [prompt]` (`:+[prompt]`), or inspect shell state (`:info`/`:i`) |
-| `:steer` (`:st`) / `:queue` (`:q`) / `:watch` (`:w`) / `:approve` (`:ap`) / `:hud` / `:daemon` | *(`v2-next`, `OMP_ZSH_DAEMON=1`)* Steer/queue mid-turn, `Alt-B` detach & `:watch`, answer parked approvals, dock `tmux` live todo HUD (`Alt-I`), and manage `omp-zshd`; plus on-demand `terminal_scrollback` tool & `cmd 2>&1 \| : <prompt>` pipe fallback |
+| `:steer` (`:st`) / `:queue` (`:q`) / `:watch` (`:w`) / `:approve` (`:ap`) / `:hud` / `:daemon` | *(`v2-next`, `OMP_ZSH_DAEMON=1`)* Steer/queue mid-turn, `Alt-B` detach & `:watch`, answer parked approvals, dock `tmux` live todo HUD (`Alt-I`), and manage `omp-zshd` |
+| `:ctx scrollback [lines]` / `cmd 2>&1 \| : <prompt>` | *(`v2-next`)* [Preview terminal output locally](docs/context.md#preview-terminal-output) or pipe selected output into a prompt, with or without a daemon. |
+| `:team` / `:hyperplan` | *(`v2-next`)* [Coordinate specialists](docs/next.md#team-mode) using shared tasks, optional worktrees and live panes, or have five critics cross-check a plan before review. |
+
 Export `OMP_ZSH_TEST_CMD` or `OMP_ZSH_LINT_CMD` to override detection when you omit a check command. `src/local-cmd.ts` handles check detection, failure formatting, and clipboard access.
 
 Use `:<cmd>` for meta-commands and `: /<cmd>` (with a space) for `omp` prompt-expanding slash commands. Single-symbol shortcuts (`:>`, `:;`, `:?`, `:+`, `:!`) accept text with or without a space, and `::<git-cmd>` opens visual Git UIs. Prefix with a leading space (` : ...`) to run Zsh's builtin `:` directly. See [docs/commands.md](docs/commands.md) for full details and keybindings.
