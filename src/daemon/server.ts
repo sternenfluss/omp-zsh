@@ -22,6 +22,12 @@ import {
 } from "../retry.ts";
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
+import { Predictions } from "../next/predictions.ts";
+import { Kibitzer } from "../next/kibitzer.ts";
+import { TEAM_TOOLS } from "../next/team/api.ts";
+import { TeamService } from "../next/team/service.ts";
+import { runHyperplan, stages } from "../next/team/hyperplan.ts";
+import { formatPlanSummary } from "../next/plan-workflow.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
 import { planExecutionError, readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
 import { resolveLoopGate } from "../next/workflow-options.ts";
@@ -51,6 +57,7 @@ interface ConnectedClient {
   socket: Socket;
   subscribed: boolean;
   role?: "attach" | "hud" | "watch" | "approve";
+  hyperplan?: AbortController;
   buffer: string;
 }
 
@@ -139,6 +146,9 @@ export function buildDaemonOmpCmd(
       cmd.push("--plan-yolo-into", opts.planYoloInto.trim());
     }
   }
+  if (opts.teamTools && !opts.tools) {
+    cmd.push("-e", fileURLToPath(new URL("../next/team/tools.ts", import.meta.url)));
+  }
   const effectiveEnv = {
     ...env,
     ...(opts.scrollbackEnv || {}),
@@ -216,6 +226,12 @@ export class OmpZshDaemon {
   private reapTimer: ReturnType<typeof setInterval> | undefined;
   private stateBroadcastTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly tanWorkers = new Map<string, TanWorkerHandle>();
+  private teams?: TeamService;
+  private leadToken?: string;
+  private predictions?: Predictions;
+  private nextAnswer = "";
+  private kibitzer?: Kibitzer;
+  private recallBudget = 0;
   private tanSeq = 0;
   private activeOrchAbort: AbortController | null = null;
   private activeOrchPromise: Promise<void> | null = null;
@@ -310,6 +326,8 @@ export class OmpZshDaemon {
       this.activeOrchAbort = null;
     }
     this.stopAllTanWorkers();
+    this.predictions?.cancel();
+    await this.teams?.stop();
     await this.stopOmpChild();
 
     if (this.server) {
@@ -461,6 +479,95 @@ export class OmpZshDaemon {
     return true;
   }
 
+  private predictor(): Predictions {
+    return this.predictions ??= new Predictions(this.env, (frame, ms) => this.sendRpcAndWait(frame, ms));
+  }
+
+  private recall(text: string): void {
+    const owner = this.activePromptId;
+    if (!owner || !this.activeTurnSpawnOpts?.kibitzer || !text || this.recallBudget <= 0) return;
+    const { sessionId, sessionFile, cwd } = this.state.getSnapshot();
+    if (!sessionId) return;
+    this.recallBudget--;
+    this.kibitzer ??= new Kibitzer();
+    void this.kibitzer.recall({ sessionId, sessionFile, cwd, text }).then(note => {
+      if (!note || owner !== this.activePromptId || this.state.getSnapshot().sessionId !== sessionId || this.recallBudget < 0) return;
+      this.recallBudget = -1;
+      // Local advisory only: never append untrusted memory to a model prompt.
+      const event = { type: "extension_ui_request", method: "notify", notifyType: "info", message: `Kibitzer ${note}`, source: "kibitzer" };
+      this.state.applyRpcFrame(event);
+      this.state.pushReplayEvent(event);
+      this.broadcast({ type: "rpc_event", event });
+      this.scheduleStateBroadcast(true);
+    });
+  }
+
+  private async teamRequest(req: Extract<DaemonClientRequest, { type: "team" }>): Promise<unknown> {
+    const snap = this.state.getSnapshot();
+    if (req.token !== undefined) {
+      if (!req.token || !TEAM_TOOLS.includes(req.action)) throw new Error("Invalid team tool request.");
+      if (req.runId) {
+        if (!this.teams?.active) throw new Error("Team run is no longer active.");
+        return this.teams.request(req);
+      }
+      if (req.token !== this.leadToken || !this.activePromptId || !this.ompProc || snap.planModeEnabled || req.cwd !== snap.cwd) {
+        throw new Error("The team lead is not the current execution turn.");
+      }
+      req = { ...req, token: undefined, sessionId: snap.sessionId, model: snap.model };
+    } else if (req.runId || (req.action !== "team_stop" && snap.sessionId && req.sessionId !== snap.sessionId)) {
+      throw new Error("The team target is stale. Refresh the session before continuing.");
+    }
+    if (req.action === "team_create" && (snap.planModeEnabled || this.leaseHeldByTui || this.isWorkflowActive() || this.shuttingDown)) {
+      throw new Error("Finish planning or the current workflow before creating a team.");
+    }
+    this.teams ??= new TeamService({ socketPath: this.socketPath, env: this.env, ompBin: this.ompBin });
+    return this.teams.request(req);
+  }
+
+  private async hyperplan(client: ConnectedClient, req: Extract<DaemonClientRequest, { type: "hyperplan" }>): Promise<string> {
+    const snap = this.state.getSnapshot();
+    if (!req.topic?.trim() || (snap.sessionId && req.sessionId !== snap.sessionId) ||
+        (snap.sessionFile && req.sessionFile !== snap.sessionFile) || (req.sessionFile && extractSessionIdFromFile(req.sessionFile) !== req.sessionId)) {
+      throw new Error("Missing topic or stale planning session.");
+    }
+    if (snap.status !== "idle" || snap.planModeEnabled || this.isWorkflowActive() || this.pendingRunStart || this.teams?.active) {
+      throw new Error("Finish the current turn, team or workflow before starting :hyperplan.");
+    }
+    const controller = new AbortController();
+    this.activeOrchAbort = client.hyperplan = controller;
+    const abort = () => controller.abort();
+    client.socket.once("close", abort);
+    const job: OrchestrationSummary = {
+      id: `hyperplan-${this.nextRpcId("run")}`, kind: "hyperplan", status: "running", objective: req.topic,
+      iteration: 0, maxIterations: stages.length,
+    };
+    const progress = (iteration: number) => {
+      if (this.activeOrchAbort !== controller) return;
+      job.iteration = iteration;
+      this.state.setOrchestration({ ...job });
+      this.writeStatusFile();
+      this.scheduleStateBroadcast(true);
+    };
+    progress(0);
+    try {
+      const result = await runHyperplan(req, {
+        env: this.env, socketPath: this.socketPath, ompBin: this.ompBin, signal: controller.signal, progress,
+      });
+      controller.signal.throwIfAborted();
+      if (!result.ok || !result.plan) throw new Error(result.error || "Planning failed.");
+      job.status = "completed";
+      return formatPlanSummary(result.plan, false);
+    } finally {
+      client.socket.off("close", abort);
+      if (client.hyperplan === controller) client.hyperplan = undefined;
+      if (this.activeOrchAbort === controller) {
+        if (job.status !== "completed") job.status = controller.signal.aborted ? "stopped" : "failed";
+        progress(job.iteration);
+        this.activeOrchAbort = null;
+      }
+    }
+  }
+
   private async handleClientRequest(client: ConnectedClient, req: DaemonClientRequest): Promise<void> {
     const replyOk = (data?: Record<string, unknown>) =>
       this.sendToClient(client, { type: "response", reqId: req.reqId, ok: true, data });
@@ -474,11 +581,41 @@ export class OmpZshDaemon {
             daemonPid: process.pid,
             shellPid: this.shellPid,
             status: this.state.getSnapshot().status,
-            capabilities: ["handoff", "local_handoff", "abort_compaction"],
+            capabilities: ["handoff", "local_handoff", "abort_compaction", "team", "hyperplan", "predict"],
           });
           return;
         }
 
+        case "team": {
+          replyOk({ result: await this.teamRequest(req) });
+          return;
+        }
+        case "cancel_hyperplan": {
+          // Only the connection that started this run can signal it. The
+          // original request resolves after children have stopped and the
+          // session has actually become available again.
+          client.hyperplan?.abort();
+          replyOk();
+          return;
+        }
+        case "hyperplan": {
+          if (this.rejectStaleTarget(req.target, replyErr)) return;
+          replyOk({ summary: await this.hyperplan(client, req) });
+          return;
+        }
+        case "predict": {
+          const snap = this.state.getSnapshot();
+          const proc = this.ompProc;
+          if (snap.cwd !== req.cwd || (snap.sessionId || "") !== (req.sessionId || "") || this.leaseHeldByTui ||
+              (req.kind !== "intent" && (!proc || !this.ompReady || this.ompStdinClosed))) {
+            replyOk({ suffix: "" });
+            return;
+          }
+          const suffix = await this.predictor().predict(req).catch(() => "");
+          const current = this.state.getSnapshot();
+          replyOk({ suffix: proc === this.ompProc && snap.sessionId === current.sessionId && snap.cwd === current.cwd ? suffix : "" });
+          return;
+        }
         case "get_snapshot": {
           replyOk({ snapshot: this.state.getSnapshot() });
           return;
@@ -568,6 +705,10 @@ export class OmpZshDaemon {
 
         case "release_lease": {
           if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (req.target?.planModeEnabled === false && this.teams?.active) {
+            replyErr("Stop the team before moving its lead session (:team stop).", "busy");
+            return;
+          }
           if (req.target?.planModeEnabled === false && this.state.getSnapshot().planModeEnabled) {
             replyErr("Native planning is active. Finish it or run :plan native off before moving the session.", "busy");
             return;
@@ -649,6 +790,10 @@ export class OmpZshDaemon {
           this.pendingRunStart = req;
           this.cancelPendingRetry();
           const spawnOpts: OmpSpawnOptions = { cwd: before.cwd, ...req.spawn };
+          // A user-created team opts its lead in for ordinary turns, never
+          // widening an actor allowlist or a native planning turn.
+          spawnOpts.teamTools = !spawnOpts.tools && !nativePlan && !planning && !spawnOpts.planYolo &&
+            !!(spawnOpts.teamTools || this.teams?.active);
           // Leaving must remain possible even if the shell's cwd or launch flags changed.
           if (!(nativePlan && planning && /^\/plan[\s:]+off\s*$/i.test(req.prompt))) {
             await this.ensureOmpChild(spawnOpts);
@@ -675,6 +820,9 @@ export class OmpZshDaemon {
           this.activeTurnPromptText = req.prompt;
           this.activeTurnImages = req.images;
           this.activeTurnSpawnOpts = spawnOpts;
+          this.predictions?.cancel();
+          this.nextAnswer = "";
+          this.recallBudget = spawnOpts.kibitzer && !req.prompt.startsWith("/") ? 4 : 0;
           this.retryAttempt = 0;
           this.retryFallbackIndex = 0;
           this.state.clearReplayForNewTurn();
@@ -703,6 +851,7 @@ export class OmpZshDaemon {
             return;
           }
           replyOk({ promptId, agentInvoked: true });
+          this.recall(req.prompt);
           return;
         }
 
@@ -1448,6 +1597,9 @@ export class OmpZshDaemon {
             this.sendOmpFrame({ id: this.nextRpcId("goal-pause"), type: "goal", op: "pause" });
           }
           const cancelledTan = this.stopAllTanWorkers();
+          const stoppedTeam = this.teams?.active ?? false;
+          this.predictions?.cancel();
+          if (stoppedTeam) await this.teams!.stop();
           const fsStopped = stopAllOrchestration(this.state.getSnapshot().cwd, reason);
           const curOrch = this.state.getSnapshot().orchestration;
           if (curOrch && (curOrch.status === "running" || curOrch.status === "verifying" || curOrch.status === "paused")) {
@@ -1459,6 +1611,7 @@ export class OmpZshDaemon {
             abortedTurn,
             stoppedLoop,
             cancelledTan,
+            stoppedTeam,
             stoppedLoops: fsStopped.stoppedLoops,
             stoppedBoulder: fsStopped.stoppedBoulder || null,
           });
@@ -1680,6 +1833,13 @@ export class OmpZshDaemon {
     }
 
     const cwd = opts.cwd || this.state.getSnapshot().cwd;
+    this.leadToken = opts.teamTools && !opts.tools ? crypto.randomUUID() : undefined;
+    if (this.leadToken) {
+      childEnv.OMP_ZSH_TEAM_ROOT = cwd;
+      childEnv.OMP_ZSH_TEAM_SOCKET = this.socketPath;
+      childEnv.OMP_ZSH_TEAM_TOKEN = this.leadToken;
+      delete childEnv.OMP_ZSH_TEAM_RUN;
+    }
     const runtime = captureOmpRuntime(cmd[0]!, cwd, childEnv);
     if (runtime.path) cmd[0] = runtime.path;
     const proc = Bun.spawn(cmd, {
@@ -1722,6 +1882,8 @@ export class OmpZshDaemon {
   }
 
   private async stopOmpChild(): Promise<void> {
+    this.predictions?.cancel();
+    this.leadToken = undefined;
     const proc = this.ompProc;
     if (!proc) return;
     this.ompProc = null;
@@ -2067,6 +2229,10 @@ export class OmpZshDaemon {
     const model = snap.model || (sessionFile ? readSessionModel(sessionFile) || undefined : undefined);
     this.state.setSessionMeta({ sessionId, sessionFile, model });
     if (sessionSettled && !this.leaseHeldByTui) {
+      if (status === "completed" && sessionId && this.activeTurnSpawnOpts?.predictNext && this.activeTurnPromptText && this.nextAnswer) {
+        this.predictor().afterTurn(snap.cwd, this.activeTurnPromptText, this.nextAnswer);
+      }
+      this.nextAnswer = "";
       if (snap.orchestration?.kind === "goal" && snap.orchestration.status !== "paused") this.state.setOrchestration(undefined);
       this.state.setStatus("idle");
       this.activePromptId = undefined;
@@ -2193,7 +2359,17 @@ export class OmpZshDaemon {
     // Only an explicitly unsettled prompt needs that second terminal signal.
     if (type === "session_settled" && this.activePromptId && !this.pendingSettlement) return;
     const wasRunning = this.state.getSnapshot().status === "running";
+    // Prediction traffic belongs to the editor, never to a transcript, replay or HUD.
+    if (type === "response" && typeof frame.command === "string" && frame.command.startsWith("predict_")) return;
     const projection = this.state.applyRpcFrame(frame, !!this.activePromptId);
+    if (type === "tool_execution_start" && this.recallBudget > 0) {
+      const path = (frame.args as { path?: string } | undefined)?.path;
+      if (typeof path === "string") this.recall(path.slice(0, 512));
+    }
+    if (type === "message_update" && this.activeTurnSpawnOpts?.predictNext) {
+      const ev = frame.assistantMessageEvent as { type: string; delta?: string } | undefined;
+      if (ev?.type === "text_delta" && typeof ev.delta === "string") this.nextAnswer = (this.nextAnswer + ev.delta).slice(-2048);
+    }
 
     // Record streamable frames in replay buffer for late-attaching :watch / HUD clients
     if (

@@ -300,7 +300,7 @@ _omp_zsh_print_help() {
     ":steer <msg>"                    "Steer an active omp-zshd turn mid-flight (alias: :st; ': <msg>' also auto-steers)"
     ":queue <msg>"                    "Queue a follow-up message after the active turn finishes (aliases: :q, :follow-up)"
     ":abort"                          "Abort the active omp-zshd turn"
-    ":stop"                           "Single kill switch: halt active turn, loops, boulder, goal, and :tan workers (:stop-continuation)"
+    ":stop"                           "Halt the active turn, loops, goal, Boulder, team and :tan workers (:stop-continuation)"
     ":watch"                          "Re-attach to a detached/background omp-zshd turn (Alt-B detaches again; alias: :w)"
     ":approve"                        "Claim and answer parked tool approvals from omp-zshd (alias: :ap)"
     ":hud [open|close|toggle|focus]"  "Manage docked tmux live todo & mini-composer HUD pane (Alt-I focuses)"
@@ -313,6 +313,8 @@ _omp_zsh_print_help() {
     ":verify [objective|flags]"       "Run independent code-reviewer + gate-reviewer verification audit (alias: :vg)"
     ":ops [tab]"                      "4-tab Operations Center (Subagents · Loops/Boulder · Tan · Services; Ctrl-G tabs)"
     ":tan <task|list|show|steer|…>"   "Run or manage background tangential RPC workers in omp-zshd"
+    ":team <create|status|send|…>"    "Coordinate specialists with a mailbox, shared tasks and optional worktrees or live panes (:team help)"
+    ":hyperplan <topic>"             "Five read-only critics, cross-critique and a reviewed implementation plan"
     ":jobs [kill <id|all>]"           "Live view of daemon turns, loops, boulder, subagents, :tan workers, and omp ps"
     ":stash-prompt [push|pop|list]"   "Stash or pop half-written prompts across shell turns (Alt-S)"
     ":ctx [clear|on|off|scrollback]"  "Inspect pending shell context, terminal scrollback, clear buffer, or toggle capture"
@@ -2229,7 +2231,14 @@ _omp_zsh_dispatch() {
         rm -f "$state_file"
         return $rc
         ;;
-      goal|'>'|ralph|loop|boulder|bd|ulw-plan|uplan|ulw-execute|uexec|start-work|verify|vg)
+      team)
+        local -a team_args=()
+        [[ -n "$arg" ]] && team_args=("${(@Q)${(z)arg}}")
+        bun "${_OMP_ZSH_DIR}/src/next/team/cli.ts" --shell-pid "$$" --session "${OMP_ZSH_SESSION_ID:-}" \
+          --model "${OMP_ZSH_MODEL_OVERRIDE:-}" -- "${team_args[@]}"
+        return $?
+        ;;
+      goal|'>'|ralph|loop|boulder|bd|ulw-plan|uplan|hyperplan|ulw-execute|uexec|start-work|verify|vg)
         (( $+functions[_omp_zsh_workflow] )) || source "${_OMP_ZSH_DIR}/src/next/workflow.zsh" || return 1
         _omp_zsh_workflow "$cmd" "$arg"
         return $?
@@ -3799,6 +3808,7 @@ _omp_zsh_pipe_dispatch() {
 }
 
 source "${_OMP_ZSH_DIR}/src/next/intent-editor.zsh"
+source "${_OMP_ZSH_DIR}/src/next/predict-editor.zsh"
 
 _omp_zsh_accept_line() {
   if [[ "$CONTEXT" == start && "$BUFFER" == :* ]]; then
@@ -3932,6 +3942,8 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'ps\tInteractive fzf monitor for omp ps daemon services (or subcommand)'
   print -r -- $'jobs\tShow status for in-process async jobs & omp ps services'
   print -r -- $'tan\tInfo on background tangential /tan workers'
+  print -r -- $'team\tManage workers, tasks and inbox (create|list|status|send|task|shutdown|approve|reject|delete|stop)'
+  print -r -- $'hyperplan\tAdversarial five-member planning with independent contract review'
   print -r -- $'vibe\tInfo on /vibe director mode'
   print -r -- $'memory\tLong-term memory diagnostics/maintenance (view|stats|diagnose|clear|sync; alias: :mm)'
   print -r -- $'forget-approvals\tClear remembered tool approvals (alias: :fa)'
@@ -3952,7 +3964,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'steer\tSteer an active omp-zshd turn mid-flight (alias: :st)'
   print -r -- $'queue\tQueue a follow-up message after the active turn finishes (aliases: :q, :follow-up)'
   print -r -- $'abort\tAbort the active omp-zshd turn'
-  print -r -- $'stop\tSingle kill switch: halt active turn, loops, boulder, goal, and :tan workers (:stop-continuation)'
+  print -r -- $'stop\tHalt the active turn, loops, goal, Boulder, team and :tan workers (:stop-continuation)'
   print -r -- $'stop-continuation\tHalt all active orchestration loops, boulder continuation, and background workers'
   print -r -- $'watch\tRe-attach to a detached/background omp-zshd turn (alias: :w)'
   print -r -- $'approve\tClaim and answer parked tool approvals from omp-zshd (alias: :ap)'
@@ -4062,7 +4074,7 @@ _omp_zsh_complete_widget() {
     if [[ "$LBUFFER" == *[[:space:]]-* && "$LBUFFER" != *' -- '* ]] && (( $+commands[fzf] )); then
       local -a _wf_words=("${(@z)_omp_lb_body}")
       local _wf_opts _wf_choice _wf_token="${LBUFFER##*[[:space:]]}"
-      if [[ "${_wf_words[1]}" == (goal|'>'|loop|ralph|plan|p|ulw-plan|uplan|ulw-execute|uexec|start-work|boulder|bd|verify|vg) ]]; then
+      if [[ "${_wf_words[1]}" == (goal|'>'|loop|ralph|plan|p|ulw-plan|uplan|hyperplan|ulw-execute|uexec|start-work|boulder|bd|verify|vg) ]]; then
         _wf_opts=$(bun "${_OMP_ZSH_DIR}/src/next/workflow-options.ts" complete "${_wf_words[1]}" "${_wf_words[2]:-}") || return 1
         if [[ -n "$_wf_opts" ]]; then
           _wf_choice=$(print -r -- "$_wf_opts" | fzf --delimiter=$'\t' --layout=reverse --height=45% --query="$_wf_token" --select-1 --exit-0)
@@ -4445,6 +4457,7 @@ _omp_zsh_bind_widgets() {
   fi
   zle -N accept-line _omp_zsh_accept_line
   _omp_zsh_intent_bind
+  _omp_zsh_predict_bind
   zle -N _omp_zsh_complete_widget
   zle -N _omp_zsh_cycle_agent_widget
   zle -N _omp_zsh_paste_image_widget
@@ -4687,7 +4700,7 @@ _omp_zsh_highlight_paint() {
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
-        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|log|branch|rewind|rw|redo|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|review|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
+        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|log|branch|rewind|rw|redo|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|team|hyperplan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|review|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -4925,6 +4938,14 @@ _omp_zsh_highlight_paint() {
       elif [[ "$norm_cmd" == (boulder|bd) ]]; then
         if (( arg_idx == 1 )) && [[ "$token" == (status|show|resume|pause|stop|notepad|notes|ledger|audit|clear) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == team ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (create|list|status|send|task|shutdown|approve|reject|delete|stop|help) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
+        elif [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi

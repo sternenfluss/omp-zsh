@@ -1245,6 +1245,10 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
     }
 
     if (type === "extension_ui_request" && isFireAndForgetUiMethod(String(obj.method || ""))) {
+      if (obj.source === "kibitzer" && obj.method === "notify") {
+        writeStderrLineSafe(`${DIM_GREY}${obj.message}${RESET}\n`);
+        return;
+      }
       void handleExtensionUiRequest(obj as unknown as RpcExtensionUIRequest);
       return;
     }
@@ -1668,6 +1672,9 @@ async function cmdSubmit(argv: string[]): Promise<number> {
 
   spawnOpts.termContextEnv = collectTermContextEnv();
   spawnOpts.scrollbackEnv = collectScrollbackEnv();
+  spawnOpts.teamTools = process.env.OMP_ZSH_TEAM === "1";
+  spawnOpts.kibitzer = process.env.OMP_ZSH_KIBITZER === "1";
+  spawnOpts.predictNext = process.env.OMP_ZSH_PREDICT_NEXT === "1";
   const sock = await ensureDaemonRunning(shellPid, {
     cwd: spawnOpts.cwd,
     socketPath: socketPath || undefined,
@@ -2156,7 +2163,7 @@ async function main(): Promise<number> {
         const current = await conn.request({ type: "get_snapshot" });
         if (!current.ok || !current.data?.snapshot) return 1;
         const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
-        const res = await conn.request({ type: "orch_stop", reason, target }, 5000);
+        const res = await conn.request({ type: "orch_stop", reason, target }, 15000);
         if (!res.ok) {
           process.stderr.write(`${RED}${res.error}${RESET}\n`);
           return 1;
@@ -2164,6 +2171,7 @@ async function main(): Promise<number> {
         if (res.data) {
           if (res.data.abortedTurn) parts.push("active turn");
           if (res.data.stoppedLoop) parts.push("daemon loop");
+          if (res.data.stoppedTeam) parts.push("team");
           const tanN = Number(res.data.cancelledTan || 0);
           if (tanN > 0) parts.push(`${tanN} tan worker(s)`);
           const fsLoops = Array.isArray(res.data.stoppedLoops) ? res.data.stoppedLoops.length : 0;

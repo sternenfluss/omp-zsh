@@ -13,7 +13,7 @@ _omp_zsh_guard_reset() {
 
 _omp_zsh_intent_candidate() {
   [[ "$1" == :* && "$1" != (::*|':!'*|:run[[:space:]]*|:help|:abort|:stop) ]] || return 1
-  [[ "$1" == (*ultrathink*|*chillax*|*orchestrate*|*workflowz*|*jevify*|:ulw*|:ultrawork*|:goal[[:space:]]*|':>'*|:ralph[[:space:]]*|:loop[[:space:]]*|:plan[[:space:]]*|:p[[:space:]]*|:uplan[[:space:]]*|:uexec[[:space:]]*|:start-work[[:space:]]*|:verify[[:space:]]*|:vg[[:space:]]*|:boulder[[:space:]]*|:bd[[:space:]]*) ]] && return 0
+  [[ "$1" == (*ultrathink*|*chillax*|*orchestrate*|*workflowz*|*jevify*|:ulw*|:ultrawork*|:hyperplan[[:space:]]*|:goal[[:space:]]*|':>'*|:ralph[[:space:]]*|:loop[[:space:]]*|:plan[[:space:]]*|:p[[:space:]]*|:uplan[[:space:]]*|:uexec[[:space:]]*|:start-work[[:space:]]*|:verify[[:space:]]*|:vg[[:space:]]*|:boulder[[:space:]]*|:bd[[:space:]]*) ]] && return 0
   [[ "${OMP_ZSH_INTENT_GATE:-0}" == 1 && "${1:l}" == (*ulw*|*ultrawork*|*think*) ]]
 }
 
@@ -30,7 +30,7 @@ _omp_zsh_draft_fields() {
     arg="${line[${#verb}+2,-1]}"
   fi
   case "$verb" in
-    goal|'>'|loop|ralph|ulw-plan|uplan|start-work|ulw-execute|uexec|plan|p|architect|arch|tan|verify|vg|boulder|bd)
+    goal|'>'|loop|ralph|ulw-plan|uplan|hyperplan|start-work|ulw-execute|uexec|plan|p|architect|arch|tan|verify|vg|boulder|bd)
       [[ -n "${arg//[[:space:]]/}" ]] || return 0
       for tok in "${(@Z+n+)arg}"; do
         reply+=("$tok" "${(Q)tok}")

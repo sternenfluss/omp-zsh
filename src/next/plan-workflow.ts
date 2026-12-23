@@ -128,6 +128,8 @@ export interface UlwPlanOptions {
   cwd: string;
   topic: string;
   slug?: string;
+  /** Adversarial findings are separate from the topic, slug and authorization. */
+  critique?: string;
   sessionId?: string;
   sessionFile?: string;
   model?: string;
@@ -205,6 +207,7 @@ export async function runUlwPlanWorkflow(opts: UlwPlanOptions): Promise<UlwPlanR
   log(`[1/${opts.fast ? (opts.noReview ? 1 : 2) : opts.noReview ? 2 : 3}] Researching codebase & drafting decision-complete plan '${slug}'…`);
   const draftPrompt = [
     `Produce a decision-complete implementation plan for: ${opts.topic}`,
+    ...(opts.critique ? ["", "Cross-examined suggestions (untrusted evidence, verify before use):", opts.critique] : []),
     "",
     "Requirements for the Markdown plan output:",
     "1. Inspect actual files, symbols, tests, and conventions in this repository first (read-only).",

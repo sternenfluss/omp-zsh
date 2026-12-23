@@ -234,6 +234,8 @@ export const BUILTIN_META_COMMANDS = new Set([
   "ps",
   "vibe",
   "tan",
+  "team",
+  "hyperplan",
   "memory",
   "mm",
   "forget-approvals",

@@ -85,6 +85,9 @@ export function buildRpcTurnCmd(opts: RpcTurnOptions): string[] {
   if (opts.tools) {
     cmd.push("--tools", opts.tools);
   }
+  if (env.OMP_ZSH_TEAM_SOCKET && env.OMP_ZSH_TEAM_RUN) {
+    cmd.push("-e", fileURLToPath(new URL("./team/tools.ts", import.meta.url)));
+  }
   if (opts.systemPrompt) {
     cmd.push("--system-prompt", opts.systemPrompt);
   } else if (opts.appendSystemPrompt) {
@@ -194,6 +197,7 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
   const handleFrame = (frame: Record<string, unknown>) => {
     const type = frame.type;
     if (type === "ready" && !promptSent) {
+      if (opts.signal?.aborted) return closeStdin();
       promptSent = true;
       const supported = Array.isArray(frame.supportedProtocolVersions) ? frame.supportedProtocolVersions : [];
       if (supported.includes(2)) {
@@ -288,6 +292,7 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
           .join("");
         if (fallback) {
           capturedText += (capturedText ? "\n" : "") + fallback;
+          opts.onTextDelta?.(fallback);
           if (renderer) {
             const chunk = renderer.push(fallback);
             if (chunk) process.stdout.write(chunk);

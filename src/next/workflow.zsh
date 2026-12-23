@@ -31,6 +31,11 @@ _omp_zsh_workflow() {
     shift words
   fi
 
+  if [[ "$command_name" == hyperplan ]]; then
+    _omp_zsh_prune_stale_session || true
+    bun "${_OMP_ZSH_DIR}/src/next/team/hyperplan.ts" "$$" "${words[@]}"
+    return $?
+  fi
   case "$route" in
     ulw-plan|show|edit|list|save|approve|review)
       local -a plan_cmd=(bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" "$route"

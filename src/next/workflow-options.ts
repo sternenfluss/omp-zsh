@@ -7,7 +7,7 @@ const commands: Record<string, Workflow> = {
   goal: "goal", ">": "goal", ralph: "ralph", loop: "ralph",
   "ulw-execute": "ulw-execute", uexec: "ulw-execute", "start-work": "ulw-execute",
   boulder: "boulder", bd: "boulder", verify: "verify", vg: "verify",
-  "ulw-plan": "ulw-plan", uplan: "ulw-plan",
+  "ulw-plan": "ulw-plan", uplan: "ulw-plan", hyperplan: "ulw-plan",
 };
 const plans: Record<string, Workflow> = {
   deep: "ulw-plan", execute: "ulw-execute", exec: "ulw-execute",
@@ -66,6 +66,7 @@ export function workflowCompletions(command: string, subcommand?: string): strin
   if (kind === "boulder" && subcommand?.toLowerCase() === "resume") kind = "ulw-execute";
   const rows: string[] = [];
   for (const [name, option] of flags) {
+    if (command === "hyperplan" && (name === "--fast" || name === "--no-review")) continue;
     if (allowed(option.owners, kind)) rows.push(`${name}\t${option.description}`);
   }
   return rows;
@@ -326,7 +327,12 @@ function parse(kind: Workflow | undefined, args: string[], start: number, launch
 
 /** Parsed Zsh words (no launcher separator); indices are into the original args. */
 export function parseWorkflowOptions(command: string, args: string[]): WorkflowOptions {
-  return parse(commandKind(command, args[0]), args, command === "plan" || command === "p" ? 1 : 0);
+  const parsed = parse(commandKind(command, args[0]), args, command === "plan" || command === "p" ? 1 : 0);
+  if (command === "hyperplan") {
+    if (parsed.fast || parsed.noReview) throw new Error(":hyperplan requires both gap analysis and contract review.");
+    parsed.preview = "Hyperplan · 5 critics · cross-critique · review";
+  }
+  return parsed;
 }
 
 export function workflowPromptIndices(command: string, args: string[]): number[] {

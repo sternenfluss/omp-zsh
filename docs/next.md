@@ -209,6 +209,48 @@ The daemon rejects controls made from an outdated session, turn or workflow snap
 | `:stash-prompt [push\|pop\|list\|clear]` *(`Alt-S`)* | OpenCode-style prompt stash stack for saving and restoring half-written `:` prompts across shell turns |
 | `:log [-a\|-r\|list] [query]` | Searchable chronological conversation log view of the active branch (`Ctrl-T` toggles between `:log` and `:tree`; searches full message bodies using case-insensitive, space-separated substring terms, all required) |
 | `:redo [N] [-n\|--no-prefill]` | Go back `N` turns (default `1`) in-place within the current session (`navigate_tree`, no fork, no new session) and preload the prompt into ZLE |
+
+### Team Mode
+
+With `OMP_ZSH_DAEMON=1`, create a team explicitly, or export `OMP_ZSH_TEAM=1` to expose team creation to ordinary lead turns. An active team enables the tools for its lead. Native planning and restricted tool profiles do not get a wider tool set. Team Mode does not replace OMP's native task agents or `:tan`.
+
+```zsh
+:team create audit 'reader:scout=Trace the parser' reviewer:review
+:team task add Review error paths --owner reviewer
+:team send reader Check the tokenizer too
+:team status
+:team task list
+:team task update 1 completed --notes 'Verified the malformed-input case'
+:team shutdown reviewer
+:team stop
+```
+
+- `:team create <name> [member[:agent][=prompt] …] [--worktrees] [--panes tmux|cmux]` starts one team in this shell. Quote a whole assignment with spaces. Members without an assignment wait for mail. Default agent: `task`. Up to eight members, four concurrent turns, one serial session per member. Background turns do not grant unattended approval.
+- With no inline members, OMP Zsh reads `.omp-zsh/teams/<name>/config.json` in the workspace, then under `$HOME`. Example: `{"members":[{"name":"reader","subagent_type":"scout"},{"name":"builder","category":"deep"}]}`. Choose an existing [routing category](#m3-routing-and-custom-commands) or an agent, not both. `model`, `prompt` and `worktreePath` are optional per member. `:team list` shows declarations and the active team.
+- `:team send '*' <message>` broadcasts as lead. `:team status` shows replies, inbox, worker errors and checkout paths. `:team --json status` returns structured data. Use `:team task get <id>`, `:team task claim <id> [member]` and `:team task update <id> open|claimed|blocked|completed [notes]`. Members can claim open work, not take a peer's claim. The board and mailbox live for the team's lifetime, not across runs.
+- `:team shutdown <member> [reason]` requests a graceful stop; a member or the lead can `approve` or `reject` it. `:team delete` requires every member to have stopped. `:team stop` or `:team delete --force` aborts the team; `:stop` also cancels the other active workflows. Teams expire after two hours. Stop the team before moving its lead session.
+- Worktrees start detached at `HEAD`, not with your uncommitted edits. Only untouched checkouts created for this run are removed. Changed, committed or ignored files keep the checkout on disk. Pane viewers show output only. If the selected multiplexer is unavailable, use `:team status`.
+
+The 12 lead tools are `team_create`, `team_list`, `team_status`, `team_delete`, `team_send_message`, `team_shutdown_request`, `team_approve_shutdown`, `team_reject_shutdown`, `team_task_create`, `team_task_list`, `team_task_get` and `team_task_update`. Workers cannot create, delete or initiate shutdown of teams.
+
+**Adversarial planning:** `:hyperplan --slug migration review the storage migration` runs five independent investigations, five peer critiques and a synthesis before the regular draft, gap audit and contract review. This can cost at least 14 model turns. It cannot skip review or run the checklist automatically. Use `:plan show migration` to inspect the result. Ctrl-C cancels the run.
+
+### Kibitzer
+
+`export OMP_ZSH_KIBITZER=1` enables local, read-only recall during daemon turns. Bounded searches cover workspace notepads, `AGENTS.md`, `.omp/memory` and recent same-project session history. A matching observation appears with its source in the terminal, at most once per turn. It is not inserted into the model conversation. No additional model is called.
+
+### Predictive ZLE
+
+Set the desired exports **before sourcing the plugin and starting the daemon**. Each option works independently. The editor never starts a daemon just to offer a hint.
+
+| Setting | Behavior |
+|---|---|
+| `OMP_ZSH_PREDICT_WORD=1` | Native word completion and feedback in `: `, `:>` and `:;` drafts. |
+| `OMP_ZSH_PREDICT_NEXT=1` | A cached follow-up on empty `: `. On OMP 19.8.11 this sends a bounded excerpt of the completed turn to `PI_SMOL_MODEL` or `modelRoles.smol` in a separate tool-free, sessionless request. This may incur provider charges. |
+| `OMP_ZSH_INTENT_MODEL=provider/model` | For ambiguous bare prose only, show a hint to prepend `: `. Requires an exact model entry in the agent directory's `models.yml`, with `api: openai-completions` and a loopback `baseUrl` accepting unauthenticated requests. Known commands, assignments, paths and shell syntax stay local to Zsh. |
+
+**Alt-Right** accepts the current suggestion into the editable buffer, never submits it. Typing or moving the cursor dismisses it. A visible suggestion from another shell plugin takes precedence.
+
 ### Keybindings
 
 **During foreground streaming (`hybrid` / `inline` / `:watch`):**

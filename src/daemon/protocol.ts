@@ -75,7 +75,7 @@ export interface TanWorkerSummary {
 }
 
 export interface OrchestrationSummary {
-  kind: "ralph" | "goal" | "ulw-execute" | "autoresearch";
+  kind: "ralph" | "goal" | "ulw-execute" | "autoresearch" | "hyperplan";
   id: string;
   status: "running" | "verifying" | "paused" | "completed" | "stopped" | "max_iterations" | "failed";
   objective: string;
@@ -141,6 +141,9 @@ export function targetFromSnapshot(snapshot?: DaemonSnapshot): DaemonTarget | un
 export interface OmpSpawnOptions {
   /** Per-turn retry policy. Not an OMP flag or part of the child signature. */
   fallbackModels?: string[];
+  teamTools?: boolean;
+  kibitzer?: boolean;
+  predictNext?: boolean;
   cwd?: string;
   sessionId?: string;
   model?: string;
@@ -172,6 +175,7 @@ export type DaemonClientRequest =
   | { reqId: string; type: "ping" }
   | { reqId: string; type: "get_snapshot" }
   | { reqId: string; type: "plan_status"; sessionId?: string }
+  | { reqId: string; type: "cancel_hyperplan" }
   | { reqId: string; type: "subscribe"; replay?: boolean; role?: "attach" | "hud" | "watch" | "approve" }
   | { reqId: string; type: "unsubscribe" }
   | {
@@ -204,6 +208,9 @@ export type DaemonClientRequest =
       spawn?: OmpSpawnOptions;
       target?: DaemonTarget;
     }
+  | { reqId: string; type: "team"; action: string; args: Record<string, unknown>; cwd: string; sessionId?: string; token?: string; runId?: string; model?: string }
+  | { reqId: string; type: "predict"; kind: "word" | "feedback" | "next" | "intent"; text: string; cwd: string; sessionId?: string; suggestion?: string; accepted?: boolean }
+  | { reqId: string; type: "hyperplan"; target: DaemonTarget; cwd: string; topic: string; slug?: string; model?: string; maxReviews?: number; sessionId?: string; sessionFile?: string }
   | { reqId: string; type: "tan_spawn"; prompt: string; cwd?: string; model?: string; agent?: string }
   | { reqId: string; type: "tan_list" }
   | { reqId: string; type: "tan_show"; workerId: string }
@@ -390,6 +397,7 @@ export function computeSpawnSignature(opts: OmpSpawnOptions): string {
     prewalkInto: opts.prewalkInto || "",
     planYolo: Boolean(opts.planYolo),
     planYoloInto: opts.planYoloInto || "",
+    teamTools: Boolean(opts.teamTools),
     scrollbackEnabled: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK || "",
     scrollbackBackend: opts.scrollbackEnv?.OMP_ZSH_SCROLLBACK_BACKEND || "",
   };
