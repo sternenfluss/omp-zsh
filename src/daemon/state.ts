@@ -350,6 +350,10 @@ export class DaemonStateStore {
     this.snapshot.sessionId = undefined;
     this.snapshot.planModeEnabled = false;
     this.snapshot.sessionFile = undefined;
+    this.snapshot.model = undefined;
+    this.snapshot.thinking = undefined;
+    this.snapshot.orchestration = undefined;
+    this.thinkingBuf = "";
     this.snapshot.todoPhases = [];
     this.snapshot.todoDone = 0;
     this.snapshot.todoTotal = 0;

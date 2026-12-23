@@ -85,14 +85,16 @@ _omp_zsh_remember_prev_session() {
 _omp_zsh_reset_session() {
   local quiet=0
   [[ "$1" == "--quiet" ]] && quiet=1
+  # Never report a fresh session or steer a :new prompt into a busy turn.
+  _omp_zsh_daemon_sync_session_if_running --clear || return 1
   _omp_zsh_remember_prev_session "$OMP_ZSH_SESSION_ID" "$OMP_ZSH_SESSION_FILE" ""
   export OMP_ZSH_SESSION_ID=""
   export OMP_ZSH_SESSION_FILE=""
   export OMP_ZSH_MODEL=""
   export OMP_ZSH_BTW_ID=""
   OMP_ZSH_PLAN_RETURN_MODEL=""
-  _omp_zsh_daemon_sync_session_if_running
   (( ! quiet )) && _omp_zsh_dim "Cleared shell session. Next ':' prompt starts a new omp session."
+  return 0
 }
 
 _omp_zsh_daemon_dir() {
@@ -153,12 +155,12 @@ _omp_zsh_daemon_enabled() {
 
 _omp_zsh_daemon_sync_session_if_running() {
   _omp_zsh_daemon_is_running || return 0
-  bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" sync-session \
-    --shell-pid "$$" \
-    --session "${OMP_ZSH_SESSION_ID:-}" \
-    --session-file "${OMP_ZSH_SESSION_FILE:-}" \
-    --model "${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-}}" \
-    --cwd "$PWD" >/dev/null 2>&1 || true
+  local -a args=(sync-session --shell-pid "$$" --cwd "$PWD")
+  if [[ "$1" != --clear ]]; then
+    args+=(--session "${OMP_ZSH_SESSION_ID:-}" --session-file "${OMP_ZSH_SESSION_FILE:-}"
+           --model "${OMP_ZSH_MODEL_OVERRIDE:-${OMP_ZSH_MODEL:-}}")
+  fi
+  bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" "${args[@]}"
 }
 
 _omp_zsh_daemon_with_lease_released() {
@@ -1862,12 +1864,12 @@ _omp_zsh_dispatch() {
         ;;
       new|reset|n)
         if [[ -n "$arg" ]]; then
-          _omp_zsh_reset_session --quiet
+          _omp_zsh_reset_session --quiet || return 1
           _omp_zsh_run_prompt -- "$arg"
           return $?
         fi
         _omp_zsh_reset_session
-        return 0
+        return $?
         ;;
       1|once|oneshot)
         if [[ -z "$arg" ]]; then

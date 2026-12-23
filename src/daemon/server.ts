@@ -1760,7 +1760,9 @@ export class OmpZshDaemon {
   private async ensureOmpChild(opts: OmpSpawnOptions): Promise<void> {
     const requestedSession = opts.sessionId || undefined;
     const snapshot = this.state.getSnapshot();
-    const activeSession = snapshot.sessionId || this.currentSpawnSessionId;
+    // A launch ID can fill in missing get_state data only for a live child.
+    // After :new or a cleared lease, only the daemon snapshot can authorize resume.
+    const activeSession = snapshot.sessionId || (this.ompProc ? this.currentSpawnSessionId : undefined);
     const planning = snapshot.planModeEnabled && !this.currentSpawnPlanYolo;
     const explicitNewSession = opts.sessionId === "";
     // HUD/approval clients do not own the terminal. If they omit a snapshot,

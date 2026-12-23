@@ -1339,7 +1339,7 @@ done
     expect(lateAbort.code).toBe("stale_target");
   });
 
-  test("preserves active daemon session via --resume when a follow-up submit omits sessionId after detach + shell commands", async () => {
+  test("an omitted session resumes after detach, but never after :new clears a previously resumed child", async () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-detach-test-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const argsLog = join(dir, "spawn-args.log");
@@ -1348,11 +1348,16 @@ done
       mockOmp,
       `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(argsLog)}
+session="sess-detached-$(wc -l < ${JSON.stringify(argsLog)} | tr -d ' ')"
+while (( $# )); do
+  if [[ "$1" == --resume ]]; then session=$2; break; fi
+  shift
+done
 printf '{"type":"ready","supportedProtocolVersions":[2]}\\n'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\\([^"]*\\)".*/\\1/p')
   if [[ "$line" == *'"type":"get_state"'* ]]; then
-    printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"sess-detached-1","sessionFile":"%s/sess-detached-1.jsonl","isStreaming":false,"isSettled":true,"todoPhases":[],"queuedMessages":{"steering":[],"followUp":[],"liveSteered":0}}}\\n' "$id" ${JSON.stringify(dir)}
+    printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionFile":"%s/%s.jsonl","isStreaming":false,"isSettled":true,"todoPhases":[],"queuedMessages":{"steering":[],"followUp":[],"liveSteered":0}}}\\n' "$id" "$session" ${JSON.stringify(dir)} "$session"
   elif [[ "$line" == *'"type":"prompt"'* ]]; then
     printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"agentInvoked":true}}\\n' "$id"
     printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\\n' "$id"
@@ -1410,6 +1415,17 @@ done
       expect(spawns.length).toBe(2);
       expect(spawns[0]).not.toContain("--resume");
       expect(spawns[1]).toContain("--resume sess-detached-1");
+      expect(daemon.state.getSnapshot().sessionId).toBe("sess-detached-1");
+
+      const reset = await conn.request({ type: "sync_session", sessionId: "", cwd: dir });
+      expect(reset.ok).toBe(true);
+      expect(daemon.state.getSnapshot().sessionId).toBeUndefined();
+      const fresh = waitDone();
+      expect((await conn.request({ type: "submit", prompt: "new conversation", spawn: { cwd: dir } })).ok).toBe(true);
+      await fresh;
+      expect(daemon.state.getSnapshot()).toMatchObject({
+        sessionId: "sess-detached-3", sessionFile: join(dir, "sess-detached-3.jsonl"),
+      });
     } finally {
       conn.close();
       await daemon.shutdown("test_end");

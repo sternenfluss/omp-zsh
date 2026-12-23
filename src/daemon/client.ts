@@ -2538,7 +2538,6 @@ async function main(): Promise<number> {
   }
 
   if (subcmd === "sync-session") {
-    if (!(await pingDaemon(socketPath))) return 0;
     const conn = await DaemonConnection.connect(socketPath);
     try {
       const current = await conn.request({ type: "get_snapshot" });
