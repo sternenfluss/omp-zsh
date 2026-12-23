@@ -20,7 +20,7 @@ import {
 import { UiBroker } from "../src/daemon/ui-broker.ts";
 import { readLoopRecord, refreshBoulderFromPlan, savePlan, writeLoopRecord } from "../src/next/orch-state.ts";
 import { OmpZshDaemon } from "../src/daemon/server.ts";
-import { DaemonConnection, InlinePromptSession, formatStatusBarLine, parseMidTurnKey, resolveExecMode, targetFromSnapshot } from "../src/daemon/client.ts";
+import { DaemonConnection, InlinePromptSession, MidTurnKeyReader, formatStatusBarLine, parseMidTurnKey, resolveExecMode, targetFromSnapshot } from "../src/daemon/client.ts";
 import {
   chooseHudSplit,
   shouldAutocloseHud,
@@ -993,6 +993,30 @@ done
     expect(parseMidTurnKey("\x1b[115;5u")).toBeNull();
     expect(parseMidTurnKey("\x1b[I")).toBeNull();
     expect(parseMidTurnKey("\x1b[A")).toBeNull();
+  });
+
+  test("Alt-B detaches across arbitrary terminal read boundaries without acting on releases", () => {
+    const keys = new MidTurnKeyReader();
+    for (const sequence of ["\x1bb", "\x1bB", "\x1b[98;3u", "\x1b[98::98;3:1;98u", "\x1b[27;3;98~"]) {
+      for (let i = 1; i < sequence.length; i++) {
+        expect(keys.read("\x1b[I" + sequence.slice(0, i), 0)).toBeNull();
+        expect(keys.read(sequence.slice(i), 80)).toBe("detach");
+      }
+    }
+    for (const ch of "\x1b[98;3:3u") expect(keys.read(ch)).toBeNull();
+    expect(keys.read("\x1b[98;3:3u\x1b[27;3;")).toBeNull();
+    expect(keys.read("105~")).toBe("focus_hud");
+  });
+
+  test("a stale or suspended Meta prefix cannot steal the next key or swallow Ctrl-C", () => {
+    const keys = new MidTurnKeyReader();
+    keys.read("\x1b", 100);
+    expect(keys.read("b", 1100)).toBeNull();
+    keys.read("\x1b", 1200);
+    keys.reset();
+    expect(keys.read("b", 1201)).toBeNull();
+    keys.read("\x1b", 1300);
+    expect(keys.read("\x03", 1301)).toBe("interrupt");
   });
 
   test("working status shimmer moves left to right and respects static-state gates", () => {

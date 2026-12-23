@@ -321,8 +321,8 @@ export function parseMidTurnKey(chunk: string): MidTurnKeyAction | null {
     if (ch === "\x1b") {
       const rest = chunk.slice(i);
 
-      // CSI-u: ESC [ <codepoint>[:<shifted>[:<base>]] ; <modifier>[:<event>] u
-      const csiU = rest.match(/^\x1b\[(\d+)(?::(\d+))?(?::(\d+))?(?:;(\d+)(?::(\d+))?)?u/);
+      // Kitty can omit the shifted codepoint (::base) or include associated text.
+      const csiU = rest.match(/^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+)(?::(\d+))?)?(?:;[\d:]*)?u/);
       if (csiU) {
         const code = Number.parseInt(csiU[1], 10);
         const baseCode = csiU[3] ? Number.parseInt(csiU[3], 10) : code;
@@ -367,7 +367,8 @@ export function parseMidTurnKey(chunk: string): MidTurnKeyAction | null {
       // Legacy ESC + key (Alt-B / Alt-I)
       if (rest.length >= 2) {
         const next = rest[1];
-        i += 2;
+        // A second escape or interrupt starts a new event, not a Meta chord.
+        i += next === "\x1b" || next === "\x03" ? 1 : 2;
         if (next === "b" || next === "B") return "detach";
         if (next === "i" || next === "I") return "focus_hud";
         continue;
@@ -377,6 +378,29 @@ export function parseMidTurnKey(chunk: string): MidTurnKeyAction | null {
     i++;
   }
   return null;
+}
+
+// TTY data events are byte chunks, not key events. Retain only an unfinished
+// Meta or CSI prefix, briefly, so an old Escape cannot modify a later key.
+export class MidTurnKeyReader {
+  private prefix = "";
+  private expires = 0;
+
+  reset(): void {
+    this.prefix = "";
+  }
+
+  read(chunk: string, now = performance.now()): MidTurnKeyAction | null {
+    if (this.prefix && now < this.expires) chunk = this.prefix + chunk;
+    this.reset();
+    const esc = chunk.lastIndexOf("\x1b");
+    if (esc >= 0 && chunk.length - esc <= 64 && /^\x1b(?:\[[\d:;]*)?$/.test(chunk.slice(esc))) {
+      this.prefix = chunk.slice(esc);
+      this.expires = now + 250;
+      chunk = chunk.slice(0, esc);
+    }
+    return parseMidTurnKey(chunk);
+  }
 }
 
 function displayWidth(text: string): number {
@@ -992,7 +1016,9 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   let ttyFd: number | null = null;
   let ttyIn: (TtyReadStream | typeof process.stdin) | null = null;
   let ttyOwned = false;
+  const keys = new MidTurnKeyReader();
   const pauseTtyKeys = () => {
+    keys.reset();
     if (!ttyIn) return;
     ttyIn.off("data", onTtyKey);
     try {
@@ -1147,7 +1173,7 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
   };
   const onTtyKey = (chunk: Buffer) => {
     if (inUiModal || inlinePromptActive || detached) return;
-    const action = parseMidTurnKey(chunk.toString("utf8"));
+    const action = keys.read(chunk.toString("utf8"));
     if (action === "interrupt") {
       handleInterrupt();
       return;
