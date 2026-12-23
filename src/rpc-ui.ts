@@ -1,4 +1,6 @@
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -189,6 +191,8 @@ export interface RpcExtensionUIRequest {
   title?: string;
   message?: string;
   options?: string[];
+  approval?: boolean;
+  planFilePath?: string;
   optionDetails?: Array<{ description?: string }>;
   initialIndex?: number;
   selectionMarker?: "radio" | "checkbox";
@@ -336,10 +340,73 @@ function countRenderedRows(lines: string[], cols: number): number {
   return total;
 }
 
+const PLAN_APPROVE = "Approve and execute";
+const PLAN_REFINE = "Refine plan";
+const MAX_PLAN_BYTES = 1024 * 1024;
+
+// Never follow a substituted symlink, block on a FIFO, or approve a truncated preview.
+function readReviewPlan(path: string): string | undefined {
+  if (!isAbsolute(path)) return;
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_PLAN_BYTES) return;
+      const bytes = Buffer.allocUnsafe(stat.size + 1);
+      if (readSync(fd, bytes, 0, bytes.length, 0) !== stat.size) return;
+      // Keep even the BOM for exact comparison when OMP is about to re-read this file.
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, stat.size));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+// Escape controls visibly: treating the document as terminal history could erase plan text.
+function reviewText(text: string, multiline = false): string {
+  return text.replace(/\r\n|[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, (ch) => {
+    if (multiline && ch.endsWith("\n")) return "\n  │ ";
+    if (multiline && ch === "\t") return "    ";
+    return ch === "\r\n" ? "\\r\\n" : `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+}
+
+function promptPlanReview(
+  req: RpcExtensionUIRequest,
+  tty: TtyChannel,
+  signal?: AbortSignal,
+): Promise<RpcExtensionUIResponse> | RpcExtensionUIResponse {
+  const cancelled = { type: "extension_ui_response", id: req.id, cancelled: true } as const;
+  if (signal?.aborted) return cancelled;
+  const path = typeof req.planFilePath === "string" ? req.planFilePath : "";
+  tty.output.write(`${YELLOW}${BOLD}◆ Plan review${RESET}  ${reviewText(path)}\n`);
+  if (req.options?.length !== 2 || req.options[0] !== PLAN_APPROVE || req.options[1] !== PLAN_REFINE) {
+    tty.output.write(`${RED}  Unrecognized plan choices. Cancelled.${RESET}\n`);
+    return cancelled;
+  }
+  const content = readReviewPlan(path);
+  if (!content || !/\S/.test(content)) {
+    tty.output.write(`${RED}  Cannot review plan. Expected a non-empty, regular UTF-8 file up to 1 MiB. Cancelled.${RESET}\n`);
+    return cancelled;
+  }
+
+  // OMP's title contains only a preview. Leave the full document in scrollback
+  // and redraw just the question and choices as the selection moves.
+  tty.output.write(`  │ ${reviewText(content, true)}\n`);
+  const question = req.title?.split("\n", 1)[0] || "Approve this plan and start implementation?";
+  return promptSelect({
+    type: req.type, id: req.id, method: req.method, timeout: req.timeout,
+    title: reviewText(question), options: req.options, initialIndex: 1,
+  }, tty, signal, { path, content });
+}
+
 async function promptSelect(
   req: RpcExtensionUIRequest,
   tty: TtyChannel,
   signal?: AbortSignal,
+  plan?: { path: string; content: string },
 ): Promise<RpcExtensionUIResponse> {
   const options = Array.isArray(req.options) ? req.options : [];
   if (options.length === 0) {
@@ -456,6 +523,13 @@ async function promptSelect(
 
   const confirmChoice = (idx: number) => {
     const value = options[idx];
+    if (plan && value === PLAN_APPROVE && readReviewPlan(plan.path) !== plan.content) {
+      done(
+        { type: "extension_ui_response", id: req.id, cancelled: true },
+        `${RED}  Plan changed or unavailable. Cancelled; request a fresh review.${RESET}`,
+      );
+      return;
+    }
     const isDeny = /^deny\b/i.test(value);
     const badge = isDeny ? `${RED}✗${RESET}` : `${GREEN}✓${RESET}`;
     done(
@@ -479,7 +553,7 @@ async function promptSelect(
         done({ type: "extension_ui_response", id: req.id, cancelled: true }, `${DIM}  ✗ Cancelled${RESET}`);
         return;
       }
-      const n = Number.parseInt(ans, 10);
+      const n = plan && !/^[12]$/.test(ans) ? NaN : Number.parseInt(ans, 10);
       if (Number.isInteger(n) && n >= 1 && n <= options.length) {
         confirmChoice(n - 1);
         return;
@@ -493,6 +567,12 @@ async function promptSelect(
       return;
     }
 
+    // Don't mistake a pasted command or digits inside an unrelated terminal
+    // escape sequence for an explicit plan approval shortcut.
+    if (plan && !/^(?:[jkJK]|\x1b(?:\[|O)[AB])*[12]?(?:\r\n?|\n)?$/.test(s)) {
+      onAbort();
+      return;
+    }
     for (let i = 0; i < s.length; i++) {
       const ch = s[i];
       if (escBuf) {
@@ -855,6 +935,10 @@ export async function handleExtensionUiRequest(
 
   try {
     if (req.method === "select") {
+      if (req.approval === true && (req.planFilePath !== undefined ||
+          (req.options?.[0] === PLAN_APPROVE && req.options[1] === PLAN_REFINE))) {
+        return await promptPlanReview(req, ownedTty, opts.signal);
+      }
       return await promptSelect(req, ownedTty, opts.signal);
     }
     if (req.method === "confirm") {

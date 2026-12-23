@@ -161,6 +161,19 @@ Foreground and background commands use the same grammar. Press Tab on an option 
 :plan execute parser --worktree --bg
 ```
 
+### Planning
+
+Choose who should implement the plan:
+
+- **OMP:** `:plan native on` starts native mode in the resident session. `:plan native <task>` enters it and sends a task. Use `:plan native status` for the live state and `:plan native off` to leave without implementing. `: /plan on`, `: /plan off` and `: /plan <task>` also work. This needs an OMP build that advertises native planning (including 19.8.11) and a daemon; `OMP_ZSH_DAEMON=0` disables it. Reopening a session doesn't restore native mode.
+- **Boulder:** `:plan deep <topic>` drafts a checklist, audits gaps and reviews the contract. `--fast` skips the gap audit; `--no-review` saves without review. Inspect it with `:plan show`, edit with `:plan edit`, and start implementation separately with `:plan execute`.
+
+When OMP proposes a plan, the terminal shows the file and its contents. **1** approves and starts implementation in OMP. **2** or Enter selects **Refine plan**. **q** or Esc dismisses the request. Refinement and dismissal keep planning active: send feedback using `: <feedback>`. An unreadable or changed proposal cannot be approved from a stale preview. For a detached request, use `:approve` or `:watch`.
+
+`:plan save <slug>` imports the newest session proposal (`local://<slug>-plan.md` or `local://PLAN.md`) into `.omp-zsh/plans/<slug>.md`, or uses the latest assistant reply if there's no native plan. The workspace keeps the status and revision; OMP gets Markdown without plugin metadata. If OMP changes the linked proposal, `:plan show` displays it and `:plan save` reimports it. If both copies changed, use a different slug to keep both.
+
+Only a passing `:plan review` or deep review marks a plan `reviewed`. A failed, cancelled or exhausted deep review leaves the last draft for inspection. `:plan approve` explicitly approves the saved revision without starting work. Boulder requires a successful review or explicit approval before executing a new checklist. After an edit, or for an older plan with no revision recorded, review or approve again.
+
 ### Live-work controls (M2.1.3)
 
 The daemon rejects controls made from an outdated session, turn or workflow snapshot. A prompt, queue edit, abort, goal operation, TUI lease transition, handoff, worker-result injection and workflow stop can only affect the target that the client observed. Work starts reserve the session during process startup, so two tabs cannot both launch from an idle status.
@@ -186,8 +199,8 @@ The daemon rejects controls made from an outdated session, turn or workflow snap
 | `:jobs [kill <id\|all>]` | Live view of daemon turns, orchestration loops, boulder plans, subagents, `:tan` workers, and `omp ps` services |
 | `:ops [subagents\|loops\|tan\|services]` | Unified 4-tab `fzf` Operations Center (`Ctrl-G` cycles tabs, `Ctrl-T` steer, `Ctrl-I` inject, `Ctrl-X` cancel/stop) |
 | `:ulw <task>` *(alias `:ultrawork`)* | Ultrawork mode: end-to-end execution directive, `high` effort bump, active boulder/notepad context, and `@path#start-end` line-range expansion |
-| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review loop) persisting `.omp-zsh/plans/<slug>.md`, syncing session `local://plan.md`, and registering `.omp-zsh/boulder.json` |
-| `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` lifecycle (`$VISUAL`/`$EDITOR` round-trip, checkbox normalization, Momus contract review) |
+| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review loop) persisting `.omp-zsh/plans/<slug>.md`, syncing session `local://PLAN.md`, and registering `.omp-zsh/boulder.json` |
+| `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://PLAN.md` & `.omp-zsh/plans/*.md` lifecycle (`$VISUAL`/`$EDITOR` round-trip, checkbox normalization, Momus contract review) |
 | `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks one by one with wisdom notepads (`.omp-zsh/notepads/<slug>/`), independent verification gates before flipping `- [ ]` → `- [x]`, and audit receipts in `.omp-zsh/ledger.jsonl` |
 | `:goal --bg [--budget 50k] <objective>` | Run a native goal in the background. Use `:goal --bg status` to inspect it and `:watch` to follow it. `:goal --bg pause` stops further turns, not work already in flight. Continue a paused goal with `:goal --bg resume`. The daemon keeps ownership while paused and checks the current session before pause, resume or drop. |
 | `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (also reachable via `:goal --loop ...`) |
@@ -270,7 +283,7 @@ flowchart LR
 | `src/hud/render.ts` | Pure ANSI frame builder (`renderHudLines`, `buildHudScreenBuffer`) for header, approval alert banner, phase-grouped walking-viewport todos with subagent glow (`⚡`), queue chips, subagent list, `/btw` preview, split stream tail, and pinned bottom mini-composer |
 | `src/hud/hud.ts` | Interactive alternate-screen terminal HUD connecting to `omp-zshd` over Unix socket with debounced redraw, `SIGWINCH` resize handling, raw-mode composer + shortcuts, in-pane approval modal (`Ctrl-A`), and autoclose grace timer |
 | `src/next/scrollback.ts` | Tier 2 pull-based terminal scrollback capture (`tmux`, `zellij`, `kitty`, `wezterm`, macOS `iTerm2`), alt-screen/ANSI/CR stripping, in-place secret scrubbing, line/byte tail capping, and `sanitize-pipe` CLI for `cmd 2>&1 \| : <prompt>` fallback |
-| `src/next/orch-state.ts` | Repo-scoped `.omp-zsh/` state store: plans with frontmatter & column-zero checkboxes, `local://plan.md` two-way sync, `boulder.json`, `notepads/<slug>/*.md`, `loops/*.json`, `ledger.jsonl`, and atomic `stop.flag` kill switch |
+| `src/next/orch-state.ts` | Repo-scoped `.omp-zsh/` state store: plans with frontmatter & column-zero checkboxes, `local://PLAN.md` two-way sync, `boulder.json`, `notepads/<slug>/*.md`, `loops/*.json`, `ledger.jsonl`, and atomic `stop.flag` kill switch |
 | `src/next/workflow-options.ts` | Shared workflow argument grammar, option completion and objective selection |
 | `src/next/intent-review.ts`, `src/next/intent-editor.zsh`, `src/next/intent-preview.ts` | Draft review, pre-submit guard and optional editor rendering |
 | `src/next/magic-keywords.ts`, `src/next/prepare-turn.ts`, `src/next/intent-gate.ts` | Native candidate detection, agent flags, plugin modifiers and bounded `@path#start-end` expansion |

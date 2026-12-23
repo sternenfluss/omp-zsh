@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-export type PlanStatus = "draft" | "review" | "approved" | "executing" | "completed" | "abandoned";
+export type PlanStatus = "draft" | "saved" | "reviewed" | "approved" | "executing" | "completed" | "abandoned";
 export type BoulderStatus = "idle" | "planning" | "executing" | "verifying" | "paused" | "completed" | "stopped";
 export type NotepadKind = "learnings" | "decisions" | "issues" | "verification" | "problems";
 export type LoopKind = "ralph" | "goal" | "ulw-execute" | "autoresearch";
@@ -45,6 +45,7 @@ export interface BoulderState {
   version: 1;
   activePlan: string;
   planPath: string;
+  localPlan?: { path: string; revision: string };
   status: BoulderStatus;
   sessionIds: string[];
   worktreePath?: string;
@@ -78,7 +79,7 @@ export interface OrchLoopRecord {
 
 export interface LedgerEntry {
   ts: string;
-  kind: "plan_review" | "checkbox_done" | "verify_gate" | "loop_iter" | "loop_end" | "stop" | "plan_saved";
+  kind: "plan_review" | "plan_approved" | "checkbox_done" | "verify_gate" | "loop_iter" | "loop_end" | "stop" | "plan_saved";
   slug?: string;
   loopId?: string;
   taskIndex?: number;
@@ -99,7 +100,8 @@ export const NOTEPAD_KINDS: readonly NotepadKind[] = [
 
 const VALID_PLAN_STATUSES = new Set<PlanStatus>([
   "draft",
-  "review",
+  "saved",
+  "reviewed",
   "approved",
   "executing",
   "completed",
@@ -225,6 +227,25 @@ function serializeFrontmatter(fm: Record<string, string>): string {
   return lines.join("\n");
 }
 
+// A decision belongs to the exact checklist the user or reviewer saw. An
+// external editor can bypass :plan edit, so check it again on every read.
+const decisionStates = new Set(["approved", "reviewed", "executing", "completed"]);
+
+function decisionRevision(status: string, body: string): string {
+  return Bun.hash(`${status}\n${body}`).toString(16);
+}
+
+function serializePlan(fm: Record<string, string>, body: string): string {
+  const clean = body.replace(/^\n+/, "").replace(/\r\n/g, "\n");
+  const text = clean.endsWith("\n") ? clean : `${clean}\n`;
+  if (decisionStates.has(fm.status!)) {
+    fm.revision = decisionRevision(fm.status!, text);
+  } else {
+    delete fm.revision;
+  }
+  return serializeFrontmatter(fm) + text;
+}
+
 export function parsePlanMarkdown(raw: string, slug: string, filePath: string): ParsedPlan {
   const normalized = raw.replace(/\r\n/g, "\n");
   const { frontmatter, body } = parseFrontmatter(normalized);
@@ -257,11 +278,15 @@ export function parsePlanMarkdown(raw: string, slug: string, filePath: string): 
   }
 
   const rawStatus = (frontmatter.status || "draft").toLowerCase() as PlanStatus;
-  const status: PlanStatus = VALID_PLAN_STATUSES.has(rawStatus) ? rawStatus : "draft";
+  let status: PlanStatus = VALID_PLAN_STATUSES.has(rawStatus) ? rawStatus : "draft";
+  if (decisionStates.has(status) &&
+      frontmatter.revision !== decisionRevision(status, body)) {
+    status = "saved";
+  }
   const doneCount = checkboxes.filter((c) => c.checked).length;
 
   return {
-    slug: frontmatter.slug || slug,
+    slug,
     path: filePath,
     topic,
     status,
@@ -292,8 +317,7 @@ export function renderPlanMarkdown(opts: {
     updatedAt: now,
     ...(opts.extraMeta || {}),
   };
-  const cleanBody = strippedBody.replace(/^\n+/, "");
-  return `${serializeFrontmatter(fm)}${cleanBody.endsWith("\n") ? cleanBody : `${cleanBody}\n`}`;
+  return serializePlan(fm, strippedBody);
 }
 
 export function updatePlanStatus(raw: string, status: PlanStatus): string {
@@ -303,8 +327,7 @@ export function updatePlanStatus(raw: string, status: PlanStatus): string {
     status,
     updatedAt: new Date().toISOString(),
   };
-  const cleanBody = body.replace(/^\n+/, "");
-  return `${serializeFrontmatter(fm)}${cleanBody.endsWith("\n") ? cleanBody : `${cleanBody}\n`}`;
+  return serializePlan(fm, body);
 }
 
 export function markPlanCheckbox(
@@ -423,32 +446,53 @@ export function listPlans(cwd: string): ParsedPlan[] {
 }
 
 /**
- * Resolves the native OMP `local://plan.md` artifact path for an active session.
+ * OMP starts with local://PLAN.md but a proposal keeps its own <slug>-plan.md
+ * filename. Without an explicit proposal, OMP scans plan files newest first.
  */
 export function resolveSessionPlanPath(sessionFile?: string): string | null {
-  if (!sessionFile || !sessionFile.endsWith(".jsonl")) return null;
-  return join(sessionFile.slice(0, -".jsonl".length), "plan.md");
+  if (!sessionFile || !/\.jsonl$/i.test(sessionFile)) return null;
+  const dir = join(sessionFile.slice(0, -".jsonl".length), "local");
+  const fallback = join(dir, "PLAN.md");
+  if (!existsSync(dir)) return fallback;
+  let latest = fallback;
+  let newest = -1;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^(?:[a-z0-9_-]+-)?plan\.md$/i.test(entry.name)) continue;
+    const path = join(dir, entry.name);
+    const modified = statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+    if (modified !== undefined && modified > newest) {
+      latest = path;
+      newest = modified;
+    }
+  }
+  return latest;
+}
+
+function publishPlanBody(localPath: string, body: string): string {
+  // OMP reads this as instructions. Keep status and review metadata in the workspace.
+  if (!existsSync(localPath) || readFileSync(localPath, "utf8") !== body) writeFileAtomic(localPath, body);
+  return localPath;
 }
 
 export function syncPlanWithLocalArtifact(
-  planPath: string,
+  plan: ParsedPlan | string,
   sessionFile?: string,
   direction: "to-local" | "from-local" = "to-local",
 ): string | null {
   const localPath = resolveSessionPlanPath(sessionFile);
   if (!localPath) return null;
-  try {
-    if (direction === "to-local") {
-      if (!existsSync(planPath)) return null;
-      writeFileAtomic(localPath, readFileSync(planPath, "utf8"));
-      return localPath;
-    }
-    if (!existsSync(localPath)) return null;
-    writeFileAtomic(planPath, readFileSync(localPath, "utf8"));
-    return planPath;
-  } catch {
-    return null;
+  const path = typeof plan === "string" ? plan : plan.path;
+  if (direction === "to-local") {
+    if (typeof plan === "string" && !existsSync(path)) return null;
+    const body = typeof plan === "string" ? parseFrontmatter(readFileSync(path, "utf8")).body : plan.body;
+    return publishPlanBody(localPath, body);
   }
+  if (!existsSync(localPath)) return null;
+  const body = parseFrontmatter(readFileSync(localPath, "utf8")).body;
+  if (!body.trim()) return null;
+  const meta = existsSync(path) ? parseFrontmatter(readFileSync(path, "utf8")).frontmatter : {};
+  writeFileAtomic(path, serializePlan({ ...meta, status: "saved", updatedAt: new Date().toISOString() }, normalizeTasksToCheckboxes(body)));
+  return path;
 }
 
 export function readBoulderState(cwd: string = process.cwd()): BoulderState | null {
@@ -461,6 +505,7 @@ export function readBoulderState(cwd: string = process.cwd()): BoulderState | nu
       version: 1,
       activePlan: raw.activePlan,
       planPath: typeof raw.planPath === "string" ? raw.planPath : getPlanPath(cwd, raw.activePlan),
+      localPlan: raw.localPlan,
       status: (raw.status as BoulderStatus) || "idle",
       sessionIds: Array.isArray(raw.sessionIds) ? raw.sessionIds.filter((s): s is string => typeof s === "string") : [],
       worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
@@ -495,12 +540,45 @@ export function clearBoulderState(cwd: string): boolean {
   return true;
 }
 
+/** A native edit must never be replaced by execution of a stale managed copy. */
+export function localPlanChanged(plan: ParsedPlan, sessionFile?: string): boolean {
+  if (!sessionFile) return false;
+  const state = readBoulderState(dirname(plan.path));
+  if (state?.activePlan !== plan.slug || !state.localPlan) return false;
+  const path = resolveSessionPlanPath(sessionFile);
+  if (!path || dirname(state.localPlan.path) !== dirname(path) || !existsSync(path)) return false;
+  if (path !== state.localPlan.path) return true;
+  const native = readFileSync(path, "utf8");
+  return native !== plan.body && state.localPlan.revision !== Bun.hash(native).toString(16);
+}
+
+export function planExecutionError(plan: ParsedPlan, sessionFile?: string): string | undefined {
+  if (localPlanChanged(plan, sessionFile)) return "Native plan changed. Import it with :plan save before executing.";
+  if (!plan.totalCount) return `Plan '${plan.slug}' has no checklist tasks.`;
+  if (!decisionStates.has(plan.status)) {
+    return `Plan '${plan.slug}' is ${plan.status}. Run :plan review ${plan.slug} or :plan approve ${plan.slug} before execution.`;
+  }
+}
+
 export function refreshBoulderFromPlan(
   cwd: string,
   plan: ParsedPlan,
   patch: Partial<BoulderState> = {},
+  sessionFile?: string,
+  importing = false,
 ): BoulderState {
   const existing = readBoulderState(cwd);
+  let localPlan = existing?.activePlan === plan.slug ? existing.localPlan : undefined;
+  let localPath = resolveSessionPlanPath(sessionFile);
+  if (localPath) {
+    // Import binds a managed slug to the proposal the user selected. Starting
+    // another checklist must not repurpose a previous proposal's permanent URL.
+    if (!importing && existsSync(localPath) && localPlan?.path !== localPath) {
+      localPath = join(dirname(localPath), `${slugifyPlanName(plan.slug)}-plan.md`);
+    }
+    publishPlanBody(localPath, plan.body);
+    localPlan = { path: localPath, revision: Bun.hash(plan.body).toString(16) };
+  }
   const nextUnchecked = plan.checkboxes.find((c) => !c.checked);
   const sessionIds = new Set<string>(existing?.activePlan === plan.slug ? existing.sessionIds : []);
   for (const sid of patch.sessionIds || []) {
@@ -520,6 +598,7 @@ export function refreshBoulderFromPlan(
     version: 1,
     activePlan: plan.slug,
     planPath: plan.path,
+    localPlan,
     status: derivedStatus,
     sessionIds: [...sessionIds],
     worktreePath: patch.worktreePath ?? (existing?.activePlan === plan.slug ? existing.worktreePath : undefined),

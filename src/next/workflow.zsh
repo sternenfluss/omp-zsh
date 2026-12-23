@@ -33,8 +33,13 @@ _omp_zsh_workflow() {
 
   case "$route" in
     ulw-plan|show|edit|list|save|approve|review)
-      bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" "$route" \
-        --cwd "$PWD" --session "${OMP_ZSH_SESSION_ID:-}" --session-file "${OMP_ZSH_SESSION_FILE:-}" "${words[@]}"
+      local -a plan_cmd=(bun "${_OMP_ZSH_DIR}/src/next/plan-workflow.ts" "$route"
+        --cwd "$PWD" --session "${OMP_ZSH_SESSION_ID:-}" --session-file "${OMP_ZSH_SESSION_FILE:-}" "${words[@]}")
+      if [[ "$route" == ulw-plan && -n "$OMP_ZSH_SESSION_ID" ]]; then
+        _omp_zsh_daemon_with_lease_released "${plan_cmd[@]}"
+      else
+        "${plan_cmd[@]}"
+      fi
       return $?
       ;;
     verify)

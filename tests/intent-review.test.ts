@@ -44,6 +44,9 @@ test("editor projects only objectives, preserves quoted flag values and ZLE's Un
   for (const cmd of [":run echo orchestrate", ":!echo ultrathink", "::diff chillax", "print orchestrate", ": /skill:orchestrate"]) {
     expect(inspectDraft(cmd, [], ctx).spans).toEqual([]);
   }
+  const native = inspectDraft(":plan native on", [{ raw: "native", value: "native" }, { raw: "on", value: "on" }], ctx);
+  expect(native.hint).toContain("Native OMP planning");
+  expect(native.hint).not.toContain("read-only plan");
   const alias = inspectDraft(":orchestrate fix", [], ctx);
   expect(alias.action).toBe("send");
   expect(alias.spans).toContainEqual({ from: 1, to: 12, tone: "orchestrate" });
@@ -89,6 +92,16 @@ test("shimmer sweeps one palette color while gradient sweeps hues in intent dire
   const mixed = inspectDraft(":ulw please orchestrate it", [], ctx);
   expect(paintDraft(mixed, "gradient", 2, true).moving).toBe(false);
   expect(paintDraft(mixed, "gradient", 2, true, true).moving).toBe(true);
+});
+
+test("disabled resident planning cannot fall back to a one-shot prompt", () => {
+  const { zsh } = fixture();
+  for (const command of [":plan native on", ": /plan on"]) {
+    const disabled = zsh(`_omp_zsh_dispatch '${command}'`);
+    expect(disabled.status).toBe(1);
+    expect(disabled.error).toContain("resident daemon");
+    expect(disabled.args).toEqual([]);
+  }
 });
 
 test("a custom or disabled agent reserves its alias; one-turn actor outranks the sticky one", () => {

@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,8 +13,13 @@ import {
   type TtyChannel,
 } from "../src/rpc-ui.ts";
 
-function createMockTty(): { tty: TtyChannel; feed: (s: string) => void; getOutput: () => string } {
-  const input = new PassThrough();
+function createMockTty(raw = false) {
+  const input: TtyChannel["input"] & PassThrough = new PassThrough();
+  let rawMode = false;
+  if (raw) {
+    input.isTTY = true;
+    input.setRawMode = (mode) => { rawMode = mode; };
+  }
   const output = new PassThrough();
   let outBuf = "";
   output.on("data", (chunk: Buffer) => {
@@ -31,6 +36,7 @@ function createMockTty(): { tty: TtyChannel; feed: (s: string) => void; getOutpu
     },
     feed: (s: string) => input.write(s),
     getOutput: () => outBuf,
+    isRaw: () => rawMode,
   };
 }
 
@@ -102,6 +108,108 @@ describe("extractPromptImages", () => {
   });
 });
 
+describe("native plan review", () => {
+  let dir: string;
+  let path: string;
+  let req: RpcExtensionUIRequest;
+  const cancelled = { type: "extension_ui_response", id: "proposal", cancelled: true };
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omp-plan-review-"));
+    path = join(dir, "PLAN.md");
+    writeFileSync(path, "# Proposed steps\nCheck results\n");
+    req = {
+      type: "extension_ui_request", id: "proposal", method: "select", approval: true,
+      planFilePath: path, title: 'Approve plan "Build" and start implementation?\n\npreview only',
+      options: ["Approve and execute", "Refine plan"], initialIndex: 0,
+    };
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("shows the full local plan once, escapes terminal controls, and approves only an explicit selection", async () => {
+    const unsafePath = join(dir, "\x1b[2JPLAN.md");
+    writeFileSync(unsafePath, "step\r\n".repeat(30) + "final step\r\x1b]52;c;unsafe\x07\x9b2J\u202e");
+    const m = createMockTty(true);
+    const result = handleExtensionUiRequest({
+      ...req, planFilePath: unsafePath, title: `\x1b[31m${req.title}`,
+    }, { tty: m.tty });
+    expect(m.isRaw()).toBe(true);
+    expect(m.getOutput()).toContain(dir);
+    expect(m.getOutput()).toContain("PLAN.md");
+    expect(m.getOutput()).toContain("final step");
+    expect(m.getOutput()).not.toContain("preview only");
+    expect(m.getOutput()).not.toMatch(/\x1b\[2J|\x1b\[31m|\x1b\]|[\x07\x9b\r\u202e]/);
+    m.feed("\x1b[A\r");
+    expect(await result).toEqual({ type: "extension_ui_response", id: "proposal", value: "Approve and execute" });
+    expect(m.getOutput().match(/final step/g)).toHaveLength(1);
+    expect(m.isRaw()).toBe(false);
+  });
+
+  test("Enter defaults to refine even with initialIndex 0; shortcuts and dismissal work in both input modes", async () => {
+    for (const raw of [true, false]) {
+      for (const [key, value] of [["", "Refine plan"], ["1", "Approve and execute"], ["2", "Refine plan"]]) {
+        const m = createMockTty(raw);
+        const result = handleExtensionUiRequest(req, { tty: m.tty });
+        expect(m.getOutput()).toContain(path);
+        m.feed(raw ? key || "\r" : `${key}\n`);
+        expect(await result).toEqual({ type: "extension_ui_response", id: "proposal", value });
+      }
+      for (const key of raw ? ["\x1b", "\x03", "q", "\x1b[11~", "echo 1\r"] : ["c\n", "1xyz\n"]) {
+        const m = createMockTty(raw);
+        const result = handleExtensionUiRequest(req, { tty: m.tty });
+        m.feed(key);
+        expect(await result).toEqual(cancelled);
+      }
+    }
+  });
+
+  test("an edit of the same size or a deletion between display and approval cancels", async () => {
+    for (const remove of [false, true]) {
+      const m = createMockTty(true);
+      const result = handleExtensionUiRequest(req, { tty: m.tty });
+      if (remove) rmSync(path);
+      else writeFileSync(path, "# Proposed steps\nErase results\n");
+      m.feed("1");
+      expect(await result).toEqual(cancelled);
+      expect(m.getOutput()).toContain("Plan changed or unavailable");
+    }
+  });
+
+  test("unreviewable artifacts and malformed requests cannot be approved based on the preview", async () => {
+    const link = join(dir, "link.md");
+    symlinkSync(path, link);
+    for (const planFilePath of [undefined, "PLAN.md", join(dir, "missing"), dir, link]) {
+      expect(await handleExtensionUiRequest({ ...req, planFilePath }, { tty: createMockTty().tty })).toEqual(cancelled);
+    }
+    expect(await handleExtensionUiRequest({ ...req, options: ["Approve and execute"] }, { tty: createMockTty().tty })).toEqual(cancelled);
+    for (const content of [" \n", Buffer.from([0xff])]) {
+      writeFileSync(path, content);
+      expect(await handleExtensionUiRequest(req, { tty: createMockTty().tty })).toEqual(cancelled);
+    }
+    truncateSync(path, 1024 * 1024 + 1);
+    expect(await handleExtensionUiRequest(req, { tty: createMockTty().tty })).toEqual(cancelled);
+  });
+
+  test("no TTY, server cancellation and timeout fail closed and release raw input", async () => {
+    expect(await handleExtensionUiRequest(req, { tty: null })).toEqual(cancelled);
+    const ac = new AbortController();
+    const m = createMockTty(true);
+    const pending = handleExtensionUiRequest(req, { tty: m.tty, signal: ac.signal });
+    ac.abort();
+    m.feed("1");
+    expect(await pending).toEqual(cancelled);
+    expect(m.isRaw()).toBe(false);
+    const aborted = createMockTty();
+    expect(await handleExtensionUiRequest(req, { tty: aborted.tty, signal: ac.signal })).toEqual(cancelled);
+    expect(aborted.getOutput()).toBe("");
+    const timed = createMockTty(true);
+    expect(await handleExtensionUiRequest({ ...req, timeout: 20 }, { tty: timed.tty })).toEqual({
+      ...cancelled, timedOut: true,
+    });
+    expect(timed.isRaw()).toBe(false);
+  });
+});
+
 describe("handleExtensionUiRequest", () => {
   test("select handles approval choice, default initialIndex, cancel, timeout, AbortSignal, and non-TTY fail-closed", async () => {
     const baseReq: RpcExtensionUIRequest = {
@@ -109,6 +217,7 @@ describe("handleExtensionUiRequest", () => {
       id: "ui_1",
       method: "select",
       title: "Allow tool: bash",
+      approval: true,
       message: "rm -rf ./dist",
       options: ["Approve", "Approve bash for this session", "Deny"],
       initialIndex: 0,

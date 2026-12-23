@@ -73,8 +73,8 @@ afterEach(() => {
   }
 });
 
-describe("orch-state: plans, boulder, notepads, ledger, local://plan.md & kill-switch", () => {
-  test("parses checkboxes outside fences, marks checkboxes, and syncs local://plan.md", () => {
+describe("orch-state: plans, boulder, notepads, ledger, local://PLAN.md & kill-switch", () => {
+  test("parses checkboxes outside fences, marks checkboxes, and syncs local://PLAN.md", () => {
     const dir = makeTempDir();
     const sessionFile = join(dir, "2026-12-03_sess-abc.jsonl");
     writeFileSync(sessionFile, '{"type":"session","id":"sess-abc"}\n', "utf8");
@@ -110,9 +110,10 @@ describe("orch-state: plans, boulder, notepads, ledger, local://plan.md & kill-s
     expect(reread.raw).toContain("- [ ] 0. Not a real task inside code fence");
 
     const localPath = syncPlanWithLocalArtifact(reread.path, sessionFile, "to-local");
-    expect(localPath).toBe(resolveSessionPlanPath(sessionFile));
+    expect(localPath).toBe(join(dir, "2026-12-03_sess-abc", "local", "PLAN.md"));
     expect(existsSync(localPath!)).toBe(true);
     expect(readFileSync(localPath!, "utf8")).toContain("- [x] 1. Add token validator");
+    expect(readFileSync(localPath!, "utf8")).not.toContain("status: approved");
 
     const boulder = refreshBoulderFromPlan(dir, reread, { status: "executing", sessionIds: ["sess-abc"] });
     expect(boulder.activePlan).toBe("auth-migration");
@@ -353,7 +354,7 @@ describe("verify-gate: verdict parser, deterministic fail-fast, and reviewer tri
 });
 
 describe("plan-workflow: multi-stage Prometheus -> Metis -> Momus pipeline & session artifact bridge", () => {
-  test("drafts, refines, loops on Momus REVISE -> APPROVE, and syncs local://plan.md + boulder.json", async () => {
+  test("drafts, refines, loops on Momus REVISE -> APPROVE, and syncs local://PLAN.md + boulder.json", async () => {
     const dir = makeTempDir();
     const sessionFile = join(dir, "2026-12-03_sess-plan.jsonl");
     writeFileSync(
@@ -425,12 +426,122 @@ describe("plan-workflow: multi-stage Prometheus -> Metis -> Momus pipeline & ses
     expect(res.ok).toBe(true);
     expect(res.reviewVerdict).toBe("APPROVE");
     expect(res.reviewRounds).toBe(2);
-    expect(res.plan?.status).toBe("approved");
+    expect(res.plan?.status).toBe("reviewed");
     expect(res.plan?.totalCount).toBe(2);
-    expect(res.localArtifactPath).toBe(resolveSessionPlanPath(sessionFile));
+    expect(res.localArtifactPath).toBe(join(dir, "2026-12-03_sess-plan", "local", "PLAN.md"));
     expect(existsSync(res.localArtifactPath!)).toBe(true);
     expect(readBoulderState(dir)?.activePlan).toBe("caching-layer");
     expect(resolveActivePlanTarget(dir, undefined, sessionFile).source).toBe("boulder");
+  });
+
+  test("native import, explicit approval, edit and reverse sync preserve ownership of each revision", async () => {
+    const dir = makeTempDir();
+    const sessionFile = join(dir, "s.jsonl");
+    writeFileSync(sessionFile, '{"type":"session","id":"s"}\n');
+    const native = join(dir, "s/local/PLAN.md");
+    mkdirSync(join(dir, "s/local"), { recursive: true });
+    writeFileSync(native, "# Proposal\n1. First task\n");
+    const editor = join(dir, "editor");
+    writeFileSync(editor, '#!/bin/sh\necho "- [ ] 2. Edit locally" >> "$1"\n', { mode: 0o755 });
+    const cli = (action: string, ...rest: string[]) => Bun.spawnSync([
+      process.execPath, join(REPO_ROOT, "src/next/plan-workflow.ts"), action,
+      "--cwd", dir, "--session", "s", "--session-file", sessionFile, ...rest,
+    ], { cwd: dir, env: { ...process.env, VISUAL: editor }, stdout: "pipe", stderr: "pipe" });
+    expect(cli("save", "demo").exitCode).toBe(0);
+    expect(readPlan(dir, "demo")).toMatchObject({ status: "saved", totalCount: 1 });
+    expect(readLedgerEntries(dir, 1)[0]?.verdict).toBeUndefined();
+    expect(cli("approve").exitCode).toBe(0);
+    const approved = readPlan(dir, "demo")!;
+    expect(approved.status).toBe("approved");
+    expect(readFileSync(native, "utf8")).toBe("# Proposal\n- [ ] 1. First task\n");
+    expect(cli("edit").exitCode).toBe(0);
+    expect(readPlan(dir, "demo")).toMatchObject({ status: "saved", totalCount: 2 });
+    expect(readFileSync(native, "utf8")).toContain("2. Edit locally");
+    expect(cli("approve").exitCode).toBe(0);
+    writeFileSync(native, "# Revised\n- [ ] 1. A different task\n");
+    expect(cli("show").stdout.toString()).toContain("A different task");
+    expect(cli("show", "demo").stdout.toString()).not.toContain("[approved]");
+    const stale = await runBoulderExecute({ cwd: dir, sessionFile, streamOutput: false });
+    expect(stale.error).toContain("Native plan changed");
+    expect(cli("approve", "demo").exitCode).toBe(1);
+    expect(cli("save").exitCode).toBe(0);
+    expect(readPlan(dir, "demo")).toMatchObject({ status: "saved", body: "# Revised\n- [ ] 1. A different task\n" });
+    expect(cli("approve", "demo").exitCode).toBe(0);
+    writeFileSync(approved.path, readFileSync(approved.path, "utf8") + "external edit\n");
+    expect(readPlan(dir, "demo")?.status).toBe("saved");
+    expect(cli("save").exitCode).toBe(1);
+    expect(readFileSync(approved.path, "utf8")).toContain("external edit");
+    writeFileSync(native, "1. Another revision\n");
+    syncPlanWithLocalArtifact(approved.path, sessionFile, "from-local");
+    expect(readPlan(dir, "demo")).toMatchObject({ status: "saved", body: "- [ ] 1. Another revision\n" });
+  });
+
+  test("named native proposals survive a second deep plan in the same session", async () => {
+    const cwd = makeTempDir();
+    const sessionFile = join(cwd, "session.jsonl");
+    const dir = join(cwd, "session/local");
+    mkdirSync(dir, { recursive: true });
+    const first = join(dir, "first-plan.md");
+    writeFileSync(first, "# First\n- [ ] Start here\n");
+    writeFileSync(join(dir, "scratch.md"), "unrelated");
+    expect(resolveActivePlanTarget(cwd, undefined, sessionFile).plan?.path).toBe(first);
+    const result = await runUlwPlanWorkflow({
+      cwd, topic: "Second", sessionFile, noReview: true, fast: true, streamOutput: false,
+      turnExecutor: async () => ({ ok: true, status: "completed", text: "- [ ] Second task", toolCalls: 0 }),
+    });
+    expect(result.localArtifactPath).toBe(join(dir, "second-plan.md"));
+    expect(readFileSync(first, "utf8")).toBe("# First\n- [ ] Start here\n");
+    expect(readFileSync(result.localArtifactPath!, "utf8")).toBe("- [ ] Second task\n");
+  });
+
+  test("skipped, cancelled, failed, exhausted and ambiguous reviews cannot authorize execution", async () => {
+    for (const scenario of ["skipped", "cancelled", "failed", "exhausted", "rejected", "ambiguous", "replaced", "gap-abort"]) {
+      const cwd = makeTempDir();
+      const controller = new AbortController();
+      const sessionFile = join(cwd, "session.jsonl");
+      const draft = "# Tasks\n- [ ] 1. Original task\n";
+      let turns = 0;
+      const result = await runUlwPlanWorkflow({
+        cwd, topic: "demo", sessionFile, fast: scenario !== "gap-abort", streamOutput: false,
+        maxReviews: 1, noReview: scenario === "skipped", signal: controller.signal,
+        turnExecutor: async () => {
+          const ok = (text: string): RpcTurnResult => ({ ok: true, status: "completed", toolCalls: 0, text });
+          if (++turns === 1) return ok(draft);
+          if (scenario === "cancelled" || scenario === "gap-abort") controller.abort();
+          if (scenario === "failed") return { ...ok("VERDICT: APPROVE"), ok: false, status: "error", error: "provider failed" };
+          if (scenario === "exhausted") return ok("VERDICT: REVISE\nFINDINGS:\n- Add QA");
+          if (scenario === "rejected") return ok("VERDICT: REJECT");
+          if (scenario === "ambiguous") return ok("VERDICT: APPROVE | REVISE");
+          if (scenario === "replaced") writeFileSync(resolveSessionPlanPath(sessionFile)!, "# Unrelated proposal\n");
+          return ok("VERDICT: APPROVE");
+        },
+      });
+      expect(result.ok).toBe(scenario === "skipped");
+      expect(turns).toBe(scenario === "skipped" ? 1 : 2);
+      expect(readPlan(cwd, "demo")?.status).toBe(scenario === "skipped" ? "saved" : "draft");
+      expect(readBoulderState(cwd)?.status).toBe("planning");
+      expect(readLedgerEntries(cwd, 10).some(entry => entry.verdict === "APPROVE")).toBe(false);
+      if (scenario === "replaced") expect(readFileSync(resolveSessionPlanPath(sessionFile)!, "utf8")).toContain("Unrelated proposal");
+      const attempt = await runBoulderExecute({ cwd, sessionFile, turnExecutor: async () => { throw new Error("unexpected execution"); } });
+      expect(attempt.ok).toBe(false);
+      expect(attempt.error).toContain(":plan");
+    }
+  });
+
+  test("a passing verification cannot mark a replacement task done", async () => {
+    const cwd = makeTempDir();
+    const plan = savePlan(cwd, "demo", "Demo", "- [ ] Original\n", "reviewed");
+    const result = await runBoulderExecute({
+      cwd, planSlug: "demo", streamOutput: false,
+      turnExecutor: async () => ({ ok: true, status: "completed", text: "done", toolCalls: 0 }),
+      verifyRunner: async () => {
+        writeFileSync(plan.path, readFileSync(plan.path, "utf8").replace("Original", "Replacement"));
+        return { approved: true, verdict: "APPROVE", summary: "ok", findings: [], gitDiffStat: "", localChecks: [], stages: [] };
+      },
+    });
+    expect(result.error).toContain("changed during execution");
+    expect(readPlan(cwd, "demo")).toMatchObject({ status: "saved", body: "- [ ] Replacement\n" });
+    expect(readBoulderState(cwd)?.status).toBe("paused");
   });
 });
 

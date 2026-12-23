@@ -18,6 +18,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 | `:0 <prompt>` *(aliases `:tmp`, `:temp`, `:ephemeral`)* | Run an **ephemeral** one-shot prompt with `omp --no-session`: leaves no session file on disk and never appears in `:sessions` or `:continue`. |
 | `:ask [prompt]` *(alias `:sage`)* | Read-only Q&A on the active session (`--tools read,grep,glob,web_search,lsp`). Bare `:ask` / `:sage` switches sticky `OMP_ZSH_AGENT` to `ask`. |
 | `:plan [-m <model>] [prompt]` *(alias `:p`)* | Read-only implementation planning turn (`--tools read,grep,glob,find,web_search,lsp,todo`) using `modelRoles.plan` with automatic coding-model restoration. Bare `:plan` / `:p` switches sticky `OMP_ZSH_AGENT` to `plan`. |
+| `:plan native [on\|off\|status\|<task>]` *(Next)* | Control OMP's resident `/plan` mode. Defaults to status. Review the full proposal before choosing **Approve and execute**, **Refine plan** or cancel. See [Planning](next.md#planning). |
 | `:build [prompt]` | Bare `:build` switches sticky `OMP_ZSH_AGENT` back to default `build`; `:build <prompt>` runs a one-shot coding turn bypassing any sticky read-only agent. |
 | `:architect [opts] <prompt>` *(alias `:arch`)* | 2-step Aider-style planning flow: plans read-only on `modelRoles.plan`, prompts `[y]es / [e]dit feedback / [N]o`, then implements on your coding model (or `--into <model>`). Also supports `--yolo` (`omp --plan-yolo`) and `--prewalk` (`omp --prewalk`). |
 | `:suggest <desc>` *(alias `:?[desc]`)* | Generate a single runnable shell command using `modelRoles.smol` (`omp -p --no-session --no-tools`) and place it straight into your Zsh prompt buffer for review/editing before pressing Enter. |
@@ -262,8 +263,10 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:daemon [status\|start\|stop\|restart]` | Inspect or control the per-shell `omp-zshd` supervisor |
 | `:ops [subagents\|loops\|tan\|services]` | Unified 4-tab Operations Center (`Ctrl-G` switches tabs; `Ctrl-T` steer, `Ctrl-I` inject, `Ctrl-X` cancel/stop) |
 | `:ulw <task>` *(alias `:ultrawork`)* | Ultrawork mode: end-to-end execution directive, `high` effort bump, notepad context, and `@path#start-end` expansion |
-| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review) saved to `.omp-zsh/plans/<slug>.md`, synced to `local://plan.md`, and registered in `.omp-zsh/boulder.json` |
-| `:plan show\|edit\|list\|save\|review\|approve\|deep\|execute` | Editable `local://plan.md` & `.omp-zsh/plans/*.md` workflow (`$VISUAL`/`$EDITOR` round-trip & contract review) |
+| `:ulw-plan <topic>` *(alias `:uplan`)* | Multi-stage planning pipeline (draft → gap audit → contract review) saved to `.omp-zsh/plans/<slug>.md`, synced to `local://PLAN.md`, and registered in `.omp-zsh/boulder.json` |
+| `:plan show\|edit\|list\|save [slug]` | Inspect, edit or import a native proposal (`local://<slug>-plan.md` or `local://PLAN.md`) into `.omp-zsh/plans/`. Saving does not approve; editing invalidates prior decisions. |
+| `:plan deep <topic>` / `:plan review [slug]` | Draft and review, or review an existing workspace checklist. Passing review records `reviewed`, not explicit approval. |
+| `:plan approve [slug]` / `:plan execute [slug]` | Explicitly approve the current revision, or separately run a reviewed or approved checklist with Boulder. Neither answers native proposal prompts. |
 | `:ulw-execute [plan] [--worktree] [--make-pr] [--ship] [--bg]` | Execute boulder plan tasks with accumulated notepads, independent verify gates before checking off `- [x]`, and `.omp-zsh/ledger.jsonl` receipts (`:uexec`, `:start-work`) |
 | `:ralph <task> [--promise TEXT] [--max N] [--verify-gate] [--qa] [--check CMD] [--bg]` | Evidence-audited autonomous loop (alias `:loop`; also via `:goal --loop ...`; `:goal --bg ...` runs native RPC goal in background) |
 | `:boulder [status\|resume\|pause\|stop\|notepad\|ledger\|clear]` | Inspect, resume across shells, read wisdom notepads, or audit `.omp-zsh/ledger.jsonl` (alias `:bd`) |

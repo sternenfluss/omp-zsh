@@ -82,6 +82,9 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
   const plan = cmd === "plan" || cmd === "p";
   const architect = cmd === "architect" || cmd === "arch";
   const values = args.map(a => a.value);
+  if (plan && values[0]?.toLowerCase() === "native") {
+    return { ...pass, hint: "Native OMP planning · resident session", spans: [{ from: 1, to: start, tone: "command" }] };
+  }
   const isWorkflow = commandKind(cmd, values[0]);
   const ulw = cmd === "ulw" || cmd === "ultrawork";
   const promptCommand = direct.has(cmd);

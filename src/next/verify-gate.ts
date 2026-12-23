@@ -78,9 +78,10 @@ const QA_TOOLS = "read,grep,glob,bash";
  */
 export function parseStructuredVerdict(raw: string): ParsedVerdict {
   const normalized = raw.replace(/\r\n/g, "\n").trim();
-  const verdictMatch = /^\s*(?:\*\*)?VERDICT(?:\*\*)?\s*:\s*(APPROVE|APPROVED|PASS|REJECT|REJECTED|FAIL|REVISE|CHANGES_REQUESTED)\b/im.exec(
-    normalized,
-  );
+  // An echoed response template or two contradictory verdicts are not a decision.
+  const verdicts = normalized.match(/^[ \t]*(?:\*\*)?VERDICT(?:\*\*)?[ \t]*:.*$/gim);
+  const verdictMatch = verdicts?.length === 1 &&
+    /:\s*(?:\*\*)?(APPROVE|APPROVED|PASS|REJECT|REJECTED|FAIL|REVISE|CHANGES_REQUESTED)(?:\*\*)?\.?\s*$/i.exec(verdicts[0]!);
   let verdict: GateVerdictKind = "REJECT";
   if (verdictMatch) {
     const token = verdictMatch[1]!.toUpperCase();

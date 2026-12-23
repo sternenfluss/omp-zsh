@@ -23,7 +23,7 @@ import {
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
 import { sendOrchestrationNotification } from "../next/notify.ts";
-import { readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
+import { planExecutionError, readBoulderState, readLoopRecord, readPlan, stopAllOrchestration, stopBoulderPlan, stopLoopById } from "../next/orch-state.ts";
 import { resolveLoopGate } from "../next/workflow-options.ts";
 import { isFallbackEligible } from "../next/routing.ts";
 import { captureOmpRuntime, localHandoffPath, requireLocalHandoff, type OmpRuntime } from "../next/local-handoff.ts";
@@ -35,6 +35,7 @@ import {
   formatStatusFile,
   getDaemonSocketPath,
   getDaemonStatusPath,
+  isNativePlanPrompt,
   type DaemonClientRequest,
   type DaemonServerFrame,
   type DaemonTarget,
@@ -189,6 +190,8 @@ export class OmpZshDaemon {
   private ompReady = false;
   private ompReadyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private currentSpawnSig = "";
+  private supportsNativePlan?: boolean;
+  private currentSpawnPlanYolo = false;
   private currentSpawnSessionId: string | undefined;
   private currentSpawnModel: string | undefined;
   private currentSpawnThinking: string | undefined;
@@ -216,7 +219,8 @@ export class OmpZshDaemon {
   private tanSeq = 0;
   private activeOrchAbort: AbortController | null = null;
   private activeOrchPromise: Promise<void> | null = null;
-  private pendingRunStart: string | undefined;
+  // Request IDs are connection-local. Hold the actual request across asynchronous child transitions.
+  private pendingRunStart?: DaemonClientRequest;
 
   constructor(opts: DaemonOptions) {
     this.shellPid = opts.shellPid;
@@ -480,6 +484,21 @@ export class OmpZshDaemon {
           return;
         }
 
+        case "plan_status": {
+          const sessionId = this.state.getSnapshot().sessionId;
+          if (req.sessionId && sessionId && req.sessionId !== sessionId) {
+            replyErr("The requested session is not the active session.", "stale_target");
+            return;
+          }
+          if (!this.ompProc) {
+            replyOk({ planModeEnabled: false });
+            return;
+          }
+          const state = await this.readNativePlanState(req.sessionId || sessionId);
+          replyOk({ planModeEnabled: state.planModeEnabled });
+          return;
+        }
+
         case "subscribe": {
           client.subscribed = true;
           client.role = req.role;
@@ -520,6 +539,7 @@ export class OmpZshDaemon {
             replyErr("Cannot change session while work owns it.", "busy");
             return;
           }
+          this.pendingRunStart = req;
           const prevId = this.state.getSnapshot().sessionId;
           if (!req.sessionId) {
             await this.stopOmpChild();
@@ -560,6 +580,7 @@ export class OmpZshDaemon {
             this.cancelPendingRetry();
             this.sendOmpFrame({ id: this.nextRpcId("abort"), type: "abort" });
           }
+          this.pendingRunStart = req;
           this.cancelPendingRetry();
           await this.stopOmpChild();
           this.leaseHeldByTui = true;
@@ -602,19 +623,47 @@ export class OmpZshDaemon {
             replyErr("Session lease is currently held by :tui.", "tui_lease");
             return;
           }
-          if (this.pendingRunStart || this.state.getSnapshot().status === "running" || this.isWorkflowActive()) {
+          const before = this.state.getSnapshot();
+          if (this.pendingRunStart || before.status === "running" || this.isWorkflowActive()) {
             replyErr("Work already owns this session. Wait for it to finish or use its scoped control.", "busy");
             return;
           }
-          const launchToken = req.reqId;
-          this.pendingRunStart = launchToken;
-          try {
+          const nativePlan = isNativePlanPrompt(req.prompt);
+          const planning = before.planModeEnabled && !this.currentSpawnPlanYolo;
+          if (req.target?.planModeEnabled !== undefined && req.target.planModeEnabled !== before.planModeEnabled) {
+            replyErr("Native plan mode changed. Refresh the active session before submitting.", "stale_target");
+            return;
+          }
+          if ((nativePlan || planning) && before.sessionId && req.spawn?.sessionId !== undefined && req.spawn.sessionId !== before.sessionId) {
+            replyErr("Switch to the requested session before submitting.", "stale_target");
+            return;
+          }
+          if (nativePlan && req.spawn?.planYolo) {
+            replyErr("Native /plan is unavailable with --plan-yolo.", "invalid_request");
+            return;
+          }
+          this.pendingRunStart = req;
           this.cancelPendingRetry();
-          const spawnOpts: OmpSpawnOptions = {
-            cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
-            ...req.spawn,
-          };
-          await this.ensureOmpChild(spawnOpts);
+          const spawnOpts: OmpSpawnOptions = { cwd: before.cwd, ...req.spawn };
+          // Leaving must remain possible even if the shell's cwd or launch flags changed.
+          if (!(nativePlan && planning && /^\/plan[\s:]+off\s*$/i.test(req.prompt))) {
+            await this.ensureOmpChild(spawnOpts);
+          }
+          if (nativePlan || planning) {
+            const live = await this.readNativePlanState(spawnOpts.sessionId || before.sessionId, nativePlan);
+            if (live.isStreaming || live.isCompacting || live.isSettled === false) {
+              replyErr("OMP is busy. Wait for it to finish before submitting.", "busy");
+              return;
+            }
+            if (planning && !live.planModeEnabled) {
+              replyErr("Native plan mode ended. Refresh the active session before submitting.", "stale_target");
+              return;
+            }
+          }
+          if (this.state.getSnapshot().status !== "idle") {
+            replyErr("Work already owns this session.", "busy");
+            return;
+          }
           const promptId = this.nextRpcId("prompt");
           this.activePromptId = promptId;
           this.pendingSettlement = undefined;
@@ -650,9 +699,6 @@ export class OmpZshDaemon {
             return;
           }
           replyOk({ promptId, agentInvoked: true });
-          } finally {
-            if (this.pendingRunStart === launchToken) this.pendingRunStart = undefined;
-          }
           return;
         }
 
@@ -813,15 +859,12 @@ export class OmpZshDaemon {
               replyErr("No matching active session for local handoff.", "stale_target");
               return;
             }
-            this.pendingRunStart = req.reqId;
-            try {
-              const savedPath = await this.saveLocalHandoff(sessionId, req.spawn?.cwd);
-              replyOk({ data: { savedPath }, snapshot: this.state.getSnapshot() });
-            } finally {
-              this.pendingRunStart = undefined;
-            }
+            this.pendingRunStart = req;
+            const savedPath = await this.saveLocalHandoff(sessionId, req.spawn?.cwd);
+            replyOk({ data: { savedPath }, snapshot: this.state.getSnapshot() });
             return;
           }
+          this.pendingRunStart = req;
           const spawnOpts: OmpSpawnOptions = {
             cwd: req.spawn?.cwd || this.state.getSnapshot().cwd,
             ...req.spawn,
@@ -845,6 +888,10 @@ export class OmpZshDaemon {
           return;
         }
         case "abort_and_prompt": {
+          if (this.pendingRunStart) {
+            replyErr("Work is starting. Wait for its owner before aborting.", "busy");
+            return;
+          }
           if (!this.ompProc || this.ompStdinClosed) {
             replyErr("No active omp process.", "not_running");
             return;
@@ -883,6 +930,7 @@ export class OmpZshDaemon {
               replyErr("Session lease is held by :tui.", "tui_lease");
               return;
             }
+            this.pendingRunStart = req;
             const snap = this.state.getSnapshot();
             await this.ensureOmpChild({
               cwd: snap.cwd,
@@ -1046,7 +1094,6 @@ export class OmpZshDaemon {
             replyErr("The requested goal session is no longer the active session.", "stale_target");
             return;
           }
-          if (startsGoal) this.pendingRunStart = req.reqId;
           if (snap.status === "running") {
             if (startsGoal || (req.spawn?.sessionId && req.spawn.sessionId !== snap.sessionId)) {
               replyErr("A turn is already running. Wait for it to finish or use :stop.", "busy");
@@ -1054,12 +1101,8 @@ export class OmpZshDaemon {
             }
             // Status, pause and drop must target the live child, not respawn it.
           } else {
-            try {
-              await this.ensureOmpChild({ cwd: snap.cwd, ...req.spawn });
-            } catch (error) {
-              if (this.pendingRunStart === req.reqId) this.pendingRunStart = undefined;
-              throw error;
-            }
+            this.pendingRunStart = req;
+            await this.ensureOmpChild({ cwd: snap.cwd, ...req.spawn });
           }
           const goalId = this.nextRpcId("goal");
           const goalFrame: Record<string, unknown> = {
@@ -1099,8 +1142,6 @@ export class OmpZshDaemon {
               this.finishTurn(undefined, "error", error instanceof Error ? error.message : String(error), true);
             }
             throw error;
-          } finally {
-            if (this.pendingRunStart === req.reqId) this.pendingRunStart = undefined;
           }
           if (req.op === "pause" && this.state.getSnapshot().orchestration?.kind === "goal") {
             const current = this.state.getSnapshot().orchestration!;
@@ -1220,8 +1261,14 @@ export class OmpZshDaemon {
           let planSlug = req.planSlug;
           if (req.kind === "ulw-execute") {
             planSlug ??= readBoulderState(orchCwd)?.activePlan;
-            if (!planSlug || !readPlan(orchCwd, planSlug)) {
+            const plan = planSlug && readPlan(orchCwd, planSlug);
+            if (!plan) {
               replyErr(planSlug ? `Plan '${planSlug}' not found.` : "No active boulder plan.", "not_found");
+              return;
+            }
+            const error = planExecutionError(plan, this.state.getSnapshot().sessionFile);
+            if (error) {
+              replyErr(error, "invalid_request");
               return;
             }
           } else if (!req.objective?.trim()) {
@@ -1483,6 +1530,8 @@ export class OmpZshDaemon {
       }
     } catch (err) {
       replyErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.pendingRunStart === req) this.pendingRunStart = undefined;
     }
   }
 
@@ -1517,7 +1566,11 @@ export class OmpZshDaemon {
             }, timeoutMs)
           : undefined;
       this.pendingRpcCalls.set(id, { resolve, reject, timer });
-      this.sendOmpFrame(frame);
+      if (!this.sendOmpFrame(frame)) {
+        clearTimeout(timer);
+        this.pendingRpcCalls.delete(id);
+        reject(new Error(`Failed to send ${String(frame.type)} to omp process`));
+      }
     });
   }
 
@@ -1539,7 +1592,9 @@ export class OmpZshDaemon {
 
   private async ensureOmpChild(opts: OmpSpawnOptions): Promise<void> {
     const requestedSession = opts.sessionId || undefined;
-    const activeSession = this.state.getSnapshot().sessionId || this.currentSpawnSessionId;
+    const snapshot = this.state.getSnapshot();
+    const activeSession = snapshot.sessionId || this.currentSpawnSessionId;
+    const planning = snapshot.planModeEnabled && !this.currentSpawnPlanYolo;
     const explicitNewSession = opts.sessionId === "";
     const effectiveOpts: OmpSpawnOptions =
       !requestedSession && !explicitNewSession && activeSession
@@ -1554,11 +1609,16 @@ export class OmpZshDaemon {
       nextSig !== this.currentSpawnSig ||
       // Only the CLI resolves unqualified model selectors. RPC needs a provider and exact ID.
       (modelChange && !modelChange.model.includes("/")) ||
-      Boolean(effectiveOpts.termContextEnv?.[ENV_TERM_COMMANDS]) ||
+      // Terminal deltas need a fresh process. Leave them unacknowledged for the next
+      // non-planning turn rather than losing the resident's plan tools and approval handler.
+      (!planning && Boolean(effectiveOpts.termContextEnv?.[ENV_TERM_COMMANDS])) ||
       (requestedSession !== undefined && activeSession !== undefined && requestedSession !== activeSession) ||
       (explicitNewSession && activeSession !== undefined);
 
     if (needsRestart) {
+      if (planning) {
+        throw new Error("These options would restart OMP and lose native plan mode. Use :plan native off first.");
+      }
       await this.stopOmpChild();
       await this.spawnOmpChild(effectiveOpts, nextSig);
       return;
@@ -1605,6 +1665,8 @@ export class OmpZshDaemon {
     this.ompReady = false;
     this.ompReadyWaiters = [];
     this.currentSpawnSig = spawnSig;
+    this.supportsNativePlan = undefined;
+    this.currentSpawnPlanYolo = !!opts.planYolo;
     this.currentSpawnSessionId = opts.sessionId;
     this.currentSpawnModel = opts.model;
     this.currentSpawnThinking = opts.thinking;
@@ -1661,6 +1723,7 @@ export class OmpZshDaemon {
     this.ompProc = null;
     this.ompRuntime = undefined;
     this.ompReady = false;
+    this.state.clearPlanMode();
 
     for (const [id, pending] of this.pendingRpcCalls) {
       if (pending.timer !== undefined) clearTimeout(pending.timer);
@@ -1712,10 +1775,14 @@ export class OmpZshDaemon {
   }
 
   private handleOmpExit(exitCode: number): void {
+    const interruptedPlan = this.state.getSnapshot().planModeEnabled ||
+      (this.activeTurnPromptText && isNativePlanPrompt(this.activeTurnPromptText));
     this.ompProc = null;
     this.ompRuntime = undefined;
     this.ompStdinClosed = true;
     this.ompReady = false;
+    this.state.clearPlanMode();
+    this.scheduleStateBroadcast();
 
     for (const waiter of this.ompReadyWaiters) {
       waiter.reject(new Error(`omp --mode rpc exited before ready (code ${exitCode})`));
@@ -1738,10 +1805,11 @@ export class OmpZshDaemon {
     }
 
     if (this.state.getSnapshot().status === "running") {
+      const completed = exitCode === 0 && !interruptedPlan;
       this.finishTurn(
         this.activePromptId,
-        exitCode === 0 ? "completed" : "error",
-        exitCode === 0 ? undefined : `omp exited unexpectedly (code ${exitCode})`,
+        completed ? "completed" : "error",
+        completed ? undefined : `omp exited unexpectedly (code ${exitCode})`,
         true,
       );
     }
@@ -1781,6 +1849,7 @@ export class OmpZshDaemon {
     try {
       while (true) {
         const { value, done } = await reader.read();
+        if (this.ompProc !== proc) return;
         if (done) break;
         buf += dec.decode(value, { stream: true });
         while (true) {
@@ -1817,6 +1886,43 @@ export class OmpZshDaemon {
     this.handleOmpFrame(frame);
   }
 
+  private async readNativePlanState(sessionId?: string, requireCommand = false): Promise<Record<string, unknown>> {
+    const proc = this.ompProc;
+    if (!proc || !this.ompReady || this.ompStdinClosed) throw new Error("No ready OMP session for native plan mode.");
+    // Older hosts may accept an unknown slash command as model input. Require both
+    // the live state field and the UI-enabled builtin, not a namesake custom command.
+    const response = await this.sendRpcAndWait({ type: "get_state" }, 5000);
+    const data = response.data as Record<string, unknown> | undefined;
+    if (response.success !== true || response.command !== "get_state" || typeof data?.planModeEnabled !== "boolean") {
+      throw new Error("OMP did not report native plan mode (get_state.planModeEnabled).");
+    }
+    if (requireCommand && this.supportsNativePlan === undefined) {
+      await this.sendRpcAndWait({ type: "get_available_commands" }, 5000);
+    }
+    if (requireCommand && !this.supportsNativePlan) {
+      throw new Error("This OMP does not support native /plan. Use a UI-enabled RPC session.");
+    }
+    if (this.ompProc !== proc || (sessionId && data.sessionId !== sessionId) || this.state.getSnapshot().sessionId !== data.sessionId) {
+      throw new Error("The active OMP session changed while checking native plan mode.");
+    }
+    return data;
+  }
+
+  private async finishLocalPlanCommand(promptId: string, prompt: string, error?: string): Promise<void> {
+    // A consumed builtin has no prompt_result. Even a refusal (e.g. plan.enabled=false)
+    // is acknowledged as success; the state, not localized command_output, decides.
+    const before = this.state.getSnapshot();
+    const args = prompt.slice("/plan".length + 1).trim().toLowerCase();
+    const expected = args ? args !== "off" : !before.planModeEnabled;
+    try {
+      const live = await this.readNativePlanState(before.sessionId);
+      if (live.planModeEnabled !== expected) error ??= "OMP did not apply the requested native plan mode.";
+    } catch (err) {
+      error ??= err instanceof Error ? err.message : String(err);
+    }
+    if (this.activePromptId === promptId) this.finishTurn(promptId, error ? "error" : "completed", error, true);
+  }
+
   private async refreshStateFromOmp(): Promise<void> {
     if (!this.ompProc || this.ompStdinClosed || !this.ompReady) return;
     try {
@@ -1838,6 +1944,8 @@ export class OmpZshDaemon {
   }
 
   private scheduleTurnRetry(promptId: string | undefined, errObj: unknown, errMsg: string | undefined): boolean {
+    // A refused slash command must never turn into /retry of an unrelated transcript turn.
+    if (this.activeTurnPromptText && isNativePlanPrompt(this.activeTurnPromptText) && !this.state.getSnapshot().planModeEnabled) return false;
     const policy = resolveRetryPolicy(this.env);
     if (!policy.enabled || this.retryAttempt >= policy.maxAttempts || this.shuttingDown || this.leaseHeldByTui) {
       return false;
@@ -1997,6 +2105,16 @@ export class OmpZshDaemon {
       return;
     }
 
+    if (type === "available_commands_update" || (type === "response" && frame.command === "get_available_commands")) {
+      const commands = type === "available_commands_update" ? frame.commands : (frame.data as Record<string, unknown> | undefined)?.commands;
+      this.supportsNativePlan = frame.success !== false && Array.isArray(commands) &&
+        commands.some((cmd) => cmd?.name === "plan" && cmd.source === "builtin");
+    }
+    if (type === "tool_execution_end" && frame.toolName === "propose") {
+      // Approval takes effect after OMP re-reads the file and restores tools, not on UI reply.
+      void this.refreshStateFromOmp();
+    }
+
     if (type === "response" && typeof frame.id === "string") {
       const pending = this.pendingRpcCalls.get(frame.id);
       if (pending) {
@@ -2005,19 +2123,22 @@ export class OmpZshDaemon {
         pending.resolve(frame);
       }
       if (this.pendingPromptAcks.delete(frame.id)) {
+        const planPrompt = this.activeTurnPromptText && isNativePlanPrompt(this.activeTurnPromptText) ? this.activeTurnPromptText : undefined;
         if (frame.success === false) {
           const msg = typeof frame.error === "string" && frame.error ? frame.error : "Prompt failed";
           if (this.activePromptId === frame.id) {
-            if (this.scheduleTurnRetry(frame.id, frame.error, msg)) {
-              return;
-            }
-            this.finishTurn(frame.id, "error", msg, true);
+            if (planPrompt) void this.finishLocalPlanCommand(frame.id, planPrompt, msg);
+            else if (!this.scheduleTurnRetry(frame.id, frame.error, msg)) this.finishTurn(frame.id, "error", msg, true);
           }
           return;
         }
         const data = frame.data as Record<string, unknown> | undefined;
-        if (data && data.agentInvoked === false && this.activePromptId === frame.id) {
-          this.finishTurn(frame.id, "completed", undefined, true);
+        if (this.activePromptId !== frame.id) return;
+        if (data?.agentInvoked === false) {
+          if (planPrompt) void this.finishLocalPlanCommand(frame.id, planPrompt);
+          else this.finishTurn(frame.id, "completed", undefined, true);
+        } else if (planPrompt) {
+          void this.refreshStateFromOmp();
         }
         return;
       }

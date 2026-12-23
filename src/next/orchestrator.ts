@@ -19,6 +19,7 @@ import {
   listLoopRecords,
   markPlanCheckbox,
   parsePlanMarkdown,
+  planExecutionError,
   readBoulderState,
   readLedgerEntries,
   readNotepadDigest,
@@ -26,7 +27,6 @@ import {
   refreshBoulderFromPlan,
   resolveWorkspaceRoot,
   stopAllOrchestration,
-  syncPlanWithLocalArtifact,
   updatePlanStatus,
   writeBoulderState,
   writeLoopRecord,
@@ -417,6 +417,9 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
     return { ok: false, error: `Plan '${slug}' not found under ${root}/.omp-zsh/plans/.` };
   }
 
+  const invalid = planExecutionError(plan, opts.sessionFile);
+  if (invalid) return { ok: false, plan, error: invalid };
+
   let execCwd = opts.cwd;
   let worktreePath = existingBoulder?.activePlan === plan.slug ? existingBoulder.worktreePath : undefined;
   let branch = existingBoulder?.activePlan === plan.slug ? existingBoulder.branch : undefined;
@@ -449,7 +452,6 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
   const executingRaw = updatePlanStatus(plan.raw, "executing");
   writeFileSync(plan.path, executingRaw, "utf8");
   plan = parsePlanMarkdown(executingRaw, plan.slug, plan.path);
-  syncPlanWithLocalArtifact(plan.path, opts.sessionFile, "to-local");
   refreshBoulderFromPlan(root, plan, {
     status: "executing",
     worktreePath,
@@ -457,7 +459,7 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
     makePr: opts.makePr || opts.ship || undefined,
     ship: opts.ship || undefined,
     sessionIds: opts.sessionId ? [opts.sessionId] : [],
-  });
+  }, opts.sessionFile);
 
   let record: OrchLoopRecord = writeLoopRecord(root, {
     id: generateLoopId("ulw-execute"),
@@ -480,6 +482,18 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
   let model = opts.model;
   let retryFindings: string[] = [];
 
+  // Never transfer a task's verification to a revised or reordered checklist.
+  const changed = (expected: ParsedPlan) =>
+    readPlan(root, expected.slug)?.raw !== expected.raw || planExecutionError(expected, sessionFile);
+  const pauseForEdits = (): BoulderExecuteResult => {
+    const error = "Plan changed during execution. Review the edited plan before resuming.";
+    const latest = readPlan(root, slug);
+    if (latest) refreshBoulderFromPlan(root, latest, { status: "paused" });
+    record = writeLoopRecord(root, { ...record, status: "paused", sessionId, lastSummary: error });
+    opts.onProgress?.(record);
+    return { ok: false, plan: latest ?? undefined, record, sessionId, sessionFile, model, worktreePath, error };
+  };
+
   for (let iter = 1; iter <= maxIterations; iter++) {
     if (opts.signal?.aborted || hasStopFlag(root)) {
       refreshBoulderFromPlan(root, plan, { status: "stopped" });
@@ -488,8 +502,7 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
       return { ok: false, plan, record, sessionId, sessionFile, model, worktreePath, error: "Execution stopped." };
     }
 
-    // Re-read plan on every iteration so external edits (`:plan edit`) take effect immediately
-    plan = readPlan(root, plan.slug) || plan;
+    if (changed(plan)) return pauseForEdits();
     const nextTask = plan.checkboxes.find((c) => !c.checked);
     if (!nextTask) break;
 
@@ -600,14 +613,13 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
       }
     }
 
-    // Verified! Flip checkbox `- [ ]` -> `- [x]`
+    if (changed(plan)) return pauseForEdits();
     retryFindings = [];
-    const currentRaw = readFileSync(plan.path, "utf8");
-    const marked = markPlanCheckbox(currentRaw, nextTask.index, true);
+    const marked = markPlanCheckbox(plan.raw, nextTask.index, true);
     if (marked.changed) {
-      writeFileSync(plan.path, marked.updated, "utf8");
-      plan = parsePlanMarkdown(marked.updated, plan.slug, plan.path);
-      syncPlanWithLocalArtifact(plan.path, sessionFile, "to-local");
+      const updated = updatePlanStatus(marked.updated, "executing");
+      writeFileSync(plan.path, updated, "utf8");
+      plan = parsePlanMarkdown(updated, plan.slug, plan.path);
       appendLedgerEntry(root, {
         kind: "checkbox_done",
         slug: plan.slug,
@@ -621,17 +633,16 @@ export async function runBoulderExecute(opts: BoulderExecuteOptions): Promise<Bo
     refreshBoulderFromPlan(root, plan, {
       status: plan.doneCount >= plan.totalCount ? "completed" : "executing",
       sessionIds: sessionId ? [sessionId] : [],
-    });
+    }, sessionFile);
   }
 
-  plan = readPlan(root, plan.slug) || plan;
+  if (changed(plan)) return pauseForEdits();
   const allDone = plan.totalCount === 0 || plan.doneCount >= plan.totalCount;
   if (allDone) {
     const doneRaw = updatePlanStatus(plan.raw, "completed");
     writeFileSync(plan.path, doneRaw, "utf8");
     plan = parsePlanMarkdown(doneRaw, plan.slug, plan.path);
-    syncPlanWithLocalArtifact(plan.path, sessionFile, "to-local");
-    refreshBoulderFromPlan(root, plan, { status: "completed", currentTask: undefined });
+    refreshBoulderFromPlan(root, plan, { status: "completed", currentTask: undefined }, sessionFile);
     record = writeLoopRecord(root, {
       ...record,
       status: "completed",

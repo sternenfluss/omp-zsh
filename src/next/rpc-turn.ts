@@ -173,6 +173,7 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
     }
   }
 
+  const activeUi = new Map<string, AbortController>();
   let uiChain: Promise<void> = Promise.resolve();
   const promptId = "orch-prompt-1";
 
@@ -229,12 +230,25 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
 
     if (type === "extension_ui_request") {
       const req = frame as unknown as RpcExtensionUIRequest;
-      if (isFireAndForgetUiMethod(req.method) || req.method === "cancel") return;
+      if (req.method === "cancel") {
+        if (req.targetId) activeUi.get(req.targetId)?.abort();
+        return;
+      }
+      if (isFireAndForgetUiMethod(req.method)) return;
+      const ctrl = new AbortController();
+      activeUi.set(req.id, ctrl);
       uiChain = uiChain.then(async () => {
-        const response = await handleExtensionUiRequest(req, {
-          isTTY: Boolean(opts.streamOutput && process.stdout.isTTY),
-        });
-        if (response) sendFrame(response as unknown as Record<string, unknown>);
+        const signal = opts.signal ? AbortSignal.any([ctrl.signal, opts.signal]) : ctrl.signal;
+        try {
+          if (signal.aborted || stdinClosed) return;
+          const response = await handleExtensionUiRequest(req, {
+            tty: opts.streamOutput && process.stdout.isTTY ? undefined : null,
+            signal,
+          });
+          if (response && !signal.aborted) sendFrame(response as unknown as Record<string, unknown>);
+        } finally {
+          activeUi.delete(req.id);
+        }
       });
       return;
     }
@@ -325,6 +339,7 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
       }
     }
   } finally {
+    for (const ctrl of activeUi.values()) ctrl.abort();
     if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
   }
 
@@ -346,9 +361,9 @@ export async function executeRpcTurn(opts: RpcTurnOptions): Promise<RpcTurnResul
     if (!model && sessionFile) model = readSessionModel(sessionFile) || undefined;
   }
 
-  if (finalStatus === "completed" && exitCode !== 0 && !promptResultSeen) {
+  if (finalStatus === "completed" && !promptResultSeen) {
     finalStatus = "error";
-    finalError = stderrBuf.trim().slice(0, 400) || `omp exited with code ${exitCode}`;
+    finalError = stderrBuf.trim().slice(0, 400) || `omp exited without a prompt result (code ${exitCode})`;
   }
 
   return {

@@ -83,8 +83,8 @@ Implemented via `src/daemon/`, `src/hud/`, `src/tmux/`, and `src/next/ops-center
 
 *(Phase A shipped in `v0.8.0`: one-shot `:plan` + 2-step `:architect`/`:arch` with auto model restoration; sticky multi-turn read-only planning + Starship `📐 plan` pill also works via `:agent plan` / `Alt-A`.)*
 
-- **Editable plan artifact loop (`:plan show\|edit\|list\|save\|review\|approve\|deep\|execute`) (*Implemented*):** Implemented in `src/next/plan-workflow.ts` + `src/next/orch-state.ts`, syncing `local://plan.md` ↔ `.omp-zsh/plans/<slug>.md` and opening in `$VISUAL`/`$EDITOR`.
-- **Native `/plan` & `/plan-review` parity (`next`, upstream RPC dependency):** Awaits upstream RPC `enter_plan_mode`/`exit_plan_mode`/`plan_review_requested`; meanwhile `v2-next` ships the complete `:ulw-plan` (draft → gap audit → contract review loop) → `:ulw-execute` pipeline.
+- **Editable plan loop:** `:plan save` imports a named `local://<slug>-plan.md` proposal or `local://PLAN.md`. Workspace edits and verified checklist progress sync back to OMP. A successful contract review marks the revision `reviewed`; only `:plan approve` marks it `approved`. Editing invalidates the decision. `:plan execute` is a separate action.
+- **Native planning and proposal review:** `:plan native on|off|status|<task>` uses OMP's resident `/plan` and live session state. When OMP proposes a plan, review the full file, refine, dismiss or explicitly approve and execute. No separate `/plan-review` command is required. See [Planning](next.md#planning).
 ### 2.6 Tier 2: On-Demand Terminal Scrollback Capture (`next` — *Implemented*)
 
 Implemented via `src/next/scrollback.ts`, `src/term-context-ext.ts` (`terminal_scrollback` tool via `pi.registerTool(...)`), `src/runner.ts`, `src/daemon/`, and ZLE pipe rewriting in `omp-zsh.plugin.zsh`:

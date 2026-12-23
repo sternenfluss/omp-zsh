@@ -229,6 +229,7 @@ export class DaemonStateStore {
       daemonPid: opts.daemonPid,
       shellPid: opts.shellPid,
       status: "idle",
+      planModeEnabled: false,
       cwd: opts.cwd,
       activityLabel: "Idle",
       activityItalic: false,
@@ -310,11 +311,19 @@ export class DaemonStateStore {
   }
 
   setSessionMeta(meta: { sessionId?: string; sessionFile?: string; model?: string; thinking?: string; cwd?: string }): void {
-    if (meta.sessionId !== undefined) this.snapshot.sessionId = meta.sessionId || undefined;
+    if (meta.sessionId !== undefined && this.snapshot.sessionId !== meta.sessionId) {
+      this.snapshot.sessionId = meta.sessionId || undefined;
+      this.snapshot.planModeEnabled = false;
+    }
     if (meta.sessionFile !== undefined) this.snapshot.sessionFile = meta.sessionFile || undefined;
     if (meta.model !== undefined) this.snapshot.model = meta.model || undefined;
     if (meta.thinking !== undefined) this.snapshot.thinking = meta.thinking || undefined;
     if (meta.cwd !== undefined && meta.cwd) this.snapshot.cwd = meta.cwd;
+    this.snapshot.updatedAt = Date.now();
+  }
+
+  clearPlanMode(): void {
+    this.snapshot.planModeEnabled = false;
     this.snapshot.updatedAt = Date.now();
   }
 
@@ -339,6 +348,7 @@ export class DaemonStateStore {
 
   resetForNewSession(cwd?: string): void {
     this.snapshot.sessionId = undefined;
+    this.snapshot.planModeEnabled = false;
     this.snapshot.sessionFile = undefined;
     this.snapshot.todoPhases = [];
     this.snapshot.todoDone = 0;
@@ -421,7 +431,7 @@ export class DaemonStateStore {
 
     if (type === "session" && typeof frame.id === "string" && frame.id) {
       if (this.snapshot.sessionId !== frame.id) {
-        this.snapshot.sessionId = frame.id;
+        this.setSessionMeta({ sessionId: frame.id });
         result.changed = true;
         result.statusFileDirty = true;
       }
@@ -435,7 +445,10 @@ export class DaemonStateStore {
         const data = frame.data as Record<string, unknown>;
         if (cmd === "get_state") {
           if (typeof data.sessionId === "string" && data.sessionId) {
-            this.snapshot.sessionId = data.sessionId;
+            this.setSessionMeta({ sessionId: data.sessionId });
+          }
+          if (typeof data.planModeEnabled === "boolean") {
+            this.snapshot.planModeEnabled = data.planModeEnabled;
           }
           if (typeof data.sessionFile === "string" && data.sessionFile) {
             this.snapshot.sessionFile = data.sessionFile;

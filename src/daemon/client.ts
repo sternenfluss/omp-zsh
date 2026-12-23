@@ -43,6 +43,7 @@ import {
   getDaemonLogPath,
   getDaemonSocketPath,
   getDaemonStatusPath,
+  isNativePlanPrompt,
   targetFromSnapshot,
   type DaemonClientRequest,
   type DaemonServerFrame,
@@ -1680,11 +1681,20 @@ async function cmdSubmit(argv: string[]): Promise<number> {
       process.stderr.write("Could not read the active session. Refresh state before submitting.\n");
       return 1;
     }
-    const { message, images } = extractPromptImages(prompt, spawnOpts.cwd);
+    const nativePlan = isNativePlanPrompt(prompt);
+    if (nativePlan && typeof snap.planModeEnabled !== "boolean") {
+      process.stderr.write("This daemon does not support native plan mode. Restart omp-zshd.\n");
+      return 1;
+    }
+    const { message, images } = nativePlan ? { message: prompt, images: [] } : extractPromptImages(prompt, spawnOpts.cwd);
 
     // Steer carries only text and images. Never discard launch-time restrictions.
     const target = targetFromSnapshot(snap);
-    if (snap && snap.status === "running") {
+    if (snap.status === "running") {
+      if (nativePlan) {
+        process.stderr.write("Cannot send /plan while a turn is running. Wait for it to finish or use :abort.\n");
+        return 1;
+      }
       if (spawnOpts.tools || spawnOpts.skills || spawnOpts.systemPrompt || spawnOpts.appendSystemPrompt ||
           spawnOpts.approvalMode || spawnOpts.prewalk || spawnOpts.planYolo || spawnOpts.advisor ||
           spawnOpts.thinking || (spawnOpts.sessionId && spawnOpts.sessionId !== snap.sessionId)) {
@@ -1712,7 +1722,8 @@ async function cmdSubmit(argv: string[]): Promise<number> {
       return 0;
     }
 
-    const execMode = resolveExecMode(execModeArg);
+    // Mode changes only produce command_output + a prompt ACK, not a turn for the HUD.
+    const execMode = nativePlan && /^\/plan(?:[\s:]+(?:on|off))?\s*$/i.test(message) ? "inline" : resolveExecMode(execModeArg);
     const tmuxTodoPolicy = normalizeHudAutoOpen(tmuxTodoArg || process.env.OMP_ZSH_TMUX_TODO);
     const autoclose = normalizeHudAutoclose(autocloseArg || process.env.OMP_ZSH_TMUX_TODO_AUTOCLOSE);
 
@@ -1776,6 +1787,29 @@ async function cmdSubmit(argv: string[]): Promise<number> {
         };
       },
     });
+  } finally {
+    conn.close();
+  }
+}
+
+async function cmdPlanStatus(socketPath: string, sessionId?: string): Promise<number> {
+  let conn: DaemonConnection;
+  try {
+    conn = await DaemonConnection.connect(socketPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ECONNREFUSED") throw err;
+    process.stdout.write("Native plan mode: off\n");
+    return 0;
+  }
+  try {
+    const res = await conn.request({ type: "plan_status", sessionId });
+    if (!res.ok || typeof res.data?.planModeEnabled !== "boolean") {
+      process.stderr.write(`${res.ok ? "Native plan status unavailable." : res.error}\n`);
+      return 1;
+    }
+    process.stdout.write(`Native plan mode: ${res.data.planModeEnabled ? "on" : "off"}\n`);
+    return 0;
   } finally {
     conn.close();
   }
@@ -1943,7 +1977,7 @@ async function main(): Promise<number> {
   const [subcmd, ...restArgv] = process.argv.slice(2);
   if (!subcmd || subcmd === "--help" || subcmd === "-h") {
     process.stdout.write(
-      "Usage: client.ts <ensure|start|stop|status|submit|watch|steer|queue|abort|stop-all|btw|approve|hud|tan|goal-bg|orch-start|release-lease|acquire-lease|sync-session|subagents> [args]\n",
+      "Usage: client.ts <ensure|start|stop|status|plan-status|submit|watch|steer|queue|abort|stop-all|btw|approve|hud|tan|goal-bg|orch-start|release-lease|acquire-lease|sync-session|subagents> [args]\n",
     );
     return 0;
   }
@@ -1953,6 +1987,10 @@ async function main(): Promise<number> {
   }
 
   const { shellPid, socketPath, rest, flags } = parseCommonFlags(restArgv);
+
+  if (subcmd === "plan-status") {
+    return cmdPlanStatus(socketPath, typeof flags.session === "string" ? flags.session : undefined);
+  }
 
   if (subcmd === "ensure" || subcmd === "start") {
     const sock = await ensureDaemonRunning(shellPid, {

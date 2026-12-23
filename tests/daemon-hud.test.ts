@@ -18,7 +18,7 @@ import {
   todoMatchesAnyDescription,
 } from "../src/daemon/state.ts";
 import { UiBroker } from "../src/daemon/ui-broker.ts";
-import { readLoopRecord, writeLoopRecord } from "../src/next/orch-state.ts";
+import { readLoopRecord, refreshBoulderFromPlan, savePlan, writeLoopRecord } from "../src/next/orch-state.ts";
 import { OmpZshDaemon } from "../src/daemon/server.ts";
 import { DaemonConnection, InlinePromptSession, formatStatusBarLine, parseMidTurnKey, resolveExecMode, targetFromSnapshot } from "../src/daemon/client.ts";
 import {
@@ -37,7 +37,7 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }
 
-function createMockOmpBin(dir: string): { binPath: string; spawnCountPath: string } {
+function createMockOmpBin(dir: string, planSupport: "native" | "no-ui" | "legacy" | "disabled" = "native"): { binPath: string; spawnCountPath: string } {
   const spawnCountPath = join(dir, "spawn-count.txt");
   const binPath = join(dir, "mock-omp.mjs");
   const script = `#!/usr/bin/env bun
@@ -56,6 +56,9 @@ let pendingPromptTimer = null;
 let pendingUiId = null;
 let activePromptId = null;
 let pausedGoal = false;
+let planModeEnabled = false;
+const planSupport = ${JSON.stringify(planSupport)};
+const commands = [{ name: "plan", source: planSupport === "no-ui" ? "custom" : "builtin" }];
 
 emit({
   type: "ready",
@@ -65,6 +68,7 @@ emit({
   maxReassembledFrameBytes: 67108864,
 });
 
+if (planSupport !== "native") emit({ type: "available_commands_update", commands });
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line) => {
   const trimmed = line.trim();
@@ -80,6 +84,10 @@ rl.on("line", (line) => {
     emit({ id: cmd.id, type: "response", command: "set_subagent_subscription", success: true, data: { level: cmd.level } });
     return;
   }
+  if (cmd.type === "get_available_commands") {
+    emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { commands } });
+    return;
+  }
   if (cmd.type === "get_state") {
     emit({
       id: cmd.id,
@@ -88,6 +96,7 @@ rl.on("line", (line) => {
       success: true,
       data: {
         sessionId,
+        planModeEnabled: planSupport === "legacy" ? undefined : planModeEnabled,
         model: { provider: "openai", id: "gpt-5" },
         thinkingLevel: "high",
         isStreaming: Boolean(activePromptId),
@@ -141,6 +150,26 @@ rl.on("line", (line) => {
   }
   if (cmd.type === "prompt") {
     activePromptId = cmd.id;
+
+    if (cmd.message === "exit-resident") process.exit(37);
+    if (cmd.message.startsWith("/plan ")) {
+      if (planSupport === "no-ui" || planSupport === "legacy") appendFileSync(countFile, "unsafe-prompt\\n");
+      if (planSupport === "native") planModeEnabled = cmd.message !== "/plan off";
+      if (cmd.message === "/plan on" || cmd.message === "/plan off" || planSupport === "disabled") {
+        activePromptId = null;
+        emit({ type: "command_output", text: planSupport === "disabled" ? "Plan mode is disabled." : planModeEnabled ? "Plan mode on." : "Plan mode off." });
+        emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+        return;
+      }
+    }
+    if (cmd.message === "trigger-proposal" && planModeEnabled) {
+      pendingUiId = "plan-" + cmd.id;
+      emit({ id: cmd.id, type: "response", command: "prompt", success: true });
+      emit({ type: "extension_ui_request", id: pendingUiId, method: "select", approval: true,
+        title: "Approve plan?", planFilePath: ${JSON.stringify(join(dir, "local", "PLAN.md"))},
+        options: ["Approve and execute", "Refine plan"] });
+      return;
+    }
 
     if (cmd.message === "delayed-ack") {
       // Simulate omp v19.4.1 parking prompt in #waitOutAgentStartedRuns() while a prior
@@ -291,6 +320,10 @@ rl.on("line", (line) => {
   }
   if (cmd.type === "extension_ui_response") {
     if (cmd.id === pendingUiId) {
+      if (pendingUiId.startsWith("plan-")) {
+        if (cmd.value === "Approve and execute") planModeEnabled = false;
+        emit({ type: "tool_execution_end", toolName: "propose", isError: false });
+      }
       pendingUiId = null;
       const ans = cmd.confirmed ? "APPROVED" : "DENIED";
       emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Result: " + ans } });
@@ -722,6 +755,137 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     await daemon.shutdown("test_end");
     expect(existsSync(socketPath)).toBe(false);
     expect(existsSync(statusPath)).toBe(false);
+  });
+
+  test("native plan commands keep one live resident, protect follow-ups and never infer status from a reopened transcript", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-plan-resident-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const { binPath, spawnCountPath } = createMockOmpBin(dir);
+    const env = { ...process.env, OMP_ZSH_DAEMON_DIR: dir, OMP_ZSH_SCROLLBACK: "", OMP_ZSH_SCROLLBACK_BACKEND: "" };
+    const sessionId = "sess-mock-1234";
+    const cli = async (command: string, ...args: string[]) => {
+      const proc = Bun.spawn([process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), command,
+        "--shell-pid", String(process.pid), ...args], { env, cwd: dir, stdout: "pipe", stderr: "pipe" });
+      const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { code, stdout: stripAnsi(stdout).trim(), stderr: stripAnsi(stderr) };
+    };
+    const status = () => cli("plan-status", "--session", sessionId);
+    const submit = (prompt: string) => cli("submit", "--exec-mode", "inline", "--", prompt);
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: off" });
+    expect(existsSync(getDaemonSocketPath(process.pid, env))).toBe(false);
+    const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, env, ompBin: binPath, reapIntervalMs: 0 });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("test_cleanup"));
+    const conn = await DaemonConnection.connect(daemon.getSocketPath());
+    cleanups.push(() => conn.close());
+    await conn.request({ type: "subscribe", role: "watch" });
+    const nextFrame = <T extends DaemonServerFrame["type"]>(type: T) => {
+      const { promise, resolve } = Promise.withResolvers<Extract<DaemonServerFrame, { type: T }>>();
+      const off = conn.onFrame((frame) => {
+        if (frame.type !== type) return;
+        off();
+        resolve(frame as Extract<DaemonServerFrame, { type: T }>);
+      });
+      return promise;
+    };
+    const sessionFile = join(dir, "stale.jsonl");
+    writeFileSync(sessionFile, JSON.stringify({ type: "mode_change", mode: "plan" }) + "\n");
+    await conn.request({ type: "sync_session", sessionId, sessionFile });
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: off" });
+    expect(existsSync(spawnCountPath)).toBe(false);
+
+    expect(await submit("/plan on")).toMatchObject({ code: 0, stdout: "Plan mode on." });
+    expect(daemon.state.getSnapshot()).toMatchObject({ status: "idle", planModeEnabled: true });
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: on" });
+    expect((await cli("plan-status", "--session", "other")).code).toBe(1);
+    const planningTarget = targetFromSnapshot(daemon.state.getSnapshot());
+    expect((await conn.request({ type: "submit", prompt: "/plan off", spawn: { sessionId: "other" } })).ok).toBe(false);
+    expect((await conn.request({ type: "submit", prompt: "change tools", spawn: { tools: "read" } })).ok).toBe(false);
+    const ended = nextFrame("turn_ended");
+    expect((await conn.request({ type: "submit", prompt: "refine this", spawn: { termContextEnv: { _OMP_ZSH_TERM_COMMANDS: "pwd" } } })).ok).toBe(true);
+    expect((await ended).status).toBe("completed");
+    expect(daemon.state.getSnapshot().planModeEnabled).toBe(true);
+    expect(await submit("/plan off")).toMatchObject({ code: 0, stdout: "Plan mode off." });
+    expect(daemon.state.getSnapshot().planModeEnabled).toBe(false);
+    expect(await conn.request({ type: "submit", prompt: "stale follow-up", target: planningTarget })).toMatchObject({ ok: false, code: "stale_target" });
+
+    writeFileSync(join(dir, "diagram.png"), "image");
+    const task = "/plan compare  @diagram.png\nwith the spec";
+    expect((await submit(task)).code).toBe(0);
+    expect(daemon.state.getReplayEvents()).toContainEqual({
+      type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `Echo: ${task}` },
+    });
+    expect(daemon.state.getSnapshot().planModeEnabled).toBe(true);
+    for (const choice of [{ value: "Refine plan" }, { cancelled: true }, { value: "Approve and execute" }]) {
+      const parked = nextFrame("ui_request_parked");
+      const finished = nextFrame("turn_ended");
+      expect((await conn.request({ type: "submit", prompt: "trigger-proposal" })).ok).toBe(true);
+      const { request } = await parked;
+      expect(request).toMatchObject({ method: "select", approval: true, planFilePath: join(dir, "local", "PLAN.md"), options: ["Approve and execute", "Refine plan"] });
+      if (choice.cancelled) {
+        expect((await submit("/plan off")).code).toBe(1);
+        expect(daemon.state.getSnapshot().queuedMessages.steering).toEqual([]);
+      }
+      const claim = await conn.request({ type: "ui_claim", requestId: request.id });
+      expect(claim.data?.request).toEqual(request);
+      await conn.request({ type: "ui_response", requestId: request.id, response: { type: "extension_ui_response", id: request.id, ...choice } });
+      expect((await finished).status).toBe("completed");
+      expect(daemon.state.getSnapshot().planModeEnabled).toBe(choice.value !== "Approve and execute");
+    }
+    expect(readFileSync(spawnCountPath, "utf8")).toBe("spawn\n");
+    expect((await submit("/plan on")).code).toBe(0);
+    expect((await conn.request({ type: "release_lease" })).ok).toBe(true);
+    expect(daemon.state.getSnapshot().planModeEnabled).toBe(false);
+    await conn.request({ type: "acquire_lease", sessionId });
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: off" });
+    expect(readFileSync(spawnCountPath, "utf8")).toBe("spawn\n");
+    expect((await submit("/plan on")).code).toBe(0);
+    expect((await submit("exit-resident")).code).toBe(1);
+    expect(daemon.state.getSnapshot().planModeEnabled).toBe(false);
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: off" });
+    expect((await submit("/plan on")).code).toBe(0);
+    await conn.request({ type: "sync_session", sessionId: "another" });
+    expect(daemon.state.getSnapshot()).toMatchObject({ sessionId: "another", planModeEnabled: false });
+  });
+
+  test("background execution rejects unreviewed and out-of-date plans before taking ownership", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-plan-gate-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const env = { ...process.env, OMP_ZSH_DAEMON_DIR: dir };
+    const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, env, reapIntervalMs: 0 });
+    await daemon.start();
+    cleanups.push(() => daemon.shutdown("test_cleanup"));
+    const conn = await DaemonConnection.connect(daemon.getSocketPath());
+    cleanups.push(() => conn.close());
+    const sessionFile = join(dir, "session.jsonl");
+    await conn.request({ type: "sync_session", sessionId: "session", sessionFile });
+    const request = { type: "orch_start", kind: "ulw-execute", planSlug: "parser" } as const;
+    const body = "- [ ] 1. Check parser\n";
+    savePlan(dir, "parser", "Parser", body, "saved");
+    expect(await conn.request(request)).toMatchObject({ ok: false, code: "invalid_request", error: expect.stringContaining(":plan review") });
+    const approved = savePlan(dir, "parser", "Parser", body, "approved");
+    const boulder = refreshBoulderFromPlan(dir, approved, {}, sessionFile);
+    writeFileSync(boulder.localPlan!.path, "- [ ] 1. New native task\n");
+    expect(await conn.request(request)).toMatchObject({ ok: false, code: "invalid_request", error: expect.stringContaining(":plan save") });
+    expect(daemon.state.getSnapshot().orchestration).toBeUndefined();
+  });
+
+  test("native plan fails closed without a builtin, state boolean, or effective mode change", async () => {
+    for (const support of ["no-ui", "legacy", "disabled"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "omp-plan-support-"));
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+      const { binPath, spawnCountPath } = createMockOmpBin(dir, support);
+      const env = { ...process.env, OMP_ZSH_DAEMON_DIR: dir };
+      const daemon = new OmpZshDaemon({ shellPid: process.pid, cwd: dir, env, ompBin: binPath, reapIntervalMs: 0 });
+      await daemon.start();
+      cleanups.push(() => daemon.shutdown("test_cleanup"));
+      const proc = Bun.spawn([process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), "submit", "--shell-pid", String(process.pid), "--exec-mode", "inline", "--", "/plan this task"],
+        { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+      expect(await proc.exited).toBe(1);
+      expect(await new Response(proc.stderr).text()).toMatch(/plan/i);
+      expect(readFileSync(spawnCountPath, "utf8")).toBe("spawn\n");
+      expect(daemon.state.getSnapshot()).toMatchObject({ status: "idle", planModeEnabled: false });
+    }
   });
 
   test("Zsh plugin recognizes new M1 commands in highlighter and routes daemon mode only when opted in", () => {

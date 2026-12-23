@@ -92,6 +92,8 @@ export interface DaemonSnapshot {
   daemonPid: number;
   shellPid: number;
   status: DaemonRunStatus;
+  /** Live RPC state only. Reopening a transcript does not restore plan mode. */
+  planModeEnabled?: boolean;
   sessionId?: string;
   sessionFile?: string;
   model?: string;
@@ -118,6 +120,7 @@ export interface DaemonSnapshot {
 }
 
 export interface DaemonTarget {
+  planModeEnabled?: boolean;
   sessionId?: string;
   sessionFile?: string;
   promptId?: string;
@@ -127,6 +130,7 @@ export interface DaemonTarget {
 export function targetFromSnapshot(snapshot?: DaemonSnapshot): DaemonTarget | undefined {
   if (!snapshot) return undefined;
   return {
+    planModeEnabled: snapshot.planModeEnabled,
     sessionId: snapshot.sessionId ?? "",
     sessionFile: snapshot.sessionFile ?? "",
     promptId: snapshot.activePromptId ?? "",
@@ -160,9 +164,14 @@ export interface OmpSpawnOptions {
   scrollbackEnv?: Record<string, string>;
 }
 
+export function isNativePlanPrompt(message: string): boolean {
+  return /^\/plan(?:[\s:]|$)/.test(message);
+}
+
 export type DaemonClientRequest =
   | { reqId: string; type: "ping" }
   | { reqId: string; type: "get_snapshot" }
+  | { reqId: string; type: "plan_status"; sessionId?: string }
   | { reqId: string; type: "subscribe"; replay?: boolean; role?: "attach" | "hud" | "watch" | "approve" }
   | { reqId: string; type: "unsubscribe" }
   | {

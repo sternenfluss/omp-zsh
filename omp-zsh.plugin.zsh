@@ -200,6 +200,9 @@ _omp_zsh_print_help() {
     ":0 <prompt>"                     "Ephemeral oneshot with --no-session (nothing saved to disk; aliases: :tmp, :temp, :ephemeral)"
     ":ask [prompt]"                   "Read-only Q&A mode (bare :ask switches sticky agent; alias: :sage)"
     ":plan [-m M] [prompt]"           "Read-only planning turn (bare :plan switches sticky agent; restores model on :ok; alias: :p)"
+    ":plan native on|off|status|<task>" "Control resident OMP planning; review the proposal before implementation"
+    ":plan show|edit|list|save"        "Inspect, edit or import the session plan into the workspace"
+    ":plan deep|review|approve|execute" "Draft, review, explicitly approve or run a named checklist"
     ":architect [opts] <p>"           "2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into M; alias: :arch)"
     ":suggest <desc>"                 "Generate a runnable Zsh command into your buffer (alias: :?[desc])"
     ":edit [draft]"                   "Compose a multiline prompt in \$VISUAL/\$EDITOR (alias: :ed)"
@@ -1341,6 +1344,22 @@ _omp_zsh_resolve_effective_model() {
   fi
 }
 
+# Native mode belongs to a live RPC host. A one-shot runner would immediately
+# lose it, and might run subsequent feedback outside the planning tool set.
+_omp_zsh_native_plan() {
+  local request="$1"
+  if [[ "$request" == status && "${2:-}" != slash ]]; then
+    bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" plan-status --shell-pid "$$" --session "${OMP_ZSH_SESSION_ID:-}"
+    return $?
+  fi
+  if [[ "${OMP_ZSH_DAEMON:-}" == 0 ]]; then
+    _omp_zsh_err "Native planning requires the resident daemon. Set OMP_ZSH_DAEMON=1 or use :plan <topic>."
+    return 1
+  fi
+  local OMP_ZSH_DAEMON=1
+  _omp_zsh_run_prompt --no-term-context --no-agent --keep-plan-return -- "/plan${request:+ $request}"
+}
+
 _omp_zsh_run_plan() {
   local explicit_model="$1"
   local plan_prompt="$2"
@@ -1397,7 +1416,9 @@ _omp_zsh_run_prompt() {
   local -a extra_args=("$@")
 
   [[ -z "$prompt" ]] && return 0
-  _omp_zsh_prepare_turn || return 1
+  if [[ "$prompt" != (/plan|/plan[[:space:]]*) ]]; then
+    _omp_zsh_prepare_turn || return 1
+  fi
   _omp_zsh_prune_stale_session || true
   _omp_zsh_git_capture_turn_snapshot || true
   local restored_plan_model=""
@@ -2615,6 +2636,12 @@ _omp_zsh_dispatch() {
       plan|p)
         local plan_first="${arg%%[[:space:]]*}"
         case "${plan_first:l}" in
+          native)
+            local native_arg="${arg#"$plan_first"}"
+            native_arg="${native_arg#"${native_arg%%[![:space:]]*}"}"
+            _omp_zsh_native_plan "${native_arg:-status}"
+            return $?
+            ;;
           show|edit|list|ls|save|approve|review|deep|execute|exec)
             (( $+functions[_omp_zsh_workflow] )) || source "${_OMP_ZSH_DIR}/src/next/workflow.zsh" || return 1
             _omp_zsh_workflow "$cmd" "$arg"
@@ -3357,6 +3384,11 @@ _omp_zsh_dispatch() {
 
   local prompt="${body#"${body%%[![:space:]]*}"}"
   [[ -z "$prompt" ]] && return 0
+  if [[ "$prompt" == (/plan|/plan[[:space:]]*) ]]; then
+    local plan_arg="${prompt#/plan}"
+    _omp_zsh_native_plan "${plan_arg#"${plan_arg%%[![:space:]]*}"}" slash
+    return $?
+  fi
   _omp_zsh_run_prompt -- "$prompt"
   return $?
 }
@@ -3716,7 +3748,7 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'0\tEphemeral oneshot with --no-session, nothing saved (aliases: :tmp, :ephemeral)'
   print -r -- $'tmp\tEphemeral oneshot with --no-session, nothing saved (alias: :0)'
   print -r -- $'ask\tRead-only Q&A mode without modifying files (alias: :sage)'
-  print -r -- $'plan\tRead-only implementation plan using modelRoles.plan (restores model on :ok; alias: :p)'
+  print -r -- $'plan\tRead-only plan, native on/off/status, or deep/edit/review/approve/execute (alias: :p)'
   print -r -- $'architect\t2-step plan -> [y/e/N] -> implement (--yolo, --prewalk, --into; alias: :arch)'
   print -r -- $'suggest\tGenerate a runnable Zsh command into your prompt buffer (alias: :?[desc])'
   print -r -- $'edit\tCompose a multiline prompt in $VISUAL/$EDITOR (alias: :ed)'
@@ -4793,7 +4825,7 @@ _omp_zsh_highlight_paint() {
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi
       elif [[ "$norm_cmd" == (plan|p) ]]; then
-        if (( arg_idx == 1 )) && [[ "$token" == (show|edit|list|ls|save|approve|review|deep|execute|exec) ]]; then
+        if (( arg_idx == 1 )) && [[ "$token" == (native|show|edit|list|ls|save|approve|review|deep|execute|exec) ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         elif [[ "$token" == -* ]]; then
           _omp_zsh_hl_add $tok_start $tok_end omp-flag
