@@ -163,9 +163,14 @@ _omp_zsh_daemon_sync_session_if_running() {
 
 _omp_zsh_daemon_with_lease_released() {
   local had_daemon=0 rc=0
+  local -a lease_args=()
+  if [[ "$1" == --relocate ]]; then
+    lease_args=(--session "${OMP_ZSH_SESSION_ID:-}")
+    shift
+  fi
   if _omp_zsh_daemon_is_running; then
     had_daemon=1
-    if ! bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" release-lease --shell-pid "$$"; then
+    if ! bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" release-lease --shell-pid "$$" "${lease_args[@]}"; then
       return 1
     fi
   fi
@@ -281,15 +286,16 @@ _omp_zsh_print_help() {
     ":changelog [args]"               "Show omp changelog (alias: :news)"
     ":usage [args]"                   "Show provider usage and rate limits (omp usage)"
     ":stats [args]"                   "Launch or print usage statistics (omp stats)"
-    ":git [rev|ui]"                   "Open omp fullscreen split-diff UI (:git ui for panel; alias: :g)"
-    ":diff [turn|staged|…]"           "Fast inline git diff (:diff turn = last agent turn; ::diff opens omp git; alias: :d)"
+    ":git [rev|ui <mode>]"            "Native split diff or fzf panel: changes, commits, worktrees, stashes, branches (Ctrl-G cycles; :g)"
+    ":diff [--ask] [turn|staged|…]"   "Inline diff or review the patch in this session (--ask); ::diff opens omp git (:d)"
+    ":review [ref|turn] [focus]"      "Review one commit, range or last turn; bare :review opens OMP review (:agent review for sticky)"
     ":commit [instr|flags]"           "Generate commit message & commit (omp commit; --amend; ::commit UI; alias: :gc)"
     ":commit-preview [ctx]"           "Generate commit message & preload git commit into prompt buffer (alias: :cp)"
     ":undo [commit|turn|…]"           "Safe rollback of last :commit, last agent turn, or file (:undo redo reverses; alias: :u)"
     ":gs"                             "Compact git status with last-turn (*) markers"
     ":stash [msg|pop|list]"           "Quick git stash push -u / pop / list"
     ":gb [name|-c name]"              "Git branch list / switch (distinct from :branch rewind)"
-    ":wt [list|add|clear]"            "Manage Git & ovnfs worktrees (omp worktree)"
+    ":wt [branch|list|add|clear]"     "Pick a checkout, enter or create a branch worktree, or manage OMP worktrees"
     ":tui [prompt]"                   "Open current shell session in full interactive omp TUI (alias: :+[prompt])"
     ":steer <msg>"                    "Steer an active omp-zshd turn mid-flight (alias: :st; ': <msg>' also auto-steers)"
     ":queue <msg>"                    "Queue a follow-up message after the active turn finishes (aliases: :q, :follow-up)"
@@ -1051,8 +1057,10 @@ _omp_zsh_prepare_turn() {
     return 0
   fi
   local -a fields
-  local frame
-  frame=$(print -rn -- "$prompt" | OMP_ZSH_AGENT="$sticky" OMP_ZSH_INTENT_GATE="${OMP_ZSH_INTENT_GATE:-0}" \
+  # Compile the review actor and route, but don't interpret a patch as composer input.
+  local frame draft="$prompt"
+  (( ${git_review:-0} )) && draft=""
+  frame=$(print -rn -- "$draft" | OMP_ZSH_AGENT="$sticky" OMP_ZSH_INTENT_GATE="${OMP_ZSH_INTENT_GATE:-0}" \
     OMP_ZSH_MAGIC_KEYWORDS="${OMP_ZSH_MAGIC_KEYWORDS:-smart}" _OMP_ZSH_CONFIRMED_PLUGIN="${_omp_confirmed_plugin:-0}" \
     bun "${_OMP_ZSH_DIR}/src/next/prepare-turn.ts" "$actor_cmd" "$explicit_ulw" "${extra_args[@]}") || return 1
   fields=("${(@0)frame}")
@@ -1307,30 +1315,122 @@ _omp_zsh_open_omp_git() {
   fi
 }
 
+# Apply the new session path and cwd before the daemon reacquires its lease.
+_omp_zsh_relocate() {
+  local action="$1" target="$2" state_file rc=0 OMP_ZSH_MOVED_CWD=""
+  if [[ "$action" == move && -z "$OMP_ZSH_SESSION_ID" ]]; then
+    builtin cd -- "$target" || return 1
+  else
+    state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move.XXXXXX") || return 1
+    local -a args=("$action" --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file")
+    [[ "$action" == wt && -n "$OMP_ZSH_SESSION_FILE" ]] && args+=(--session-file "$OMP_ZSH_SESSION_FILE")
+    {
+      bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" "${args[@]}" -- "$target" || rc=$?
+      (( rc == 0 )) && [[ -s "$state_file" ]] || return $rc
+      source "$state_file"
+      export OMP_ZSH_SESSION_FILE
+      [[ -n "$OMP_ZSH_MOVED_CWD" ]] && builtin cd -- "$OMP_ZSH_MOVED_CWD" || return 1
+    } always {
+      rm -f -- "$state_file"
+    }
+  fi
+  _omp_zsh_dim "Changed directory to ${PWD}"
+}
+
+_omp_zsh_enter_worktree() {
+  local dest="$1"
+  if [[ "$dest" != /* || ! -d "$dest" || "$dest" == *[[:cntrl:]]* || "$dest" == *[[:space:]] ]]; then
+    _omp_zsh_err "Worktree is unavailable or its path cannot be represented by OMP /move."
+    return 1
+  fi
+  _omp_zsh_prune_stale_session || true
+  _omp_zsh_daemon_with_lease_released --relocate _omp_zsh_relocate move "$dest"
+}
+
+_omp_zsh_worktree() {
+  emulate -L zsh
+  local helper="${_OMP_ZSH_DIR}/src/worktrees.ts" dest
+  case "${1:-}" in
+    '')
+      if [[ -t 0 && -t 1 ]] && (( $+commands[fzf] )); then
+        _omp_zsh_git_panel worktrees
+      else
+        bun "$helper" list
+      fi ;;
+    list|ls)
+      if (( $# == 1 )); then bun "$helper" list; else shift; command omp worktree list "$@"; fi ;;
+    add)
+      if (( $# > 1 )); then command omp worktree "$@"; return $?; fi
+      if [[ ! -t 0 ]]; then _omp_zsh_err "Usage: :wt add <path> [commit]"; return 1; fi
+      read -r 'dest?New linked worktree path (blank cancels): ' || return 1
+      [[ -n "$dest" ]] || return 0
+      [[ "$dest" == '~/'* ]] && dest="$HOME/${dest#\~/}"
+      command omp worktree add "${dest:a}" ;;
+    clear)
+      local -a clear_args=("$@")
+      if (( ${clear_args[(Ie)--dry-run]} || ${clear_args[(Ie)-n]} || ${clear_args[(Ie)--help]} )); then
+        command omp worktree "$@"
+      elif (( $# == 1 )) || { (( $# == 2 )) && [[ "$2" == --all ]]; }; then
+        bun "$helper" clear "${2:-}"
+      else
+        _omp_zsh_err "Usage: :wt clear [--all] [--dry-run]"
+        return 1
+      fi ;;
+    --json|-j|--help|-h) command omp worktree list "$1" ;;
+    *)
+      if (( $# != 1 )); then _omp_zsh_err "Usage: :wt <branch>"; return 1; fi
+      dest=$(bun "$helper" locate "$1") || return 1
+      if [[ -n "$dest" ]]; then
+        _omp_zsh_enter_worktree "$dest"
+      else
+        _omp_zsh_prune_stale_session || true
+        _omp_zsh_daemon_with_lease_released --relocate _omp_zsh_relocate wt "$1"
+      fi ;;
+  esac
+}
+
+_omp_zsh_git_review() {
+  local kind="$1" request
+  shift
+  if [[ "$kind" == review && ( $# == 0 || "$1" == ('#'<->|'!'<->|*/*'#'<->|https://*|http://*|pr://*|mr://*) ) ]]; then
+    request="/review${1:+ $*}"
+  else
+    request=$(OMP_ZSH_LAST_TURN_ROOT="$OMP_ZSH_LAST_TURN_ROOT" OMP_ZSH_LAST_TURN_TREE="$OMP_ZSH_LAST_TURN_TREE" \
+      bun "${_OMP_ZSH_DIR}/src/git-review.ts" "$kind" "$@") || return 1
+  fi
+  _omp_zsh_run_prompt --git-review -- "$request"
+}
+
+_omp_zsh_git_panel() {
+  emulate -L zsh
+  local mode="${1:-changes}" frame
+  local -a fields
+  frame=$(OMP_ZSH_LAST_TURN_ROOT="$OMP_ZSH_LAST_TURN_ROOT" OMP_ZSH_LAST_TURN_TREE="$OMP_ZSH_LAST_TURN_TREE" \
+    bun "${_OMP_ZSH_DIR}/src/git-ui.ts" "$mode" "${2:-}") || return $?
+  [[ -n "$frame" ]] || return 0
+  fields=("${(@0)frame}")
+  [[ ${#fields} == 3 && "${fields[3]}" == end ]] || return 1
+  case "${fields[1]}" in
+    cd)      _omp_zsh_enter_worktree "${fields[2]}" ;;
+    review)  _omp_zsh_run_prompt --git-review -- "${fields[2]}" ;;
+    commit)  _omp_zsh_dispatch ':commit' ;;
+    preview) _omp_zsh_dispatch ':commit-preview' ;;
+    *) return 1 ;;
+  esac
+}
+
 _omp_zsh_dispatch_git_ui() {
   local ui_cmd="$1" raw_arg="$2"
   case "$ui_cmd" in
-    diff|d|git|g)
-      _omp_zsh_open_omp_git "$raw_arg"
-      return $?
-      ;;
-    commit|gc|undo|u|gs|status|stash|gb|branch)
-      _omp_zsh_open_omp_git "$raw_arg"
-      return $?
-      ;;
-    wt|worktree)
-      if [[ -n "$raw_arg" ]]; then
-        local -a wt_parts=("${(Q)${(z)raw_arg}[@]}")
-        command omp worktree "${wt_parts[@]}"
-      else
-        command omp worktree list
-      fi
-      return $?
-      ;;
+    diff|d|git|g)       _omp_zsh_open_omp_git "$raw_arg" ;;
+    commit|gc|gs|status) _omp_zsh_git_panel changes "$raw_arg" ;;
+    undo|u)             _omp_zsh_git_panel commits "$raw_arg" ;;
+    stash)              _omp_zsh_git_panel stashes "$raw_arg" ;;
+    gb|branch)          _omp_zsh_git_panel branches "$raw_arg" ;;
+    wt|worktree)        _omp_zsh_git_panel worktrees "$raw_arg" ;;
     *)
       _omp_zsh_err "Unknown '::' UI command: ::${ui_cmd}. Supported: ::diff, ::git, ::commit, ::undo, ::gs, ::stash, ::gb, ::wt"
-      return 1
-      ;;
+      return 1 ;;
   esac
 }
 
@@ -1385,13 +1485,19 @@ _omp_zsh_run_plan() {
 }
 
 _omp_zsh_run_prompt() {
-  local skip_term_ctx=0 keep_plan_return=0 no_agent=0 actor_cmd="" explicit_ulw=0 isolated=0
+  local skip_term_ctx=0 keep_plan_return=0 no_agent=0 actor_cmd="" explicit_ulw=0 isolated=0 git_review=0
   while (( $# > 0 )); do
     case "$1" in
       --ultrawork) explicit_ulw=ulw; shift ;;
       --agent) actor_cmd="$2"; shift 2 ;;
       --no-term-context)
         skip_term_ctx=1
+        shift
+        ;;
+      --git-review)
+        git_review=1
+        skip_term_ctx=1
+        actor_cmd=review
         shift
         ;;
       --keep-plan-return)
@@ -1420,7 +1526,8 @@ _omp_zsh_run_prompt() {
     _omp_zsh_prepare_turn || return 1
   fi
   _omp_zsh_prune_stale_session || true
-  _omp_zsh_git_capture_turn_snapshot || true
+  # A read-only review must not replace the snapshot it is inspecting.
+  (( git_review )) || _omp_zsh_git_capture_turn_snapshot || true
   local restored_plan_model=""
   if (( ! keep_plan_return )) && [[ -n "${OMP_ZSH_PLAN_RETURN_MODEL:-}" ]]; then
     local has_explicit_model=0 _ea
@@ -2343,7 +2450,9 @@ _omp_zsh_dispatch() {
         g_rest="${g_rest#"${g_rest%%[![:space:]]*}"}"
         case "$g_sub" in
           ui|panel)
-            _omp_zsh_open_omp_git "$g_rest"
+            local -a panel_args=()
+            [[ -n "$g_rest" ]] && panel_args=("${(@Q)${(z)g_rest}}")
+            _omp_zsh_git_panel "${panel_args[1]:-changes}" "${panel_args[*]:1}"
             return $?
             ;;
           status|st)
@@ -2378,13 +2487,20 @@ _omp_zsh_dispatch() {
             ;;
         esac
         ;;
-      diff|d)
-        local -a diff_args=(diff --cwd "$PWD" --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}")
-        if [[ -n "$arg" ]]; then
-          local -a d_parts=("${(Q)${(z)arg}[@]}")
-          diff_args+=(-- "${d_parts[@]}")
+      review|diff|d)
+        local -a d_parts=()
+        [[ -n "$arg" ]] && d_parts=("${(@Q)${(z)arg}}")
+        if [[ "$cmd" == review ]]; then
+          _omp_zsh_git_review review "${d_parts[@]}"
+          return $?
         fi
-        bun "${_OMP_ZSH_DIR}/src/git.ts" "${diff_args[@]}"
+        local -i ask_at=${d_parts[(i)--ask]} stop_at=${d_parts[(i)--]}
+        if (( ask_at < stop_at )); then
+          d_parts[ask_at]=()
+          _omp_zsh_git_review ask "${d_parts[@]}"
+          return $?
+        fi
+        bun "${_OMP_ZSH_DIR}/src/git.ts" diff --cwd "$PWD" --turn-tree "${OMP_ZSH_LAST_TURN_TREE:-}" --turn-root "${OMP_ZSH_LAST_TURN_ROOT:-}" -- "${d_parts[@]}"
         return $?
         ;;
       gs)
@@ -2414,12 +2530,9 @@ _omp_zsh_dispatch() {
         return $?
         ;;
       wt|worktree)
-        if [[ -n "$arg" ]]; then
-          local -a wt_parts=("${(Q)${(z)arg}[@]}")
-          command omp worktree "${wt_parts[@]}"
-        else
-          command omp worktree list
-        fi
+        local -a wt_parts=()
+        [[ -n "$arg" ]] && wt_parts=("${(@Q)${(z)arg}}")
+        _omp_zsh_worktree "${wt_parts[@]}"
         return $?
         ;;
       commit|gc)
@@ -2440,11 +2553,11 @@ _omp_zsh_dispatch() {
           command omp commit -c "$arg"
           rc=$?
         fi
-        if (( rc == 0 )); then
-          after_head=$(git rev-parse HEAD 2>/dev/null || true)
-          if [[ -n "$after_head" && "$after_head" != "$before_head" ]]; then
-            OMP_ZSH_LAST_COMMIT_SHA="$after_head"
-          fi
+        # OMP may write a fallback commit and still exit nonzero. Keep that
+        # status, but track the actual new tip for :undo.
+        after_head=$(git rev-parse HEAD 2>/dev/null || true)
+        if [[ -n "$after_head" && "$after_head" != "$before_head" ]]; then
+          OMP_ZSH_LAST_COMMIT_SHA="$after_head"
         fi
         return $rc
         ;;
@@ -3131,20 +3244,8 @@ _omp_zsh_dispatch() {
           return 1
         fi
         move_target="${move_target:A}"
-        state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-move.XXXXXX") || return 1
-        rc=0
-        _omp_zsh_daemon_with_lease_released bun "${_OMP_ZSH_DIR}/src/rpc-cmd.ts" move --session "$OMP_ZSH_SESSION_ID" --state-file "$state_file" -- "$move_target" || rc=$?
-        if (( rc == 0 )) && [[ -s "$state_file" ]]; then
-          local OMP_ZSH_MOVED_CWD=""
-          source "$state_file"
-          [[ -n "$OMP_ZSH_SESSION_FILE" ]] && export OMP_ZSH_SESSION_FILE
-          if [[ -n "$OMP_ZSH_MOVED_CWD" && -d "$OMP_ZSH_MOVED_CWD" ]]; then
-            builtin cd -- "$OMP_ZSH_MOVED_CWD" 2>/dev/null && _omp_zsh_dim "Changed directory to ${PWD}"
-          fi
-          _omp_zsh_daemon_sync_session_if_running
-        fi
-        rm -f -- "$state_file"
-        return $rc
+        _omp_zsh_daemon_with_lease_released --relocate _omp_zsh_relocate move "$move_target"
+        return $?
         ;;
       add-dir|ad|remove-dir|rd|dirs)
         _omp_zsh_prune_stale_session || true
@@ -3384,6 +3485,12 @@ _omp_zsh_dispatch() {
 
   local prompt="${body#"${body%%[![:space:]]*}"}"
   [[ -z "$prompt" ]] && return 0
+  if [[ "$prompt" == (/wt|/worktree|/wt[[:space:]]*|/worktree[[:space:]]*) ]]; then
+    local wt_arg="${prompt#${prompt%%[[:space:]]*}}"
+    _omp_zsh_prune_stale_session || true
+    _omp_zsh_daemon_with_lease_released --relocate _omp_zsh_relocate wt "${wt_arg#"${wt_arg%%[![:space:]]*}"}"
+    return $?
+  fi
   if [[ "$prompt" == (/plan|/plan[[:space:]]*) ]]; then
     local plan_arg="${prompt#/plan}"
     _omp_zsh_native_plan "${plan_arg#"${plan_arg%%[![:space:]]*}"}" slash
@@ -3831,15 +3938,16 @@ _omp_zsh_complete_commands_list() {
   print -r -- $'changelog\tShow omp changelog (alias: :news)'
   print -r -- $'usage\tShow provider usage and rate limits (omp usage)'
   print -r -- $'stats\tLaunch or print usage statistics (omp stats)'
-  print -r -- $'git\tOpen omp fullscreen split-diff UI (:git ui for panel; alias: :g)'
-  print -r -- $'diff\tFast inline git diff (:diff turn|staged|stat; ::diff opens omp git; alias: :d)'
+  print -r -- $'git\tNative split diff or :git ui [changes|commits|worktrees|stashes|branches] (:g)'
+  print -r -- $'diff\tInline git diff or --ask [turn|staged|ref] [focus] [-- paths] (:d)'
+  print -r -- $'review\tReview [ref|turn] [focus] or open native review; :agent review for sticky'
   print -r -- $'commit\tGenerate commit message and commit changes (omp commit; --amend; ::commit UI; alias: :gc)'
   print -r -- $'commit-preview\tGenerate commit message and preload git commit into prompt buffer (alias: :cp)'
   print -r -- $'undo\tSafe rollback of last :commit, last agent turn, or file (:undo redo reverses; alias: :u)'
   print -r -- $'gs\tCompact git status with last-turn (*) markers'
   print -r -- $'stash\tQuick git stash push -u / pop / list'
   print -r -- $'gb\tGit branch list / switch (distinct from :branch rewind)'
-  print -r -- $'wt\tManage Git & ovnfs worktrees (omp worktree)'
+  print -r -- $'wt\tPick, enter or create a worktree [branch|list|add|clear] (:worktree)'
   print -r -- $'tui\tOpen current shell session in full omp TUI with optional prompt (alias: :+[prompt])'
   print -r -- $'steer\tSteer an active omp-zshd turn mid-flight (alias: :st)'
   print -r -- $'queue\tQueue a follow-up message after the active turn finishes (aliases: :q, :follow-up)'
@@ -3872,7 +3980,7 @@ _omp_zsh_complete_commands_list() {
   while IFS= read -r ag_line; do
     [[ -z "$ag_line" ]] && continue
     ag_name="${ag_line%%$'\t'*}"
-    [[ "$ag_name" == (plan|ask|sage) ]] && continue
+    [[ "$ag_name" == (plan|ask|sage|review) ]] && continue
     print -r -- "$ag_line"
   done < <(bun "${_OMP_ZSH_DIR}/src/agents.ts" list --primary --tsv --cwd "$PWD" 2>/dev/null)
   # Append custom project/user slash commands (.omp/commands/*.md)
@@ -3886,11 +3994,11 @@ _omp_zsh_complete_ui_commands_list() {
   print -r -- $'diff\tOpen omp fullscreen split-diff UI (::d)'
   print -r -- $'git\tOpen omp fullscreen split-diff UI (::g)'
   print -r -- $'commit\tOpen visual git UI for staging & commit (::gc)'
-  print -r -- $'undo\tOpen visual git UI to inspect commits/changes (::u)'
+  print -r -- $'undo\tBrowse commits without resetting HEAD (::u)'
   print -r -- $'gs\tOpen visual git UI for working tree changes'
-  print -r -- $'stash\tOpen visual git UI for stashes/changes'
-  print -r -- $'gb\tOpen visual git UI for branches/changes'
-  print -r -- $'wt\tList/manage Git & ovnfs worktrees'
+  print -r -- $'stash\tInspect, apply or drop a shared stash'
+  print -r -- $'gb\tSwitch branches or enter the checked-out worktree'
+  print -r -- $'wt\tPick a Git or ovnfs worktree and move the active session'
 }
 
 _omp_zsh_complete_widget() {
@@ -4579,7 +4687,7 @@ _omp_zsh_highlight_paint() {
         settings|se|config|cf|config-edit|ce)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
-        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|log|branch|rewind|rw|redo|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
+        1|once|oneshot|0|tmp|temp|ephemeral|new|reset|n|tui|'+'|resume|rs|sessions|session|s|continue|c|delete|del|rm|model|models|m|switch|config-model|cm|modelpreset|preset|mp|effort|ef|fast|slow|compact|co|handoff|ho|shake|clear|rename|rn|fork|clone|tree|tr|log|branch|rewind|rw|redo|goal|'>'|btw|';'|todo|td|local|browse|url|open|copy|y|export|share|dump|context|dirs|add-dir|ad|remove-dir|rd|move|mv|fresh|trace|tools|mcp|ssh|plugins|plugin|pl|marketplace|mk|reload-plugins|rp|skills|skill|sk|skill:?*|agent|a|agents|ag|hub|subagents|jobs|vibe|tan|cleanse|ps|memory|mm|forget-approvals|fa|changelog|news|usage|stats|git|g|diff|d|review|commit|gc|commit-preview|cp|undo|u|gs|stash|gb|wt|worktree|pin|unpin|ctx|info|i|status|extensions|ex|help|h|suggest|'?'|edit|ed|ask|sage|plan|p|architect|arch|doctor|retry|r|login|logout|ok|init|green|autoresearch|ar|test|lint|run|'!'|paste|steer|st|queue|q|follow-up|abort|stop|stop-continuation|watch|w|approve|ap|hud|daemon|ulw|ultrawork|ulw-plan|uplan|ulw-execute|uexec|start-work|ralph|loop|boulder|bd|verify|vg|ops|stash-prompt)
           _omp_zsh_hl_add 1 $(( i - 1 )) omp-command
           ;;
         *)
@@ -4646,6 +4754,14 @@ _omp_zsh_highlight_paint() {
           else
             _omp_zsh_hl_add $tok_start $tok_end omp-model
           fi
+        else
+          _omp_zsh_hl_add $tok_start $tok_end omp-arg
+        fi
+      elif [[ "$norm_cmd" == (git|g|wt|worktree|review|diff|d) ]]; then
+        if [[ "$token" == -* ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-flag
+        elif [[ "$token" == (turn|staged|stat|ui|panel|changes|commits|worktrees|stashes|branches|list|add|clear|branch|status|stash) ]]; then
+          _omp_zsh_hl_add $tok_start $tok_end omp-subcommand
         else
           _omp_zsh_hl_add $tok_start $tok_end omp-arg
         fi

@@ -47,6 +47,9 @@ test("editor projects only objectives, preserves quoted flag values and ZLE's Un
   const native = inspectDraft(":plan native on", [{ raw: "native", value: "native" }, { raw: "on", value: "on" }], ctx);
   expect(native.hint).toContain("Native OMP planning");
   expect(native.hint).not.toContain("read-only plan");
+  expect(reviewFrame(["", ":review"], ctx).hint).toContain("one turn");
+  expect(reviewFrame(["", ":diff --ask turn", "--ask", "--ask", "turn", "turn"], ctx).hint).toContain("Git review");
+  expect(reviewFrame(["", ":diff -- --ask", "--", "--", "--ask", "--ask"], ctx).hint).toBe("");
   const alias = inspectDraft(":orchestrate fix", [], ctx);
   expect(alias.action).toBe("send");
   expect(alias.spans).toContainEqual({ from: 1, to: 12, tone: "orchestrate" });

@@ -39,25 +39,14 @@ Design and roadmap for the next major generation of `omp-zsh` (**`v2`**, code na
 | Auto-`$PAGER` for long static output | Auto-pipe `:changelog full` / `:dump` into `less -FRX` when taller than terminal height | Local (`src/rpc-cmd.ts` / `src/cli.ts`) | Reuse `src/git.ts` pager helper | `v1.x` + `next` |
 
 **Already covered or intentionally TUI-only:**
-- Prompt-expanding commands (`/review [ref|#N|!N] [focus]`, `/annotate code-review [focus]`, `/ratchet [goal]`, and custom `.omp/commands/*.md`) already work inline via `: /<cmd> [args]`.
+- Prompt-expanding commands (`/review [#N|!N] [focus]`, `/annotate code-review [focus]`, `/ratchet [goal]`, and custom `.omp/commands/*.md`) already work inline via `: /<cmd> [args]`.
 - TUI-only overlays (`/hotkeys`, `/debug`, `/extensions` live toggles, `/collab`/`/join`/`/leave`, `/live`, `/record`, `/restart`, `/exit`, `/quit`) remain in `:tui` unless upstream adds an `--open-overlay` / `--command` CLI flag.
 
-### 2.2 Unified Git Workflow — Phase 2 & 3 (`v1.x` + `next`)
+### 2.2 Unified Git Workflow — Phase 2 & 3 (*Implemented on `v2-next`*)
 
-*(Phase 1 shipped in `v0.7.0`: `:git`/`:g`, `::` prefix, pre-turn `write-tree` snapshots, `:diff`/`:d`, `:commit` + `--amend` + SHA tracking, `:commit-preview`/`:cp`, reversible `:undo`, `:gs`, `:stash`, `:gb`, `:wt` passthrough.)*
-
-- **Phase 2 — Multi-Mode `:git ui` `fzf` Panel & `:wt` Worktree Manager (`v1.x` + `next`):**
-  - 5-mode `fzf` panel (`Ctrl-G` cycle: **Changes** → **Commits** → **Worktrees** → **Stashes** → **Branches**) built on `src/fzf.ts`:
-    - `Tab` multi-select stage/discard with count confirm
-    - `Enter` toggle/switch/`cd`
-    - `Ctrl-O` → native `omp git` split-diff round-trip (returning to `:git ui`)
-    - `Ctrl-C` → `omp commit`
-    - `Ctrl-P` → `:commit-preview` ZLE preload
-    - `Ctrl-X` → discard/drop with confirm
-  - Upgrade `::commit`, `::undo`, `::gs`, `::stash`, `::gb`, `::wt` to open `:git ui <mode>` directly (`::diff` stays `omp git`).
-  - Interactive `:wt [branch|add|clear]` unifying `git worktree list --porcelain` + `omp worktree list --json` (`ovnfs` + session bindings) + RPC `/wt <branch>` + Zsh `cd` sync.
-- **Phase 3 — Agent-Aware Git Polish (`v1.x` + `next`):**
-  - `:review [ref|turn] [focus]` shortcut + `:diff --ask` / `Ctrl-R` in `:git ui` sending selected file/commit/turn diffs to the active session or `: /review`.
+- **Phase 2:** [Five-mode Git panel](commands.md#git-panel-and-reviews), path-scoped staging and confirmed discard, native split-diff round-trip, commit and preview, shared stashes, and worktree/session navigation. `:wt` combines Git porcelain with OMP's managed Git and ovnfs inventory. Existing checkouts use `/move`; new ones use `/wt`. No upstream RPC additions required.
+- **Phase 3:** `:review [ref|turn] [focus]`, `:diff --ask`, and panel review actions use the active session. Local revisions are resolved by Git: OMP 19.8.11's bundled `/review` treats a local ref as instructions, not a pinned diff. Native review still owns its chooser and PR/MR references.
+- **[OmO Git](https://github.com/code-yeongyu/oh-my-openagent/blob/dev/packages/shared-skills/skills/git/SKILL.md):** select named paths, follow repository message style, check worktree occupancy and treat stashes as shared. `omp commit` owns commit splitting; browsing or reviewing never pushes or rewrites history.
 
 ### 2.3 Release & Codebase Housekeeping (`v1.x` + `next`)
 

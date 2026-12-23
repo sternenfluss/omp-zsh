@@ -55,7 +55,8 @@ describe("git helpers (Phase 1)", () => {
   test("buildCommitPreviewOmpArgs uses isolated -p --no-tools flags and optional model/thinking", () => {
     const args = buildCommitPreviewOmpArgs(
       {
-        diff: "+const x = 1;",
+        diff: "+const x = 1; // @local-file",
+        recentSubjects: "Document @example in API guide",
         stat: " src/a.ts | 1 +",
         stagedOnly: true,
         hasUntracked: false,
@@ -79,7 +80,8 @@ describe("git helpers (Phase 1)", () => {
     expect(args[args.indexOf("--model") + 1]).toBe("openai/gpt-5-mini");
     const prompt = args[args.length - 1];
     expect(prompt).toContain("focus on parser");
-    expect(prompt).toContain("+const x = 1;");
+    expect(prompt).toContain("+const x = 1; // \\@local-file");
+    expect(prompt).toContain("Document \\@example in API guide");
   });
 
   test("pre-turn snapshot captures dirty + untracked delta without mutating real index, and :undo turn + :undo redo round-trip cleanly", () => {

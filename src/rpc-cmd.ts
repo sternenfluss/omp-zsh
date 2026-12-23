@@ -8,7 +8,7 @@ import { StreamingMarkdownRenderer, wrapAnsiLine } from "./markdown.ts";
 import { splitModelSpec } from "./models.ts";
 import { captureOmpRuntime, localHandoffPath, requireLocalHandoff, wantsLocalHandoff, type OmpRuntime } from "./next/local-handoff.ts";
 import { RpcFrameDecoder, extractPromptResultError } from "./rpc-ui.ts";
-import { copyToClipboard, discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionModel, truncateText } from "./session.ts";
+import { copyToClipboard, discoverSessionFamily, extractSessionIdFromFile, findSessionFile, formatRelativeTime, readSessionHeader, readSessionModel, truncateText } from "./session.ts";
 import {
   buildConversationLog,
   buildUnifiedTreeModel,
@@ -3058,7 +3058,7 @@ async function main(): Promise<number> {
   const { sub, sessionId, sessionFile, stateFile, activeBtwId, model, serviceTier, rest } = parseCli(process.argv.slice(2));
   if (!sub) {
     process.stderr.write(
-      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|log|branch|redo|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
+      `${RED}Usage: rpc-cmd.ts <compact|handoff|shake|rename|fork|tree|log|branch|redo|btw|context|export-themes|tools|login|logout|bash|todo|mcp|memory|forget-approvals|changelog|reload-plugins|modelpreset|move|wt|add-dir|remove-dir|dirs|trace|fresh> [--session <id>] [--state-file <path>] [-- args...]${RESET}\n`,
     );
     return 1;
   }
@@ -3338,7 +3338,7 @@ async function main(): Promise<number> {
   }
 
   const sessionOptional = [
-    "tools", "login", "logout", "mcp", "memory", "forget-approvals", "changelog", "reload-plugins", "modelpreset",
+    "tools", "login", "logout", "mcp", "memory", "forget-approvals", "changelog", "reload-plugins", "modelpreset", "wt",
   ].includes(sub);
   if (!sessionOptional && !sessionId) {
     process.stderr.write(`${RED}No active session in this shell. Start a session or :resume one first.${RESET}\n`);
@@ -3354,6 +3354,11 @@ async function main(): Promise<number> {
 
   let rpc: RpcSessionHandle | null = null;
   try {
+    if (sub === "wt") {
+      const { confirmWorktreeCreation } = await import("./worktrees.ts");
+      if (rest.length > 1) throw new Error("Usage: :wt <new-branch>");
+      if (!confirmWorktreeCreation(rest[0] || "", sessionId, sessionFile)) return 0;
+    }
     if (sub === "handoff" && wantsLocalHandoff(rest)) {
       process.stdout.write(`${await saveLocalHandoff(sessionId!)}\n`);
       return 0;
@@ -4465,29 +4470,47 @@ async function main(): Promise<number> {
         return res.code;
       }
 
+      case "wt":
       case "move": {
-        const expanded =
-          target === "~"
-            ? homedir()
-            : target.startsWith("~/")
-              ? join(homedir(), target.slice(2))
-              : target;
-        const absTarget = resolve(process.cwd(), expanded);
-        const res = await execSlashPrompt(rpc, `/move ${absTarget}`);
-        if (res.code !== 0) return res.code;
-        // Older OMP RPC acks report command admission, not whether a local command succeeded.
-        const moved = /^Moved to (.+)\.$/s.exec(res.output.trim());
-        if (!moved) return 1;
-        const st = await rpc.request({ type: "get_state" }, 15_000);
-        const data = st.data as Record<string, unknown> | undefined;
-        if (!st.success || typeof data?.sessionFile !== "string" || !data.sessionFile) {
-          process.stderr.write(`${RED}${st.error || "Failed to read moved session file"}${RESET}\n`);
-          return 1;
+        const branch = rest[0] || "";
+        if (sub === "wt") {
+          // Never let an unknown /wt turn into an ordinary model prompt.
+          const available = await rpc.request({ type: "get_available_commands" }, 10_000);
+          const commands = (available.data as { commands?: { name: string; source: string }[] })?.commands;
+          if (!available.success || !Array.isArray(commands) || !commands.some(c => c.name === "wt" && c.source === "builtin")) {
+            throw new Error("OMP does not expose native /wt over RPC. Use :wt add <path> instead.");
+          }
+          if (sessionId) {
+            const state = await rpc.request({ type: "get_state" }, 10_000);
+            if (!state.success || (state.data as { sessionId?: string })?.sessionId !== sessionId) {
+              throw new Error("OMP did not resume the selected session. Worktree creation cancelled.");
+            }
+          }
         }
-        writeVars(stateFile, {
-          OMP_ZSH_SESSION_FILE: data.sessionFile,
-          OMP_ZSH_MOVED_CWD: resolve(moved[1]),
-        });
+        const expanded = target === "~" ? homedir() : target.startsWith("~/") ? join(homedir(), target.slice(2)) : target;
+        const res = await execSlashPrompt(rpc, sub === "wt" ? `/wt ${branch}`.trimEnd() : `/move ${resolve(expanded)}`);
+        if (res.code !== 0) return res.code;
+        // Local usage errors can accompany a successful RPC ACK. Hooks and
+        // cleanup can also emit warnings before or after the move summary.
+        const moved = sub === "wt"
+          ? (await import("./worktrees.ts")).worktreeDestination(res.output, branch)
+          : /^Moved to (\/.+)\.$/m.exec(res.output)?.[1];
+        if (!moved) return 1;
+        const destination = resolve(moved);
+        let file: string | undefined;
+        if (sessionId) {
+          const st = await rpc.request({ type: "get_state" }, 15_000);
+          const data = st.data as Record<string, unknown> | undefined;
+          if (!st.success || data?.sessionId !== sessionId || typeof data.sessionFile !== "string" || !data.sessionFile) {
+            throw new Error(st.error || "Could not verify the moved session.");
+          }
+          file = data.sessionFile;
+          const header = readSessionHeader(file);
+          if (header?.id !== sessionId || !header.cwd || resolve(header.cwd) !== destination) {
+            throw new Error("The saved session does not match the worktree destination. Check :sessions before continuing.");
+          }
+        }
+        writeVars(stateFile, { OMP_ZSH_SESSION_FILE: file, OMP_ZSH_MOVED_CWD: destination });
         return 0;
       }
 

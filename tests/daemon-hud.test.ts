@@ -799,6 +799,8 @@ describe("Next M1: protocol, state projection, UI broker, tmux layout & HUD rend
     expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: on" });
     expect((await cli("plan-status", "--session", "other")).code).toBe(1);
     const planningTarget = targetFromSnapshot(daemon.state.getSnapshot());
+    expect((await cli("release-lease", "--session", sessionId)).code).toBe(1);
+    expect(await status()).toMatchObject({ code: 0, stdout: "Native plan mode: on" });
     expect((await conn.request({ type: "submit", prompt: "/plan off", spawn: { sessionId: "other" } })).ok).toBe(false);
     expect((await conn.request({ type: "submit", prompt: "change tools", spawn: { tools: "read" } })).ok).toBe(false);
     const ended = nextFrame("turn_ended");

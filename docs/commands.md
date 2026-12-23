@@ -4,7 +4,7 @@ All `omp-zsh` commands start with `:` at the beginning of a Zsh command line:
 
 - **Meta-commands** come directly after `:` with no space (`:model`, `:sessions`).
 - **Single-symbol shortcuts** (`:>` goal, `:;` btw, `:?` suggest, `:+` tui, `:!` run) accept their argument/prompt with or without a space after the symbol (e.g. `:>Example goal.` or `:> Example goal.`, `:?list large files` or `:? list large files`, `:;what is this?`, `:+fix tests`).
-- **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review HEAD~1`).
+- **Natural-language prompts** require at least one space after `:` (`: explain this error`, `: /review #123`).
 - **Escape hatch:** prefix with a leading space (` : ...`) to invoke Zsh's builtin `:` directly without interception.
 
 ---
@@ -231,12 +231,14 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 | `:git [rev\|ui]` *(alias `:g`)* | Open `omp`'s native fullscreen split-diff, staging sidebar & commit composer (`omp git [rev]`). Subcommands: `:git ui` (panel UI), `:git status`, `:git branch`, `:git stash`. |
 | `:diff [turn\|staged\|stat\|ref]` *(alias `:d`)* | Fast inline colored git diff (`delta`/`less -FRX` auto-paged). `:diff turn` shows only files changed since the last `:`/`:goal` turn (including new untracked files); `::diff [rev]` opens `omp git [rev]`. |
 | `:commit [instructions\|flags\|--amend]` *(alias `:gc`)* | Generate commit message and commit (`omp commit`; non-flag text passed as `-c <instructions>`; `--amend` runs `git commit --amend`). Records commit SHA for `:undo`. `::commit` (`::gc`) opens visual git UI. |
-| `:commit-preview [ctx]` *(alias `:cp`)* | Generate a Conventional Commit message (`-s`/`--staged`, `-a`/`--all`, `-m <model>`) and preload `git commit -m '...'` into your Zsh prompt buffer (`print -z`) for editing before Enter. |
+| `:commit-preview [ctx]` *(alias `:cp`)* | Draft a message in the style of recent commits (`-s`/`--staged`, `-a`/`--all`, `-m <model>`), then preload an editable Git command without executing it. Prefers staged changes; otherwise the preview may include all files. |
 | `:undo [commit\|turn\|file\|redo]` *(alias `:u`)* | Safe rollback with diff stat & `[y/N]` confirm (`-y` skips confirm): soft-resets last `:commit` (warns if pushed), reverts last agent turn (`:undo turn`), or restores one file. Saves pre-undo snapshot so `:undo redo` reverses it. |
 | `:gs` | Compact git status showing branch, ahead/behind, staged/modified/untracked counts, and `*` markers on files modified in the last agent turn. |
 | `:stash [msg\|pop\|apply\|list]` | Quick `git stash push -u` (with optional message) when dirty, `git stash list` when clean, or forwards standard `git stash` subcommands. |
 | `:gb [name\|-c name\|-]` | Git branch list/switcher (`git switch`, distinct from `:branch` conversation rewind). |
-| `:wt [list\|add\|clear]` *(alias `:worktree`)* | Manage linked Git and `omp` `ovnfs` worktrees (`omp worktree`). |
+| `:wt [branch\|list\|add\|clear]` *(alias `:worktree`)* | Pick, enter or create a worktree. [Worktree and session behavior](#worktrees-and-sessions). |
+| `:review [ref\|turn] [focus]` | Review one commit, a range, staged edits or a turn. Bare `:review` and PR/MR references use native `/review`. For sticky review mode, use `:agent review`. |
+| `:diff --ask [turn\|staged\|ref] [focus] [-- paths…]` | Send a scoped diff for review. A single ref compares that commit to the working tree. |
 | `::<git-cmd>` | Double-colon UI prefix (`::diff`, `::git`, `::commit`/`::gc`, `::undo`/`::u`, `::gs`, `::stash`, `::gb`, `::wt`) to open the visual UI counterpart instead of fast CLI output. |
 | `:doctor` | Run `omp-zsh doctor` inline to verify required and optional dependencies |
 | `:info` *(aliases `:i`, `:session info`)* | Print current shell session ID, file path, resolved model, override, active service tier, extra workspace directories, active todo progress, and goal status |
@@ -245,6 +247,37 @@ Multi-word natural questions (e.g. `:btw list all callers of foo`, `:btw show me
 
 
 ---
+
+## Git panel and reviews
+
+`:git ui [changes|commits|worktrees|stashes|branches] [query]` opens the `fzf` panel. **Ctrl-G** cycles in that order, **Esc** exits. `:git [rev]`, `::git` and `::diff [rev]` still open the native OMP viewer directly.
+
+| Start here | Enter | Other actions |
+|---|---|---|
+| `::gs`, `::commit` (`::gc`) | Stage unstaged edits or unstage staged-only files | **Tab** selects multiple paths; confirm the count. **Ctrl-X** restores from the index or permanently deletes selected untracked files after confirmation. **Ctrl-R** reviews selected files. |
+| `::undo` (`::u`) | View the selected commit, without resetting it | **Ctrl-R** reviews that commit. Use `:undo` separately for rollback. |
+| `::wt` | Enter the checkout | Preview session IDs, source and availability. |
+| `::stash` | Confirm applying a stash without dropping it | **Ctrl-X** confirms dropping it. Stashes are shared across worktrees. |
+| `::gb` | Switch branch or enter its existing worktree | Preview recent history. |
+
+**Ctrl-O** opens `omp git` and returns to the panel. OMP accepts one revision or directory, not a file filter. **Ctrl-C** asks before running `omp commit`: if nothing is staged, OMP stages everything. **Ctrl-P** preloads `:commit-preview`'s command for editing. **Ctrl-T** reviews the whole last turn.
+
+```zsh
+:review HEAD~1 check error paths
+:review origin/main...HEAD
+:review turn check regressions
+:diff --ask staged -- src/parser.ts
+:diff --ask HEAD check behavior -- 'file with spaces.ts'
+```
+
+Local reviews send up to 24 KiB of patch text, with a truncation notice, to the one-turn `review` agent in your session. A broad working-tree review covers tracked changes; name an untracked file explicitly to include its contents. `turn` includes new files since the pre-turn snapshot. Reviewing does not replace that snapshot. File and model mentions in patch text are escaped so they do not request attachments or switch models. `:review #123` and `:review !42` use OMP's GitHub/GitLab handling. A review is not a verification gate or permission to commit.
+
+### Worktrees and sessions
+
+- `:wt` opens Worktrees or prints the list without interactive `fzf`. `:wt list` combines this repository's linked checkouts with OMP's global managed list, including ovnfs. Session IDs come from saved session working directories, not live lease claims. `:wt list --json` preserves native OMP JSON.
+- `:wt topic` enters an existing checkout for that branch or asks OMP `/wt topic` to create one. `: /wt [branch]` always requests native creation. With an active session, Zsh moves it and follows its directory. Without one, Zsh changes directory without starting a chat. Creation from a dirty tree requires confirmation: OMP can carry over changes and clean the source according to `worktree.cleanSource`.
+- `:wt add -b topic ../topic HEAD` creates a linked checkout without moving the session. To check out an existing branch not yet linked, use `:wt add ../topic topic`. Bare `:wt add` asks for a path.
+- `:wt clear --dry-run` previews OMP cleanup across **all projects**. `:wt clear` targets orphans; `--all` includes live entries. Cleanup requires confirmation and refuses the active directory. The plugin never removes ordinary Git worktrees through this command.
 
 ## Live Daemon, HUD & Unified Orchestration Layer (`v2-next`)
 

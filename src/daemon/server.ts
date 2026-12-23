@@ -568,6 +568,10 @@ export class OmpZshDaemon {
 
         case "release_lease": {
           if (this.rejectStaleTarget(req.target, replyErr)) return;
+          if (req.target?.planModeEnabled === false && this.state.getSnapshot().planModeEnabled) {
+            replyErr("Native planning is active. Finish it or run :plan native off before moving the session.", "busy");
+            return;
+          }
           if (this.pendingRunStart || this.isWorkflowActive()) {
             replyErr("A workflow owns this session. Stop or finish it before releasing the TUI lease.", "busy");
             return;

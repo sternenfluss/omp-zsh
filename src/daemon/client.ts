@@ -2483,6 +2483,11 @@ async function main(): Promise<number> {
       const current = await conn.request({ type: "get_snapshot" });
       if (!current.ok || !current.data?.snapshot) return 1;
       const target = targetFromSnapshot(current.data.snapshot as DaemonSnapshot);
+      if (target && typeof flags.session === "string") {
+        // Relocation is scoped to this shell session and must not end live planning.
+        if (target.sessionId) target.sessionId = flags.session;
+        target.planModeEnabled = false;
+      }
       const res = await conn.request({ type: "release_lease", force: Boolean(flags.force), target }, 10000);
       if (!res.ok) {
         process.stderr.write(`${RED}${res.error}${RESET}\n`);

@@ -85,6 +85,11 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
   if (plan && values[0]?.toLowerCase() === "native") {
     return { ...pass, hint: "Native OMP planning · resident session", spans: [{ from: 1, to: start, tone: "command" }] };
   }
+  const askAt = values.indexOf("--ask");
+  const separator = values.indexOf("--");
+  if (cmd === "review" || ((cmd === "diff" || cmd === "d") && askAt >= 0 && (separator < 0 || askAt < separator))) {
+    return { ...pass, hint: "Git review · one turn", spans: [{ from: 1, to: start, tone: "command" }] };
+  }
   const isWorkflow = commandKind(cmd, values[0]);
   const ulw = cmd === "ulw" || cmd === "ultrawork";
   const promptCommand = direct.has(cmd);
