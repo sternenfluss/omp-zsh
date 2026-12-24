@@ -298,8 +298,7 @@ run_session_awk() {
       if (type == "message") {
         mp = index($0, "\"message\"")
         if (!mp) next
-        mhead = substr($0, mp, 220)
-        role = fast_str(mhead, "role")
+        role = fast_str(substr($0, mp, 220), "role")
         if (role == "assistant") {
           n = length($0)
           tail = (n > 8192 ? substr($0, n - 8191) : $0)
@@ -322,7 +321,8 @@ run_session_awk() {
             own_cost += extract_cost_total(ut)
           }
         } else if (role == "toolResult") {
-          tn = fast_str(mhead, "toolName")
+          # Providers can put a long toolCallId between role and toolName.
+          tn = fast_str($0, "toolName")
           if (tn == "todo") {
             if (index($0, "\"op\":\"view\"") == 0 && index($0, "\"op\": \"view\"") == 0 &&
                 $0 !~ /"isError"[[:space:]]*:[[:space:]]*true/) {
@@ -475,7 +475,7 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   cur_size=""
   file_sig=""
   if [ -n "$raw_sig" ]; then
-    file_sig="v6:${raw_sig}"
+    file_sig="v7:${raw_sig}"
     IFS=: read -r cur_inode cur_mtime cur_size <<EOF
 $raw_sig
 EOF
@@ -528,8 +528,8 @@ EOF
         cache_hit=1
       else
         case "$c_sig" in
-          v6:*:*)
-            c_rest="${c_sig#v6:}"
+          v7:*:*)
+            c_rest="${c_sig#v7:}"
             IFS=: read -r c_inode c_mtime c_size <<EOF
 $c_rest
 EOF
