@@ -298,8 +298,7 @@ run_session_awk() {
       if (type == "message") {
         mp = index($0, "\"message\"")
         if (!mp) next
-        mhead = substr($0, mp, 220)
-        role = fast_str(mhead, "role")
+        role = fast_str(substr($0, mp, 220), "role")
         if (role == "assistant") {
           n = length($0)
           tail = (n > 8192 ? substr($0, n - 8191) : $0)
@@ -322,7 +321,8 @@ run_session_awk() {
             own_cost += extract_cost_total(ut)
           }
         } else if (role == "toolResult") {
-          tn = fast_str(mhead, "toolName")
+          # Providers can put a long toolCallId between role and toolName.
+          tn = fast_str($0, "toolName")
           if (tn == "todo") {
             if (index($0, "\"op\":\"view\"") == 0 && index($0, "\"op\": \"view\"") == 0 &&
                 $0 !~ /"isError"[[:space:]]*:[[:space:]]*true/) {
@@ -475,7 +475,7 @@ if [ -n "${OMP_ZSH_SESSION_FILE:-}" ] && [ -f "$OMP_ZSH_SESSION_FILE" ]; then
   cur_size=""
   file_sig=""
   if [ -n "$raw_sig" ]; then
-    file_sig="v6:${raw_sig}"
+    file_sig="v7:${raw_sig}"
     IFS=: read -r cur_inode cur_mtime cur_size <<EOF
 $raw_sig
 EOF
@@ -528,8 +528,8 @@ EOF
         cache_hit=1
       else
         case "$c_sig" in
-          v6:*:*)
-            c_rest="${c_sig#v6:}"
+          v7:*:*)
+            c_rest="${c_sig#v7:}"
             IFS=: read -r c_inode c_mtime c_size <<EOF
 $c_rest
 EOF
@@ -711,6 +711,7 @@ fi
 if [ -n "$daemon_status_file" ] && [ -f "$daemon_status_file" ]; then
   d_pid=""
   d_st=""
+  d_session=""
   d_tdone=""
   d_ttot=""
   d_app="0"
@@ -722,6 +723,7 @@ if [ -n "$daemon_status_file" ] && [ -f "$daemon_status_file" ]; then
     case "$d_k" in
       daemon_pid) d_pid="$d_v" ;;
       status) d_st="$d_v" ;;
+      session_id) d_session="$d_v" ;;
       todo_done) d_tdone="$d_v" ;;
       todo_total) d_ttot="$d_v" ;;
       pending_approvals) d_app="$d_v" ;;
@@ -741,6 +743,14 @@ if [ -n "$daemon_status_file" ] && [ -f "$daemon_status_file" ]; then
     daemon_tan_running="$d_tan"
     daemon_orch_kind="$d_okind"
     daemon_orch_label="$d_olbl"
+    # A native goal is not an iteration loop. Use the journal's richer badge,
+    # or show active while the first goal record is still being persisted.
+    if [ "$daemon_orch_kind" = "goal" ]; then
+      daemon_orch_kind=""
+      if [ -z "$sess_goal_status" ] && [ "$d_session" = "${OMP_ZSH_SESSION_ID:-}" ]; then
+        sess_goal_status=active
+      fi
+    fi
     if [ "$d_st" = "running" ] || [ -n "$d_okind" ] || [ "$d_tan" -gt 0 ]; then
       in_session=1
       case "$d_ttot" in
@@ -843,7 +853,6 @@ if [ "$PLAIN" -eq 0 ]; then
   if [ -n "$daemon_orch_kind" ]; then
     case "$daemon_orch_kind" in
       ulw-execute) o_icon="🪨" ;;
-      goal) o_icon="◎" ;;
       *) o_icon="♾" ;;
     esac
     o_txt="${o_icon} ${daemon_orch_label:-$daemon_orch_kind}"

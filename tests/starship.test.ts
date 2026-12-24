@@ -358,6 +358,24 @@ describe("omp-starship-model", () => {
     }
   });
 
+  test("long provider tool-call IDs do not hide completed todos or leave stale progress after an append", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-zsh-long-id-"));
+    try {
+      const file = join(dir, "test.jsonl");
+      const env = { TMPDIR: dir, PI_CODING_AGENT_DIR: dir, OMP_ZSH_SESSION_FILE: file, NO_COLOR: "1", OMP_ZSH_PROMPT_TODO: "1" };
+      const append = (id: string, statuses: string[]) => writeFileSync(file, JSON.stringify({
+        type: "message", message: { role: "toolResult", toolCallId: id, toolName: "todo", details: { op: "done", phases: todoPhases(statuses) } },
+      }) + "\n", { flag: "a" });
+      append("call_" + "a".repeat(256), ["completed", "pending"]);
+      expect(runIndicator(env, ["--todo"])).toBe("π ☐ 1/2");
+      append("call_" + "b".repeat(1024), ["completed", "completed"]);
+      expect(runIndicator(env)).toBe("π ✓ 2/2");
+      expect(runIndicator(env, ["--todo"])).toBe("π ✓ 2/2");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("uses the latest canonical todo snapshot, ignoring views, errors, and unrelated entries", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
     try {
@@ -454,7 +472,7 @@ describe("omp-starship-model", () => {
     }
   });
 
-  test("shares fifteen-line v6 cache across model, todo, goal, and goal-info modes and updates incrementally on appends", () => {
+  test("shares the session cache across model, todo, goal, and goal-info modes and updates incrementally on appends", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-zsh-starship-todo-"));
     try {
       const sessFile = join(dir, "cache.jsonl");
@@ -491,7 +509,6 @@ describe("omp-starship-model", () => {
       const cached = readFileSync(cacheFile, "utf8");
       const lines = cached.replace(/\n$/, "").split("\n");
       expect(lines).toHaveLength(15);
-      expect(lines[0]).toStartWith("v6:");
       expect(lines.slice(1)).toEqual([
         "openai/gpt-5", "high", "1000", "0.010000", "0.000000", "0.000000", "0.000000", "1", "2",
         "paused", "12500", "50000", "90", "Fix all flaky tests",

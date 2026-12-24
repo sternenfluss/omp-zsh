@@ -66,22 +66,22 @@ _omp_zsh_workflow() {
   [[ "$command_name" == (boulder|bd) ]] && engine=boulder
   if [[ "$route" == bg-* ]]; then
     flags+=(--shell-pid "$$" --cwd "$PWD")
-    if [[ "$engine" == goal ]]; then
-      [[ -n "$OMP_ZSH_SESSION_ID" ]] && flags+=(--session "$OMP_ZSH_SESSION_ID")
-      [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && flags+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
-      bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" goal-bg "${flags[@]}" -- "${words[@]}"
-    else
+    if [[ "$engine" != goal ]]; then
       bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" orch-start "${flags[@]}" -- "$engine" "${words[@]}"
+      return $?
     fi
-    return $?
   fi
 
   state_file=$(mktemp "${TMPDIR:-/tmp}/omp-zsh-state.XXXXXX") || return 1
   flags+=(--state-file "$state_file")
   [[ -n "$OMP_ZSH_SESSION_ID" ]] && flags+=(--session "$OMP_ZSH_SESSION_ID")
   local goal_ack_file=""
-  if [[ "$route" == (goal|goal-control) ]]; then
-    [[ -n "${OMP_ZSH_SERVICE_TIER:-}" ]] && flags+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+  if [[ -n "${OMP_ZSH_SERVICE_TIER:-}" && "$route" == (goal|goal-control|bg-goal) ]]; then
+    flags+=(--service-tier "$OMP_ZSH_SERVICE_TIER")
+  fi
+  if [[ "$route" == bg-goal ]]; then
+    bun "${_OMP_ZSH_DIR}/src/daemon/client.ts" goal-bg "${flags[@]}" -- "${words[@]}"
+  elif [[ "$route" == (goal|goal-control) ]]; then
     local dir
     for dir in "${OMP_ZSH_EXTRA_DIRS[@]}"; do
       [[ -n "$dir" ]] && flags+=(--add-dir "$dir")
@@ -110,7 +110,9 @@ _omp_zsh_workflow() {
   if [[ -s "$state_file" ]]; then
     source "$state_file"
     export OMP_ZSH_SESSION_ID OMP_ZSH_SESSION_FILE OMP_ZSH_MODEL
-    _omp_zsh_daemon_sync_session_if_running
+    # Background goal state came from the resident host; don't sync it back
+    # into a running turn (or release its lease).
+    [[ "$route" == bg-goal ]] || _omp_zsh_daemon_sync_session_if_running
   fi
   if [[ -n "$goal_ack_file" ]]; then
     _omp_zsh_term_apply_ack "$goal_ack_file" "$OMP_ZSH_SESSION_ID"

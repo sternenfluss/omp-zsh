@@ -1213,9 +1213,10 @@ done
       }
       if (frame.type === "turn_ended") ended.resolve(frame.status);
     });
+    const shellState = join(dir, "goal-state.zsh");
     const client = Bun.spawn([
       process.execPath, join(REPO_ROOT, "src/daemon/client.ts"), "goal-bg", "--socket", socketPath,
-      "--cwd", dir, "--json", "--", "--budget", "20k", "Ship the fix",
+      "--cwd", dir, "--state-file", shellState, "--json", "--", "--budget", "20k", "Ship the fix",
     ], { cwd: dir, stdout: "pipe", stderr: "pipe" });
     expect(await client.exited).toBe(0);
     expect(await new Response(client.stdout).json()).toMatchObject({
@@ -1224,6 +1225,7 @@ done
     expect(await ended.promise).toBe("completed");
     unsubscribe();
     expect(output).toBe("Goal work finished");
+    expect(readFileSync(shellState, "utf8")).toContain("OMP_ZSH_SESSION_ID='sess-mock-1234'");
     expect(daemon.state.getSnapshot().status).toBe("idle");
     expect(daemon.state.getSnapshot().orchestration).toBeUndefined();
     expect((await conn.request({ type: "submit", prompt: "local-command" })).ok).toBe(true);
@@ -1271,6 +1273,10 @@ done
     expect(created.ok).toBe(true);
     const active = targetFromSnapshot(daemon.state.getSnapshot());
     expect(daemon.state.getSnapshot().status).toBe("running");
+    const badge = spawnSync("sh", [STARSHIP_SCRIPT, "--todo"], {
+      encoding: "utf8", env: { PATH: process.env.PATH, NO_COLOR: "1", OMP_ZSH_SESSION_ID: "sess-mock-1234", OMP_ZSH_DAEMON_STATUS_FILE: join(dir, "status") },
+    });
+    expect(badge.stdout.trim()).toBe("π ⟳ ◎ goal");
     const paused = await conn.request({ type: "goal", op: "pause", target: active });
     expect(paused.ok).toBe(true);
     expect(daemon.state.getSnapshot().orchestration?.status).toBe("paused");

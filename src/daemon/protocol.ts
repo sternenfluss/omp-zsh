@@ -333,6 +333,8 @@ export function formatStatusFile(snapshot: DaemonSnapshot): string {
   if (orch && (orch.status === "running" || orch.status === "verifying")) {
     if (orch.kind === "ulw-execute" && typeof orch.planTotal === "number" && orch.planTotal > 0) {
       orchLabel = `${orch.planSlug || "plan"} ${orch.planDone ?? 0}/${orch.planTotal}`;
+    } else if (orch.kind === "goal") {
+      orchLabel = "goal";
     } else {
       orchLabel = `${orch.iteration}/${orch.maxIterations}`;
     }

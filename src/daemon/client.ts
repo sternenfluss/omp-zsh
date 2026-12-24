@@ -2379,6 +2379,19 @@ async function main(): Promise<number> {
           process.stderr.write(`${RED}${res.error}${RESET}\n`);
           return 1;
         }
+        // A detached goal has no attach loop to hand the session back to Zsh.
+        // Use the post-launch identity, not the pre-launch target or the goal ID.
+        if ((op === "create" || op === "resume") && typeof flags.stateFile === "string") {
+          const current = await conn.request({ type: "get_snapshot" });
+          const snap = current.data?.snapshot as DaemonSnapshot | undefined;
+          if (snap?.sessionId) {
+            writeStateFile(flags.stateFile, {
+              sessionId: snap.sessionId,
+              sessionFile: snap.sessionFile || findSessionFile(snap.sessionId) || undefined,
+              model: snap.model,
+            });
+          }
+        }
         if (flags.json || parsed.jsonOut) {
           process.stdout.write(`${JSON.stringify(res.data || {}, null, 2)}\n`);
         } else if (op === "get" || op === "pause") {
