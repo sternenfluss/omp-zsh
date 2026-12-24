@@ -22,17 +22,17 @@ Installs into `${XDG_DATA_HOME:-~/.local/share}/omp-zsh`, links `omp-zsh` and `o
 
 ### Pinned release version
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.7
+curl -fsSL https://raw.githubusercontent.com/sternenfluss/omp-zsh/HEAD/install.sh | sh -s -- --version 1.0.8
 # or switch an existing installation:
-omp-zsh update --version 1.0.7
+omp-zsh update --version 1.0.8
 ```
-Environment variables `OMP_ZSH_VERSION=1.0.7` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
+Environment variables `OMP_ZSH_VERSION=1.0.8` or `OMP_ZSH_REF=<branch|tag|sha>` are also supported.
 
 ### Bun global package
 ```sh
 bun add -g github:sternenfluss/omp-zsh
 # Or pin a tag:
-bun add -g github:sternenfluss/omp-zsh#v1.0.7
+bun add -g github:sternenfluss/omp-zsh#v1.0.8
 ```
 Add to `~/.zshrc`:
 ```zsh
@@ -45,13 +45,13 @@ eval "$(omp-zsh init)"
   git clone https://github.com/sternenfluss/omp-zsh.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/omp-zsh"
   ```
   Add `omp-zsh` to `plugins=(...)` in `~/.zshrc` (or run `./install.sh --omz`).
-- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.7"; zinit light sternenfluss/omp-zsh`)*
-- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.7"`)*
+- **Zinit:** `zinit light sternenfluss/omp-zsh` *(pin: `zinit ice ver"v1.0.8"; zinit light sternenfluss/omp-zsh`)*
+- **Zap:** `plug "sternenfluss/omp-zsh"` *(pin: `plug "sternenfluss/omp-zsh" "v1.0.8"`)*
 - **Sheldon:**
   ```toml
   [plugins.omp-zsh]
   github = "sternenfluss/omp-zsh"
-  # tag = "v1.0.7"
+  # tag = "v1.0.8"
   ```
 - **Local development checkout:**
   ```sh
@@ -89,7 +89,7 @@ format = '($output )'
 
 ### Indicator Format
 - **Active session (`[custom.omp]`):** bright magenta-violet `π`, latest context token count (e.g. `24.3k`), cumulative session cost (e.g. `$0.42`), deterministic provider-colored `provider/model`, height-stepped thinking-effort block, and optional service-tier glyph (`⚡` fast, `⚡⚡` ultra, `▽` slow).
-- **Todo & goal badge (`[custom.omp_todo]`):** hidden when idle or when the session has neither todos nor a goal. Renders todos (`☐ 1/3` amber while open, `✓ 3/3` muted when all completed) followed directly by goal status when present (`◎ goal [25%]` cyan while active, `⏸ goal [25%]` yellow when paused, `⚠ goal [100%]` red when budget-limited, `✓ goal` muted when complete) on a single `π` badge (e.g. `π ✓ 6/6 ⏸ goal`, or uniformly muted `π ✓ 6/6 ✓ goal` when everything is done). Respects `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`, and shares the same `v5:` ~1–2 ms `mtime:size` cache as `[custom.omp]`. Set `OMP_ZSH_PROMPT_TODO_GOAL=0` if you prefer a separate `[custom.omp_goal]` running `omp-starship-model --goal`, or set `OMP_ZSH_PROMPT_TODO=1` / `OMP_ZSH_PROMPT_GOAL=1` to embed them inside `[custom.omp]`.
+- **Todo & goal badge (`[custom.omp_todo]`):** hidden when idle or when the session has neither todos nor a goal. Renders todos (`☐ 1/3` amber while open, `✓ 3/3` muted when all completed) followed directly by goal status when present (`◎ goal [25%]` cyan while active, `⏸ goal [25%]` yellow when paused, `⚠ goal [100%]` red when budget-limited, `✓ goal` muted when complete) on a single `π` badge (e.g. `π ✓ 6/6 ⏸ goal`, or uniformly muted `π ✓ 6/6 ✓ goal` when everything is done). Respects `OMP_ZSH_PROMPT_BADGE`, `OMP_ZSH_PROMPT_TODO_ICON`, and `OMP_ZSH_PROMPT_GOAL_ICON`, and shares the same incremental session cache as `[custom.omp]`. Set `OMP_ZSH_PROMPT_TODO_GOAL=0` if you prefer a separate `[custom.omp_goal]` running `omp-starship-model --goal`, or set `OMP_ZSH_PROMPT_TODO=1` / `OMP_ZSH_PROMPT_GOAL=1` to embed them inside `[custom.omp]`.
 - **Idle (no session):** muted `π`, configured default (or active `OMP_ZSH_MODEL_OVERRIDE`), and active service-tier glyph when set.
 
 ### Thinking Effort Glyph Scale
