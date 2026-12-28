@@ -716,6 +716,31 @@ describe("Unified git-graph :tree and session family lineage", () => {
     }
   });
 
+  test("log-preview delivers the entire wrapped turn through a pipe, including its final line", async () => {
+    const stateFile = join(makeTempDir("omp-zsh-long-log-"), "log-state.json");
+    const body = "Row of prose with a long continuation that wraps in the preview panel.\n".repeat(6000) + "Final line 日本語";
+    const entry = { key: "session:a1", entryId: "a1", roleLabel: "asst", index: 1, fullText: body };
+    writeFileSync(stateFile, JSON.stringify({ entries: [entry] }));
+    const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/rpc-cmd.ts"), "log-preview", stateFile, entry.key], {
+      env: { ...process.env, FZF_PREVIEW_COLUMNS: "40" }, stdout: "pipe", stderr: "inherit",
+    });
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    const first = await reader.read();
+    let output = decoder.decode(first.value, { stream: true });
+    // Pause between reads like a preview pane busy painting its first page.
+    await Bun.sleep(40);
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      output += decoder.decode(chunk.value, { stream: true });
+    }
+    output += decoder.decode();
+    expect(await child.exited).toBe(0);
+    expect(output.match(/Row of prose/g)).toHaveLength(6000);
+    expect(output.trimEnd()).toEndWith("Final line 日本語");
+  });
+
   test("buildConversationLog builds active-branch searchable log and rpc-cmd log helpers toggle state", () => {
     const fx = buildMultiSessionFixture();
     const fam = discoverSessionFamily(fx.rootId, { agentDir: fx.agentDir });

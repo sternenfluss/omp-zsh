@@ -124,7 +124,7 @@ See [what reaches the provider](context.md#preview-terminal-output) and [how to 
 - `:ultrathink <task>`, `:chillax <task>`, `:orchestrate <task>`, `:workflowz <task>` and `:jevify <task>` send an ordinary native keyword prompt. Agent names and aliases retain precedence. If a named agent is disabled or subagent-only, its name stays reserved.
 - Set `OMP_ZSH_MAGIC_KEYWORDS=explicit` to require an alias. When the command slot is taken (e.g. `:ulw orchestrate …`), **Alt-K** authorizes one named native word, then Enter reviews the draft again. `native` skips ambiguity confirmation. None of these settings disables omp's own matcher. For a literal mention use `` `orchestrate` ``.
 - `OMP_ZSH_INTENT_GATE=1` separately enables plugin modifiers (`ulw`, `ultrawork`, `think hard`, `deep think`, `megathink`). `:ulw` is always explicit. A read-only profile cannot be upgraded to an execution agent. Native effort words stay with omp; a plugin hint never replaces a selected model or pinned effort.
-- `OMP_ZSH_MAGIC_HIGHLIGHT=gradient` is the default animated gradient preview. `shimmer` sweeps one palette color across the eligible span; `static` holds that same color; `off` disables decoration without disabling review. Native spans move **right to left** and plugin actions move **left to right**. Keystrokes update the preview without restarting its phase; after input pauses, the current sweep finishes and stops. Ambiguous matches stay underlined and stationary. `NO_COLOR` suppresses color; `REDUCE_MOTION` and limited-color terminals use static styling.
+- `OMP_ZSH_MAGIC_HIGHLIGHT=gradient` is the default animated preview. Plugin keywords have distinct palettes: `ulw` uses orange to gold, `ultrawork` rose to orange, `think hard` blue, `deep think` violet and `megathink` mint to cyan. Workflow commands also have their own colors. `shimmer` sweeps one palette color across the eligible span; `static` holds that same color; `off` disables decoration without disabling review. Native spans move **right to left** and plugin actions move **left to right**. Keystrokes update the preview without restarting its phase; after input pauses, the current sweep finishes and stops. Ambiguous matches stay underlined and stationary. `NO_COLOR` suppresses color; `REDUCE_MOTION` and limited-color terminals use static styling.
 
 Change `OMP_ZSH_MAGIC_HIGHLIGHT` and `OMP_ZSH_STATUS_SHIMMER` with `:settings` or `:config set`. Put exports in `.zshrc` for persistence. Live decoration reuses Zsh's `zpty` preview child and each working surface's existing redraw timer; ordinary shell input gets no animation process. ZLE's Enter review message remains plain text, while an eligible, unambiguous input span keeps its direction-coded sweep during review. HUD, noninteractive calls and native template expansion are not guarded by ZLE. See [keyword policy](magic-keyword-guard.md) and the [workflow design](workflow-intent.md).
 
@@ -237,7 +237,7 @@ export OMP_ZSH_PREDICT_WORD=1
 
 Run `:team help` to inspect the commands without starting a worker. For a read-only trial, run `:team create audit 'reader:scout=Locate the test entrypoints' --panes tmux`, inspect `:team status`, then run `:team stop`. Omit `--panes tmux` outside tmux. A member without `--worktrees` works in your checkout. A task claim coordinates work; it does not lock files or sandbox a worker.
 
-**Compatibility:** OMP 19.8.11 provides the RPC sessions, extension tools and word prediction used here. The plugin coordinates [OmO-style teams](https://github.com/code-yeongyu/oh-my-openagent/blob/68d298948374f2a550dc4138df2317b7c96139ec/docs/guide/team-mode.md); no OmO installation is needed. `tmux` and `cmux` are optional. `cmux` requires `new-split --surface … --command … --focus false`; when unavailable the team still runs without viewers. Next-prompt inference and bare-draft classification have separate opt-ins below.
+**Compatibility:** OMP 19.8.14 provides the composer predictions, RPC sessions, extension tools and word prediction used here. The plugin coordinates [OmO-style teams](https://github.com/code-yeongyu/oh-my-openagent/blob/68d298948374f2a550dc4138df2317b7c96139ec/docs/guide/team-mode.md); no OmO installation is needed. `tmux` and `cmux` are optional. `cmux` requires `new-split --surface … --command … --focus false`; when unavailable the team still runs without viewers. [Next-prompt predictions](#predictive-zle) follow OMP's settings and can incur additional usage.
 
 ### Team Mode
 
@@ -270,15 +270,24 @@ The 12 lead tools are `team_create`, `team_list`, `team_status`, `team_delete`, 
 
 ### Predictive ZLE
 
-Set the desired exports **before sourcing the plugin and starting the daemon**. Each option works independently. The editor never starts a daemon just to offer a hint.
+With the daemon running, next-prompt suggestions follow OMP's `composer.predictions` (**on by default** in 19.8.14). Each eligible completed prompt can make **one additional billed request** using the active model and conversation. OMP records usage, but the suggestion isn't a chat message and cannot run tools. There is no separate smol request. Unsupported hosts skip the suggestion.
+
+Type `: ` or the start of a matching follow-up. For example, if OMP predicts `Review the diff`, typing `: Review ` leaves only `the diff` in ghost text. **Shift-Right** or **Alt-Right** inserts that remainder for editing. Both also accept word completions and intent hints. Only Enter submits. Without a suggestion, each shortcut keeps its normal action. Tab and Right keep their existing bindings.
+
+Set shell options **before sourcing the plugin and starting the daemon**. The editor never starts a daemon just to offer a hint.
 
 | Setting | Behavior |
 |---|---|
-| `OMP_ZSH_PREDICT_WORD=1` | Native word completion and feedback in `: `, `:>` and `:;` drafts. |
-| `OMP_ZSH_PREDICT_NEXT=1` | A cached follow-up on empty `: `. On OMP 19.8.11 this sends a bounded excerpt of the completed turn to `PI_SMOL_MODEL` or `modelRoles.smol` in a separate tool-free, sessionless request. This may incur provider charges. |
+| `composer.predictions: false` | Disable next-prompt inference in OMP and Zsh. |
+| `composer.predictionAlternatives: true` | Ask for up to four alternatives in the same request. The first matching choice appears. After accepting, press Shift-Right or Alt-Right again to cycle through them before editing. |
+| `composer.predictionTimeoutMs` | OMP's prediction deadline (default 15,000 ms). |
+| `OMP_ZSH_PREDICT_NEXT=0` | Disable next prompts only in Zsh. Unset or `1` follows OMP; it never overrides a native opt-out. |
+| `OMP_ZSH_PREDICT_WORD=1` | Enable native word completion and feedback in `: `, `:>` and `:;` drafts. OMP's `spelling.autocomplete` defaults to `auto` (local n-gram); `off` disables it. |
 | `OMP_ZSH_INTENT_MODEL=provider/model` | For ambiguous bare prose only, show a hint to prepend `: `. Requires an exact model entry in the agent directory's `models.yml`, with `api: openai-completions` and a loopback `baseUrl` accepting unauthenticated requests. Known commands, assignments, paths and shell syntax stay local to Zsh. |
 
-**Alt-Right** accepts the current suggestion into the editable buffer, never submits it. Typing or moving the cursor dismisses it. A visible suggestion from another shell plugin takes precedence.
+To try word completion, enable `OMP_ZSH_PREDICT_WORD=1` before sourcing the plugin, then type `: expla` and pause. This works before the first prompt and after `:new`. Without a matching resident, the first word starts a local, sessionless OMP process for that line. It doesn't start a chat, send a model prompt or save a transcript. Only next-prompt suggestions require a completed resident turn, and OMP can decline to suggest one.
+
+Load `zsh-autosuggestions` before `omp-zsh`. Matching OMP suggestions take priority over its history in prompt drafts; ordinary commands keep shell history completion. Moving off the end of the line hides the hint. Bare-shell intent hints are independent and never submit a draft.
 
 ### Keybindings
 

@@ -260,6 +260,7 @@ export type DaemonClientRequest =
 export type DaemonServerFrame =
   | { type: "response"; reqId: string; ok: true; data?: Record<string, unknown> }
   | { type: "response"; reqId: string; ok: false; error: string; code?: string }
+  | { type: "prediction_clear" }
   | { type: "snapshot"; snapshot: DaemonSnapshot }
   | { type: "rpc_event"; event: Record<string, unknown>; replay?: boolean }
   | { type: "state_update"; snapshot: DaemonSnapshot }
@@ -408,6 +409,7 @@ export function computeSpawnSignature(opts: OmpSpawnOptions): string {
     planYolo: Boolean(opts.planYolo),
     planYoloInto: opts.planYoloInto || "",
     teamTools: Boolean(opts.teamTools),
+    predictNext: Boolean(opts.predictNext),
     scrollback: opts.scrollbackEnv && SCROLLBACK_ENV_KEYS.map(key => opts.scrollbackEnv![key] || ""),
   };
   return JSON.stringify(normalized);

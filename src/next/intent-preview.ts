@@ -4,7 +4,12 @@ import { draftContext, reviewFrame, safeHint, type DraftReview } from "./intent-
 // spans keep opposite directions; shimmer uses one palette color as a beam.
 const hues: Record<string, [number, number, number?, number?]> = {
   ultrathink: [0, 330], chillax: [180, 235, 62, 45], orchestrate: [150, 280],
-  workflowz: [30, 150], jevify: [300, 420], plugin: [350, 415],
+  workflowz: [30, 150], jevify: [300, 420],
+  ulw: [12, 64], ultrawork: [346, 396], "think-hard": [192, 238],
+  "deep-think": [256, 302], megathink: [158, 203],
+  goal: [44, 100], ralph: [308, 362], verify: [124, 176], boulder: [207, 262],
+  plan: [182, 222], "ulw-plan": [225, 282], hyperplan: [282, 335],
+  "ulw-execute": [386, 348], review: [98, 158], plugin: [350, 415],
 };
 const stops = 14;
 const colors = new Map<string, string[]>();
@@ -31,10 +36,10 @@ export function paintDraft(review: DraftReview, mode: Display, phase: number, rg
   let moving = false;
   if (mode === "off") return { ranges, moving };
   const step = ((Math.trunc(phase) % stops) + stops) % stops;
-  for (const {from, to, tone} of review.spans) {
+  for (const {from, to, tone, palette: name} of review.spans) {
     const plugin = tone === "plugin" || tone === "command";
     const warn = tone === "warn" || tone === "caution";
-    const colors = palette(plugin ? "plugin" : tone, rgb);
+    const colors = palette(plugin && name && Object.hasOwn(hues, name) ? name : tone, rgb);
     const color = colors[0]!;
     const length = to - from;
     if (warn || tone === "possible" || moving || length > 32 || (!reviewing && review.action !== "send")) {

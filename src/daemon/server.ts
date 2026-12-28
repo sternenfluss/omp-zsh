@@ -22,7 +22,7 @@ import {
 } from "../retry.ts";
 import { ENV_TERM_COMMANDS } from "../term-context.ts";
 import { detectScrollbackBackend } from "../next/scrollback.ts";
-import { Predictions } from "../next/predictions.ts";
+import { Predictions, type PredictionEvent } from "../next/predictions.ts";
 import { Kibitzer } from "../next/kibitzer.ts";
 import { TEAM_TOOLS } from "../next/team/api.ts";
 import { TeamService } from "../next/team/service.ts";
@@ -57,6 +57,7 @@ interface ConnectedClient {
   id: string;
   socket: Socket;
   subscribed: boolean;
+  predicting?: boolean;
   role?: "attach" | "hud" | "watch" | "approve";
   hyperplan?: AbortController;
   buffer: string;
@@ -159,6 +160,7 @@ export function buildDaemonOmpCmd(
       cmd.push("--plan-yolo-into", opts.planYoloInto.trim());
     }
   }
+  if (opts.predictNext) cmd.push("-e", fileURLToPath(new URL("../next/prediction-ext.ts", import.meta.url)));
   if (opts.teamTools && !opts.tools) {
     cmd.push("-e", fileURLToPath(new URL("../next/team/tools.ts", import.meta.url)));
   }
@@ -239,6 +241,7 @@ export class OmpZshDaemon {
   private teams?: TeamService;
   private leadToken?: string;
   private predictions?: Predictions;
+  private predictionHost = false;
   private nextAnswer = "";
   private kibitzer?: Kibitzer;
   private recallBudget = 0;
@@ -490,7 +493,15 @@ export class OmpZshDaemon {
   }
 
   private predictor(): Predictions {
-    return this.predictions ??= new Predictions(this.env, (frame, ms) => this.sendRpcAndWait(frame, ms));
+    return this.predictions ??= new Predictions(this.env, (frame, ms) => this.sendRpcAndWait(frame, ms),
+      message => {
+        // The child may have exited between settlement and dispatch.
+        try { this.ompProc?.send(message); } catch { /* optional prediction channel closed */ }
+      }, () => {
+        for (const client of this.clients.values()) {
+          if (client.predicting) this.sendToClient(client, { type: "prediction_clear" });
+        }
+      });
   }
 
   private recall(text: string): void {
@@ -618,7 +629,16 @@ export class OmpZshDaemon {
           const proc = this.ompProc;
           if (snap.cwd !== req.cwd || (snap.sessionId || "") !== (req.sessionId || "") || this.leaseHeldByTui ||
               (req.kind !== "intent" && (!proc || !this.ompReady || this.ompStdinClosed))) {
-            replyOk({ suffix: "" });
+            // Distinguish an unavailable resident from a real native miss
+            // (including spelling.autocomplete: off). Never retry a miss.
+            replyOk({ suffix: "", unavailable: true });
+            return;
+          }
+          if (req.kind === "next") {
+            client.predicting = true;
+            const choices = snap.status === "idle" ? await this.predictor().choices() : [];
+            const now = this.state.getSnapshot();
+            replyOk({ choices: proc === this.ompProc && now.status === "idle" && snap.sessionId === now.sessionId && snap.cwd === now.cwd ? choices : [] });
             return;
           }
           const suffix = await this.predictor().predict(req).catch(() => "");
@@ -1060,6 +1080,7 @@ export class OmpZshDaemon {
             return;
           }
           const promptId = this.nextRpcId("prompt");
+          this.predictions?.cancel();
           this.activePromptId = promptId;
           this.pendingSettlement = undefined;
           this.state.setStatus("running", promptId);
@@ -1278,6 +1299,7 @@ export class OmpZshDaemon {
             goalFrame.token_budget = req.tokenBudget;
           }
           if (startsGoal) {
+            this.predictions?.cancel();
             // Goal continuations are autonomous: session_settled ends the run,
             // and no prompt_result will ever carry the goal command's ID.
             this.pendingSettlement = undefined;
@@ -1771,6 +1793,8 @@ export class OmpZshDaemon {
       ...opts,
       sessionId: requestedSession || (explicitNewSession ? "" : activeSession),
       scrollbackEnv: opts.scrollbackEnv ?? this.currentScrollbackEnv,
+      // Don't restart a planning child just to suppress a per-turn side request.
+      predictNext: this.predictionHost || opts.predictNext,
     };
     const nextSig = computeSpawnSignature(effectiveOpts);
     const modelChange = opts.model && opts.model !== this.currentSpawnModel ? splitModelSpec(opts.model) : undefined;
@@ -1854,12 +1878,17 @@ export class OmpZshDaemon {
     }
     const runtime = captureOmpRuntime(cmd[0]!, cwd, childEnv);
     if (runtime.path) cmd[0] = runtime.path;
+    this.predictionHost = !!opts.predictNext;
     const proc = Bun.spawn(cmd, {
       cwd,
       env: childEnv,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      serialization: "json",
+      ipc: opts.predictNext ? (event: PredictionEvent, child) => {
+        if (child === this.ompProc) this.predictor().receive(event);
+      } : undefined,
     });
     this.ompProc = proc;
     this.ompRuntime = runtime;
@@ -1895,10 +1924,13 @@ export class OmpZshDaemon {
 
   private async stopOmpChild(): Promise<void> {
     this.predictions?.cancel();
+    this.predictions = undefined;
+    this.predictionHost = false;
     this.leadToken = undefined;
     const proc = this.ompProc;
     if (!proc) return;
     this.ompProc = null;
+    if (proc.connected) proc.disconnect();
     this.ompRuntime = undefined;
     this.ompReady = false;
     this.state.clearPlanMode();
@@ -1956,6 +1988,9 @@ export class OmpZshDaemon {
     const interruptedPlan = this.state.getSnapshot().planModeEnabled ||
       (this.activeTurnPromptText && isNativePlanPrompt(this.activeTurnPromptText));
     this.ompProc = null;
+    this.predictions?.cancel();
+    this.predictions = undefined;
+    this.predictionHost = false;
     this.ompRuntime = undefined;
     this.ompStdinClosed = true;
     this.ompReady = false;
@@ -2241,8 +2276,8 @@ export class OmpZshDaemon {
     const model = snap.model || (sessionFile ? readSessionModel(sessionFile) || undefined : undefined);
     this.state.setSessionMeta({ sessionId, sessionFile, model });
     if (sessionSettled && !this.leaseHeldByTui) {
-      if (status === "completed" && sessionId && this.activeTurnSpawnOpts?.predictNext && this.activeTurnPromptText && this.nextAnswer) {
-        this.predictor().afterTurn(snap.cwd, this.activeTurnPromptText, this.nextAnswer);
+      if (status === "completed" && promptId && sessionId && this.activeTurnSpawnOpts?.predictNext && this.activeTurnPromptText && this.nextAnswer) {
+        this.predictions?.afterTurn(promptId, sessionId, this.activeTurnPromptText, this.nextAnswer);
       }
       this.nextAnswer = "";
       if (snap.orchestration?.kind === "goal" && snap.orchestration.status !== "paused") this.state.setOrchestration(undefined);
@@ -2378,10 +2413,7 @@ export class OmpZshDaemon {
       const path = (frame.args as { path?: string } | undefined)?.path;
       if (typeof path === "string") this.recall(path.slice(0, 512));
     }
-    if (type === "message_update" && this.activeTurnSpawnOpts?.predictNext) {
-      const ev = frame.assistantMessageEvent as { type: string; delta?: string } | undefined;
-      if (ev?.type === "text_delta" && typeof ev.delta === "string") this.nextAnswer = (this.nextAnswer + ev.delta).slice(-2048);
-    }
+    if (type === "agent_start" || type === "auto_compaction_start") this.predictions?.cancel();
 
     // Record streamable frames in replay buffer for late-attaching :watch / HUD clients
     if (
@@ -2399,6 +2431,10 @@ export class OmpZshDaemon {
 
     if (type === "message_end") {
       const msg = frame.message as Record<string, unknown> | undefined;
+      if (this.activeTurnSpawnOpts?.predictNext && msg?.role === "assistant" && Array.isArray(msg.content)) {
+        const text = msg.content.findLast(part => part.type === "text");
+        this.nextAnswer = typeof text?.text === "string" && msg.stopReason !== "aborted" && msg.stopReason !== "error" ? text.text : "";
+      }
       if (msg && msg.role === "assistant" && msg.stopReason === "error" && typeof msg.errorMessage === "string") {
         this.lastAssistantErrorMessage = msg.errorMessage;
       }

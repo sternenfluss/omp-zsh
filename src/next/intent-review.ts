@@ -26,7 +26,7 @@ const askingTools = DEFAULT_BUILTIN_AGENTS.find(a => a.name === "ask")!.tools;
 // Zsh supplies both the original spelling and its (Q)-unquoted value. Map only
 // positional arguments back to the draft, never checks, flags, IDs or slugs.
 export interface Argument { raw: string; value: string }
-interface Span { from: number; to: number; tone: string }
+interface Span { from: number; to: number; tone: string; palette?: string }
 export interface DraftReview {
   action: "send" | "confirm" | "edit" | "blocked";
   hint: string;
@@ -83,12 +83,12 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
   const architect = cmd === "architect" || cmd === "arch";
   const values = args.map(a => a.value);
   if (plan && values[0]?.toLowerCase() === "native") {
-    return { ...pass, hint: "Native OMP planning · resident session", spans: [{ from: 1, to: start, tone: "command" }] };
+    return { ...pass, hint: "Native OMP planning · resident session", spans: [{ from: 1, to: start, tone: "command", palette: "plan" }] };
   }
   const askAt = values.indexOf("--ask");
   const separator = values.indexOf("--");
   if (cmd === "review" || ((cmd === "diff" || cmd === "d") && askAt >= 0 && (separator < 0 || askAt < separator))) {
-    return { ...pass, hint: "Git review · one turn", spans: [{ from: 1, to: start, tone: "command" }] };
+    return { ...pass, hint: "Git review · one turn", spans: [{ from: 1, to: start, tone: "command", palette: "review" }] };
   }
   const isWorkflow = commandKind(cmd, values[0]);
   const ulw = cmd === "ulw" || cmd === "ultrawork";
@@ -104,8 +104,10 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
   let plugin = false;
   let actorModel: string | undefined;
   let commandSpan: Span | undefined;
+  let commandPalette = plan ? "plan" : cmd;
   if (isWorkflow) {
     const parsed = parseWorkflowOptions(cmd, values);
+    if (cmd !== "hyperplan") commandPalette = parsed.kind ?? cmd;
     preview = parsed.preview;
     const actionIndex = parsed.backgroundIndex ?? (plan ? 0 : undefined);
     ({ text, offsets, commandSpan } = project(draft, start, args, parsed.promptIndices, actionIndex));
@@ -171,7 +173,9 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
     return chars;
   }
   if (cmd && !alias && preview && (text || isWorkflow)) {
-    spans.push(commandSpan ?? { from: 1, to: start, tone: "command" });
+    const span = commandSpan ?? { from: 1, to: start, tone: "command" };
+    span.palette = commandPalette;
+    spans.push(span);
   }
   for (const m of matches) {
     if (m.status === "unavailable") continue;
@@ -182,7 +186,10 @@ export function inspectDraft(draft: string, args: Argument[], ctx: Context, conf
     if (m.status === "ambiguous") tone = "warn";
     else if (m.kind === "plugin") tone = "plugin";
     else if (isWorkflow || delivery.has(cmd)) tone = "possible";
-    spans.push({ from: zleIndex(from), to: zleIndex(last + 1), tone });
+    const span: Span = { from: zleIndex(from), to: zleIndex(last + 1), tone };
+    // The gate groups synonyms by effect. Color the actual words the user typed.
+    if (tone === "plugin") span.palette = text.slice(m.from, m.to).toLowerCase().replace(/\s+/g, "-");
+    spans.push(span);
   }
   const canChoose = (m: KeywordMatch) => m.kind === "native" && (!!cmd || !!findAgentByName(ctx.agents, m.word));
   const authorize = ctx.policy === "explicit" ? ambiguous.find(canChoose)?.word : undefined;

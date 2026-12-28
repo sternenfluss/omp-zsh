@@ -1682,7 +1682,7 @@ async function cmdSubmit(argv: string[]): Promise<number> {
   spawnOpts.scrollbackEnv = collectScrollbackEnv();
   spawnOpts.teamTools = process.env.OMP_ZSH_TEAM === "1";
   spawnOpts.kibitzer = process.env.OMP_ZSH_KIBITZER === "1";
-  spawnOpts.predictNext = process.env.OMP_ZSH_PREDICT_NEXT === "1";
+  spawnOpts.predictNext = process.env.OMP_ZSH_PREDICT_NEXT !== "0";
   const sock = await ensureDaemonRunning(shellPid, {
     cwd: spawnOpts.cwd,
     socketPath: socketPath || undefined,

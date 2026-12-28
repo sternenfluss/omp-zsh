@@ -85,9 +85,9 @@ Implemented via `src/daemon/`, `src/hud/`, `src/tmux/`, and `src/next/ops-center
 
 ### 2.7 Autocomplete, Next-Prompt Suggestion & 2-Tier Intent Detection (*Implemented on `v2-next`*)
 
-- **Word autocomplete:** OMP 19.8.11 exposes `predict_word` and `predict_word_feedback` on the resident RPC child. Asynchronous ZLE ghost text is scoped to `: `, `:>` and `:;` and does not replace another plugin's suggestion.
-- **Next prompt:** 19.8.11 rejects `predict_next_prompt` as unknown. The opt-in fallback uses tool-free, sessionless `omp -p` with the configured smol model. Cached suggestions are scoped to the completed turn.
-- **Intent:** Zsh first excludes known commands, paths, assignments and shell syntax. Only ambiguous prose can reach a configured loopback model. [Alt-Right edits without submitting](next.md#predictive-zle).
+- **Word autocomplete:** Use OMP's `predict_word` and `predict_word_feedback` on the resident child or a sessionless local process. ZLE ghost text is scoped to `: `, `:>` and `:;` and works before the first turn and after `:new`. Matching predictions take priority over `zsh-autosuggestions` history on prompt drafts.
+- **Next prompt:** Follow OMP's `composer.predictions`, alternatives and timeout settings. On 19.8.14 an eligible turn can make one additional billed request on the active model. A matching `: ` draft shows only the remaining text; Shift-Right or Alt-Right inserts it without submitting. `OMP_ZSH_PREDICT_NEXT=0` opts out in Zsh.
+- **Intent:** Zsh first excludes known commands, paths, assignments and shell syntax. Only ambiguous prose can reach a configured loopback model. [Shift-Right or Alt-Right edits without submitting](next.md#predictive-zle).
 
 ### 2.8 Native OMP Composer & Working-Status Affordances (`next`)
 
@@ -324,7 +324,7 @@ Follow the [delivery order and acceptance criteria](workflow-intent.md#5-deliver
 ### Phase `Next M4` — Team Mode, `tmux` Panes, Kibitzer & Predictive ZLE (*Implemented on `v2-next`*)
 - [Team Mode](next.md#team-mode): opt-in `:team`, 12 lead tools, per-member mailbox and sessions, shared task board with atomic claims, optional isolated worktrees and `tmux`/`cmux` viewers. `:hyperplan` uses five read-only critics, cross-critique, distillation and the managed plan review gate.
 - [Kibitzer](next.md#kibitzer): bounded, local, read-only memory recall; one advisory per eligible turn, not an instruction to the model.
-- [Predictive ZLE](next.md#predictive-zle): word completion, next-prompt suggestions and optional local intent hints. Each feature defaults off.
+- [Predictive ZLE](next.md#predictive-zle): next-prompt suggestions follow OMP. Word completion and local intent hints remain opt-in.
 
 ---
 

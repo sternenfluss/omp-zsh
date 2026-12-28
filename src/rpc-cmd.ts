@@ -1264,6 +1264,14 @@ export function parseRedoArgs(args: string[]): RedoArgs {
   return { steps, noPrefill };
 }
 
+// This CLI exits explicitly. Let stdout finish draining before exit, even
+// when fzf or another reader takes several reads to consume one long turn.
+function writeLogOutput(text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, error => error ? reject(error) : resolve());
+  });
+}
+
 function pickConversationLogWithFzf(
   compactModel: UnifiedTreeModel,
   rawModel: UnifiedTreeModel,
@@ -1312,6 +1320,7 @@ function pickConversationLogWithFzf(
       `--prompt=${formatConversationLogPrompt(opts.showAll, opts.reverse, visibleEntries.length)}`,
       `--header=${formatConversationLogHeader(visibleEntries.length, { showAll: opts.showAll, reverse: opts.reverse })}`,
       "--expect=ctrl-y,ctrl-n,ctrl-t,ctrl-o",
+      "--bind=ctrl-b:preview-page-up,ctrl-f:preview-page-down,ctrl-home:preview-top,ctrl-end:preview-bottom",
       `--bind=change:reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
       `--bind=ctrl-a:execute-silent(${toggleAllCmd})+reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
       `--bind=ctrl-r:execute-silent(${toggleOrderCmd})+reload(${renderCmd} {q})+transform-prompt(${promptCmd} {q})+transform-header(${headerCmd} {q})`,
@@ -2498,6 +2507,7 @@ interface RpcSessionHandle {
 interface OpenRpcSessionOptions {
   sessionId?: string;
   noSession?: boolean;
+  wordOnly?: boolean;
   model?: string;
   serviceTier?: string;
   localHandoff?: OmpRuntime;
@@ -2512,13 +2522,22 @@ export async function saveLocalHandoff(sessionId: string, runtime = captureOmpRu
   }
 }
 
+/** Line-local completion only: never resume or start a conversation. */
+export function openWordSession() {
+  return openRpcSession({ noSession: true, wordOnly: true });
+}
+
 async function openRpcSession(
   opts?: string | OpenRpcSessionOptions,
 ): Promise<RpcSessionHandle> {
   const options: OpenRpcSessionOptions =
     typeof opts === "string" ? { sessionId: opts } : opts || {};
   const local = options.localHandoff;
-  const ompCmd = [local ? await requireLocalHandoff(local) : "omp", "--mode", "rpc", "--no-ui"];
+  const bin = options.wordOnly ? process.env.OMP_ZSH_OMP_BIN?.trim() || "omp" : "omp";
+  const ompCmd = [local ? await requireLocalHandoff(local) : bin, "--mode", "rpc", "--no-ui"];
+  if (options.wordOnly) {
+    ompCmd.push("--no-title", "--no-tools", "--no-extensions", "--no-skills", "--no-rules", "--no-context-files");
+  }
   if (local) ompCmd.push("--no-title", "--no-tools");
   if (options.noSession || !options.sessionId) {
     ompCmd.push("--no-session");
@@ -3223,9 +3242,7 @@ async function main(): Promise<number> {
     try {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
       const entry = state.entries.find((e) => e.key === targetKey);
-      process.stdout.write(
-        entry ? formatConversationLogPreview(entry, true) : `${DIM}Entry not found.${RESET}\n`,
-      );
+      await writeLogOutput(entry ? formatConversationLogPreview(entry, true) : `${DIM}Entry not found.${RESET}\n`);
       return 0;
     } catch {
       return 1;
@@ -3239,7 +3256,7 @@ async function main(): Promise<number> {
       const state = JSON.parse(readFileSync(dataFile, "utf8")) as ConversationLogPickerState;
       const filtered = filterConversationLogEntries(state.entries, qParts.join(" "));
       const lines = formatConversationLogFzfLines(filtered, true);
-      process.stdout.write(lines.join("\n") + (lines.length ? "\n" : ""));
+      if (lines.length) await writeLogOutput(lines.join("\n") + "\n");
       return 0;
     } catch {
       return 1;
@@ -3733,7 +3750,7 @@ async function main(): Promise<number> {
           const logEntries = buildConversationLog(model, { reverse: logReverse });
           const query = (op === "list" || op === "ls" ? positional.slice(1) : positional).join(" ");
           const filtered = filterConversationLogEntries(logEntries, query);
-          process.stdout.write(formatConversationLogPlain(filtered, isTTY));
+          await writeLogOutput(formatConversationLogPlain(filtered, isTTY));
           return 0;
         }
 
@@ -3849,7 +3866,7 @@ async function main(): Promise<number> {
             if (logPicked.action === "navigate") {
               return await runNavigate(logPicked.entry.entryId, summarizeFlag);
             }
-            process.stdout.write(formatConversationLogPreview(logPicked.entry, isTTY));
+            await writeLogOutput(formatConversationLogPreview(logPicked.entry, isTTY));
             return 0;
           }
 

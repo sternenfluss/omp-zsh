@@ -97,6 +97,26 @@ test("shimmer sweeps one palette color while gradient sweeps hues in intent dire
   expect(paintDraft(mixed, "gradient", 2, true, true).moving).toBe(true);
 });
 
+test("plugin keywords and workflows keep distinct colors without changing warning cues", () => {
+  const { cwd, env } = fixture();
+  const ctx = draftContext(cwd, env);
+  const review = (line: string) => reviewFrame(["", line, "fix", "fix"], ctx);
+  for (const rgb of [false, true]) {
+    const colors = (line: string) => paintDraft(review(line), "gradient", 0, rgb).ranges.map(s => s.split(" ")[2]);
+    const drafts = [": ulw fix", ": ultrawork fix", ": think hard fix", ": deep think fix", ": megathink fix",
+      ":goal fix", ":ralph fix", ":verify fix", ":plan fix", ":uplan fix", ":hyperplan fix"];
+    const ramps = drafts.map(colors);
+    for (const ramp of ramps) expect(new Set(ramp).size).toBeGreaterThan(1);
+    expect(new Set(ramps.map(ramp => ramp[0])).size).toBe(drafts.length);
+    expect(colors(":ulw fix")).toEqual(colors(": ulw fix"));
+    expect(colors(":ultrawork fix")).toEqual(colors(": ultrawork fix"));
+    expect(colors(": think  hard fix")[0]).toBe(colors(": think hard fix")[0]);
+    expect(colors(": THINK HARD fix")).toEqual(["fg=yellow,underline"]);
+    expect(colors(":loop fix")[0]).toBe(colors(":ralph fix")[0]);
+    expect(colors(": explain megathink")).toEqual(["fg=yellow,underline"]);
+  }
+});
+
 test("disabled resident planning cannot fall back to a one-shot prompt", () => {
   const { zsh } = fixture();
   for (const command of [":plan native on", ": /plan on"]) {

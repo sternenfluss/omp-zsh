@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Predictions, intentEndpoint, safeSuggestion } from "../src/next/predictions.ts";
+import { Predictions, intentEndpoint, predictWord, safeSuggestion, type PredictionCommand } from "../src/next/predictions.ts";
 
 const context = { type: "predict" as const, reqId: "test", cwd: "/project", text: "" };
 
@@ -23,28 +23,78 @@ test("local intent requires an exact loopback chat model and cannot fall back to
   } finally { rmSync(agent, { recursive: true }); }
 });
 
-test("a late post-turn completion cannot become another session's suggestion", async () => {
-  const deferred = Promise.withResolvers<Record<string, unknown>>();
-  const cache = new Predictions({}, () => deferred.promise);
-  cache.afterTurn("/project", "Explain the parser", "Parser answer");
-  const pending = cache.predict({ ...context, kind: "next" });
+function composer() {
+  const sent: PredictionCommand[] = [];
+  const cache = new Predictions({}, async () => { throw new Error("Unexpected RPC"); }, msg => sent.push(msg), () => {});
+  cache.receive({ type: "composer_settings", timeoutMs: 15_000 });
+  return { cache, sent };
+}
+
+test("late post-turn completions cannot reappear after cancellation or replace another turn", async () => {
+  const { cache } = composer();
+  cache.afterTurn("old", "first", "Explain the parser", "Parser answer");
+  const stale = cache.choices();
+  cache.afterTurn("new", "second", "Review the change", "Review ready");
+  cache.receive({ type: "composer_choices", id: "old", choices: ["Explain the next stage"] });
+  cache.receive({ type: "composer_choices", id: "new", choices: ["Test the change"] });
+  expect(await stale).toEqual([]);
+  expect(await cache.choices()).toEqual(["Test the change"]);
   cache.cancel();
-  deferred.resolve({ success: true, data: { suggestion: "Explain the next stage" } });
-  expect(await pending).toBe("");
-  expect(await cache.predict({ ...context, kind: "next" })).toBe("");
+  expect(await cache.choices()).toEqual([]);
+});
+
+test("one settled turn serves multiple drafts; disabling predictions drops both pending and cached offers", async () => {
+  const { cache, sent } = composer();
+  cache.afterTurn("a", "one", "Explain", "Answer");
+  const first = cache.choices();
+  cache.receive({ type: "composer_choices", id: "a", choices: ["Check the change", "Show the diff", "NO_PREDICTION", "/plan on"] });
+  expect(await first).toEqual(["Check the change", "Show the diff"]);
+  expect(await cache.choices()).toEqual(await first);
+  cache.receive({ type: "composer_settings", timeoutMs: 0 });
+  expect(await cache.choices()).toEqual([]);
+  cache.afterTurn("b", "one", "Another request", "Answer");
+  expect(sent.map(m => m.type)).toEqual(["composer_predict"]);
+  cache.receive({ type: "composer_settings", timeoutMs: 15_000 });
+  cache.afterTurn("c", "one", "New request", "Answer");
+  const pending = cache.choices();
+  cache.receive({ type: "composer_settings", timeoutMs: 0 });
+  cache.receive({ type: "composer_choices", id: "c", choices: ["Leaked suggestion"] });
+  expect(await pending).toEqual([]);
+  expect(await cache.choices()).toEqual([]);
+  expect(sent.at(-1)?.type).toBe("composer_cancel");
+});
+
+test("sessionless words and feedback use the native cursor without sending sensitive drafts", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const rpc = async (frame: Record<string, unknown>) => {
+    calls.push(frame);
+    return { success: true, data: { suffix: "in" } };
+  };
+  const text = "𝄞 expla";
+  const feedback = { suggestion: "in", accepted: true };
+  expect(await predictWord(rpc, "password expla")).toBe("");
+  expect(await predictWord(rpc, "line\nexpla", feedback)).toBe("");
+  expect(await predictWord(rpc, text)).toBe("in");
+  expect(await predictWord(rpc, text, feedback)).toBe("");
+  expect(calls).toEqual([
+    { type: "predict_word", text, cursor: 8 },
+    { type: "predict_word_feedback", text, cursor: 8, ...feedback },
+  ]);
 });
 
 test("no credentials, shell directives, mixed lines or invisible control sequences in predictions", async () => {
-  for (const value of ["/plan on", "line\nnew", "abc\u202e", "paste @file", "optional $(bad)", "authorization secret", "x\x1b[2J"]) {
+  for (const value of ["NO_PREDICTION", "Reply NO_PREDICTION.", "/plan on", "line\nnew", "abc\u202e", "paste @file", "optional $(bad)", "authorization secret", "x\x1b[2J"]) {
     expect(safeSuggestion(value)).toBe("");
   }
   let sent = 0;
   const cache = new Predictions({}, async () => {
     sent++;
     return { success: true, data: { suffix: "in\r" } };
-  });
+  }, () => { sent++; }, () => {});
+  cache.receive({ type: "composer_settings", timeoutMs: 15_000 });
   expect(await cache.predict({ ...context, kind: "word", text: "show password here" })).toBe("");
-  cache.afterTurn("/project", "api-key: test", "details");
+  cache.afterTurn("a", "one", "api-key: test", "details");
+  cache.afterTurn("b", "one", "Explain", "a secret here");
   expect(sent).toBe(0);
   expect(await cache.predict({ ...context, kind: "word", text: "expla" })).toBe("");
   expect(sent).toBe(1);

@@ -1737,6 +1737,8 @@ export function formatConversationLogHeader(
     [
       ["Enter", "print"],
       ["^Y", "copy"],
+      ["^B/^F", "page preview"],
+      ["^Home/^End", "top/bottom"],
       ["^A", "raw"],
       ["^R", "order"],
       ["^N", "switch"],
