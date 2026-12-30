@@ -1491,6 +1491,7 @@ async function runAttachLoop(opts: AttachOptions): Promise<number> {
           sessionId: frame.sessionId,
           sessionFile: frame.sessionFile,
           model: frame.model,
+          predictionPending: frame.predictionPending,
         });
         finalStateWritten = true;
       }

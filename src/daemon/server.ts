@@ -636,6 +636,9 @@ export class OmpZshDaemon {
           }
           if (req.kind === "next") {
             client.predicting = true;
+            if (snap.status === "idle" && this.predictions?.pending) {
+              this.sendToClient(client, { type: "prediction_pending" });
+            }
             const choices = snap.status === "idle" ? await this.predictor().choices() : [];
             const now = this.state.getSnapshot();
             replyOk({ choices: proc === this.ompProc && now.status === "idle" && snap.sessionId === now.sessionId && snap.cwd === now.cwd ? choices : [] });
@@ -2297,6 +2300,7 @@ export class OmpZshDaemon {
       status,
       error,
       sessionSettled,
+      predictionPending: this.predictions?.pending,
       sessionId,
       sessionFile,
       model,

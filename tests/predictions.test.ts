@@ -46,13 +46,16 @@ test("late post-turn completions cannot reappear after cancellation or replace a
 test("one settled turn serves multiple drafts; disabling predictions drops both pending and cached offers", async () => {
   const { cache, sent } = composer();
   cache.afterTurn("a", "one", "Explain", "Answer");
+  expect(cache.pending).toBe(true);
   const first = cache.choices();
   cache.receive({ type: "composer_choices", id: "a", choices: ["Check the change", "Show the diff", "NO_PREDICTION", "/plan on"] });
   expect(await first).toEqual(["Check the change", "Show the diff"]);
+  expect(cache.pending).toBe(false);
   expect(await cache.choices()).toEqual(await first);
   cache.receive({ type: "composer_settings", timeoutMs: 0 });
   expect(await cache.choices()).toEqual([]);
   cache.afterTurn("b", "one", "Another request", "Answer");
+  expect(cache.pending).toBe(false);
   expect(sent.map(m => m.type)).toEqual(["composer_predict"]);
   cache.receive({ type: "composer_settings", timeoutMs: 15_000 });
   cache.afterTurn("c", "one", "New request", "Answer");
@@ -60,8 +63,20 @@ test("one settled turn serves multiple drafts; disabling predictions drops both 
   cache.receive({ type: "composer_settings", timeoutMs: 0 });
   cache.receive({ type: "composer_choices", id: "c", choices: ["Leaked suggestion"] });
   expect(await pending).toEqual([]);
+  expect(cache.pending).toBe(false);
   expect(await cache.choices()).toEqual([]);
   expect(sent.at(-1)?.type).toBe("composer_cancel");
+});
+
+test("an old completion cannot clear the new turn's indicator, but native abstention does", async () => {
+  const { cache } = composer();
+  cache.afterTurn("first", "one", "Explain", "Answer");
+  cache.afterTurn("second", "one", "Continue", "Another answer");
+  cache.receive({ type: "composer_choices", id: "first", choices: ["Old hint"] });
+  expect(cache.pending).toBe(true);
+  cache.receive({ type: "composer_choices", id: "second", choices: [] });
+  expect(cache.pending).toBe(false);
+  expect(await cache.choices()).toEqual([]);
 });
 
 test("sessionless words and feedback use the native cursor without sending sensitive drafts", async () => {

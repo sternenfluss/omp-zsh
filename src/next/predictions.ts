@@ -125,6 +125,10 @@ export class Predictions {
     this.send({ type: "composer_predict", id, sessionId });
   }
 
+  get pending(): boolean {
+    return this.next?.timer !== undefined;
+  }
+
   async choices(): Promise<string[]> {
     const next = this.next;
     if (!next) return [];

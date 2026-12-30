@@ -272,7 +272,9 @@ The 12 lead tools are `team_create`, `team_list`, `team_status`, `team_delete`, 
 
 With the daemon running, next-prompt suggestions follow OMP's `composer.predictions` (**on by default** in 19.8.14). Each eligible completed prompt can make **one additional billed request** using the active model and conversation. OMP records usage, but the suggestion isn't a chat message and cannot run tools. There is no separate smol request. Unsupported hosts skip the suggestion.
 
-Type `: ` or the start of a matching follow-up. For example, if OMP predicts `Review the diff`, typing `: Review ` leaves only `the diff` in ghost text. **Shift-Right** or **Alt-Right** inserts that remainder for editing. Both also accept word completions and intent hints. Only Enter submits. Without a suggestion, each shortcut keeps its normal action. Tab and Right keep their existing bindings.
+After a turn, `OMP: predicting…` appears below the prompt while generation is pending. If a suggestion arrives before you type, `OMP: next prompt ready` invites you to type `:` then Space. History stays available while you wait and if OMP declines to suggest anything.
+
+Type `: ` or the start of a matching follow-up. **Cyan ghost text** is an OMP next prompt; word completions stay gray and shell history keeps its own style. With `NO_COLOR`, next prompts are bold and underlined. If OMP predicts `Review the diff`, typing `: Review ` leaves only `the diff` highlighted. **Shift-Right** or **Alt-Right** inserts that remainder for editing. Both also accept word completions and intent hints. Only Enter submits. Without a suggestion, each shortcut keeps its normal action. Tab and Right keep their existing bindings.
 
 Set shell options **before sourcing the plugin and starting the daemon**. The editor never starts a daemon just to offer a hint.
 

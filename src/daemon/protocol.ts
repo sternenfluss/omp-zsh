@@ -260,6 +260,7 @@ export type DaemonClientRequest =
 export type DaemonServerFrame =
   | { type: "response"; reqId: string; ok: true; data?: Record<string, unknown> }
   | { type: "response"; reqId: string; ok: false; error: string; code?: string }
+  | { type: "prediction_pending" }
   | { type: "prediction_clear" }
   | { type: "snapshot"; snapshot: DaemonSnapshot }
   | { type: "rpc_event"; event: Record<string, unknown>; replay?: boolean }
@@ -275,6 +276,7 @@ export type DaemonServerFrame =
       status: "completed" | "aborted" | "error";
       error?: string;
       sessionSettled: boolean;
+      predictionPending?: boolean;
       sessionId?: string;
       sessionFile?: string;
       model?: string;

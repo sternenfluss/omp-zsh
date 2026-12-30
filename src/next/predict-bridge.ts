@@ -77,8 +77,9 @@ function edit(connection?: DaemonConnection) {
   process.on("SIGHUP", stop);
   let retired = false;
   connection?.onFrame(frame => {
+    if (frame.type === "prediction_pending" && !retired) process.stdout.write("predicting\n");
     if (frame.type === "daemon_shutdown") connection = undefined;
-    if (frame.type === "prediction_clear") {
+    if (!retired && (frame.type === "prediction_clear" || frame.type === "daemon_shutdown")) {
       retired = true;
       process.stdout.write("choices\n");
     }
@@ -101,11 +102,14 @@ function edit(connection?: DaemonConnection) {
   if (connection && context.sessionId && process.env.OMP_ZSH_PREDICT_NEXT !== "0") {
     void connection.request({ ...context, kind: "next", text: "" }, 0).then(response => {
       const choices = response.ok && response.data?.choices;
-      if (retired || !Array.isArray(choices) || !choices.length) return;
-      if (choices.every(s => typeof s === "string" && s.length <= 500 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s))) {
-        process.stdout.write(`choices\t${choices.join("\t")}\n`);
-      }
-    }).catch(() => {});
+      if (retired) return;
+      // Always settle the indicator, including abstention and rejected drafts.
+      const valid = Array.isArray(choices) && choices.length &&
+        choices.every(s => typeof s === "string" && s.length <= 500 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s));
+      process.stdout.write(valid ? `choices\t${choices.join("\t")}\n` : "choices\n");
+    }).catch(() => {
+      if (!retired) process.stdout.write("choices\n");
+    });
   }
 }
 

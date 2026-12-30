@@ -76,6 +76,25 @@ test("late replies, cursor motion and other plugins' ghost text cannot claim a d
     print -rN -- "$POSTDISPLAY" "$region_highlight[@]"`)).toEqual(["history", " there", "new history", "0 1 bold memo=other"]);
 });
 
+test("only the predicted suffix is cyan; word, history and no-color styles remain distinct", () => {
+  expect(shell(`BUFFER=': 再' _OMP_ZSH_PREDICT_SUFFIX='試行' _OMP_ZSH_PREDICT_KIND=next
+    region_highlight=('0 1 bold memo=other')
+    for mode in color plain; do
+      [[ $mode == plain ]] && NO_COLOR=1
+      for _OMP_ZSH_PREDICT_KIND in next word; do
+        _omp_zsh_predict_paint
+        print -rN -- "\${region_highlight[-1]}"
+      done
+    done
+    POSTDISPLAY='history'
+    _omp_zsh_predict_clear
+    print -rN -- "$POSTDISPLAY" "$region_highlight[@]"`)).toEqual([
+      "3 5 fg=cyan memo=omp-zsh-predict", "3 5 fg=8 memo=omp-zsh-predict",
+      "3 5 bold,underline memo=omp-zsh-predict", "3 5 underline memo=omp-zsh-predict",
+      "history", "0 1 bold memo=other",
+    ]);
+});
+
 test("OMP replaces matching history only for prompt drafts; a late history reply can't erase it", () => {
   expect(shell(`_OMP_ZSH_PREDICT_KIND=word _OMP_ZSH_PREDICT_REV=4
     BUFFER=': expla' _OMP_ZSH_PREDICT_BUFFER=': expla' CURSOR=7 POSTDISPLAY='in history'

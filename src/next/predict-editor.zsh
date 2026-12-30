@@ -6,6 +6,7 @@ typeset -g _OMP_ZSH_PREDICT_CWD='' _OMP_ZSH_PREDICT_SESSION=''
 typeset -gA _OMP_ZSH_PREDICT_OLD
 typeset -ga _OMP_ZSH_PREDICT_CHOICES=()
 typeset -g _OMP_ZSH_PREDICT_INSERTED=''
+typeset -gi _OMP_ZSH_PREDICT_WATCH=0 _OMP_ZSH_PREDICT_PENDING=0
 
 _omp_zsh_predict_candidate() {
   (( ${#1} <= 640 )) && [[ "$1" != *[[:cntrl:]]* ]] || return 1
@@ -75,7 +76,12 @@ _omp_zsh_predict_visible() {
 
 _omp_zsh_predict_history() {
   # A late async response (including an empty miss) must not erase a match.
-  _omp_zsh_predict_visible || zle _omp_zsh_original_history_suggest -- "$@"
+  _omp_zsh_predict_visible && return 0
+  zle _omp_zsh_original_history_suggest -- "$@"
+  local rc=$?
+  # The async history widget runs its own `zle -R` outside line-pre-redraw.
+  (( _OMP_ZSH_PREDICT_PENDING )) && _omp_zsh_predict_status
+  return $rc
 }
 
 _omp_zsh_predict_right() {
@@ -91,7 +97,12 @@ _omp_zsh_predict_paint() {
   region_highlight=("${(@)region_highlight:#*memo=omp-zsh-predict}")
   if [[ -n "$_OMP_ZSH_PREDICT_SUFFIX" && "$_OMP_ZSH_PREDICT_KIND" != intent ]]; then
     local style=fg=8
-    [[ -n "${NO_COLOR:-}" ]] && style=underline
+    if [[ "$_OMP_ZSH_PREDICT_KIND" == next ]]; then
+      style=fg=cyan
+      [[ -n "${NO_COLOR:-}" ]] && style=bold,underline
+    elif [[ -n "${NO_COLOR:-}" ]]; then
+      style=underline
+    fi
     region_highlight+=("${#BUFFER} $(( ${#BUFFER} + ${#_OMP_ZSH_PREDICT_SUFFIX} )) $style memo=omp-zsh-predict")
   fi
 }
@@ -112,6 +123,7 @@ _omp_zsh_predict_finish() {
     zpty -d omp-zsh-predict 2>/dev/null
   fi
   _OMP_ZSH_PREDICT_FD=-1 _OMP_ZSH_PREDICT_READY=0 _OMP_ZSH_PREDICT_PARTIAL=''
+  _OMP_ZSH_PREDICT_PENDING=0
   _OMP_ZSH_PREDICT_CWD='' _OMP_ZSH_PREDICT_SESSION=''
   _OMP_ZSH_PREDICT_CHOICES=() _OMP_ZSH_PREDICT_INSERTED=''
   _omp_zsh_predict_clear
@@ -119,6 +131,7 @@ _omp_zsh_predict_finish() {
 
 _omp_zsh_predict_disable() {
   # A stale socket or failed bridge must not spawn Bun on every key.
+  (( _OMP_ZSH_PREDICT_PENDING )) && zle -R ''
   _omp_zsh_predict_finish
   _OMP_ZSH_PREDICT_FD=-2
   return 0
@@ -166,16 +179,27 @@ _omp_zsh_predict_record() {
   if [[ "$line" == ready ]]; then
     _OMP_ZSH_PREDICT_READY=1
     _omp_zsh_predict_current && _omp_zsh_predict_send "$_OMP_ZSH_PREDICT_KIND" "$_OMP_ZSH_PREDICT_TEXT"
+  elif [[ "$line" == predicting ]]; then
+    _OMP_ZSH_PREDICT_PENDING=1
+    _omp_zsh_predict_status
   elif [[ "$line" == choices || "$line" == choices$'\t'* ]]; then
+    local -i pending=$_OMP_ZSH_PREDICT_PENDING had_choices=${#_OMP_ZSH_PREDICT_CHOICES}
+    _OMP_ZSH_PREDICT_PENDING=0
     _OMP_ZSH_PREDICT_CHOICES=() _OMP_ZSH_PREDICT_INSERTED=''
     if [[ "$line" != choices ]]; then
       local values="${line#*$'\t'}"
       _OMP_ZSH_PREDICT_CHOICES=("${(@ps:\t:)values}")
     fi
-    if [[ "$_OMP_ZSH_PREDICT_KIND" == next || ( "$_OMP_ZSH_PREDICT_KIND" == word && "$BUFFER" == ': '* ) ]]; then
+    if [[ -z "$BUFFER" && -n "${_OMP_ZSH_PREDICT_CHOICES[1]:-}" && "$PWD" == "$_OMP_ZSH_PREDICT_CWD" &&
+          "${OMP_ZSH_SESSION_ID:-}" == "$_OMP_ZSH_PREDICT_SESSION" ]]; then
+      zle -R 'OMP: next prompt ready · type : then Space'
+    elif [[ "$_OMP_ZSH_PREDICT_KIND" == next || ( "$_OMP_ZSH_PREDICT_KIND" == word && "$BUFFER" == ': '* && -n "${_OMP_ZSH_PREDICT_CHOICES[1]:-}" ) ]]; then
       _omp_zsh_predict_clear
       _omp_zsh_predict_redraw
-      zle -R
+      zle -R ''
+    elif (( pending || had_choices )) && [[ -z "$BUFFER" || "$BUFFER" == ': '* ]]; then
+      # Abstention or invalidation: drop the status, not a live word or history hint.
+      zle -R ''
     fi
   elif _omp_zsh_predict_show "${line%%$'\t'*}" "${line#*$'\t'}"; then
     if [[ "$_OMP_ZSH_PREDICT_KIND" == intent ]]; then
@@ -183,15 +207,24 @@ _omp_zsh_predict_record() {
     else
       [[ "$_OMP_ZSH_PREDICT_KIND" == word ]] && _omp_zsh_predict_send shown
       _omp_zsh_predict_paint
-      zle -R
+      _omp_zsh_predict_status || zle -R
     fi
   fi
   return 0
 }
 
+# Status text lives below ZLE, never in POSTDISPLAY or the editable buffer.
+_omp_zsh_predict_status() {
+  (( _OMP_ZSH_PREDICT_PENDING )) && [[ -z "${_OMP_ZSH_GUARD_HINT:-}" && -z "${_OMP_ZSH_PREVIEW_DESCRIPTION:-}" &&
+    ( -z "$BUFFER" || "$BUFFER" == ': '* ) && "$PWD" == "$_OMP_ZSH_PREDICT_CWD" &&
+    "${OMP_ZSH_SESSION_ID:-}" == "$_OMP_ZSH_PREDICT_SESSION" ]] || return 1
+  zle -R 'OMP: predicting…'
+}
+
 _omp_zsh_predict_redraw() {
   emulate -L zsh
   (( _OMP_ZSH_PREDICT_FD != -2 )) || return 0
+  (( _OMP_ZSH_PREDICT_PENDING )) && _omp_zsh_predict_status
   local -a reply
   local previous="$_OMP_ZSH_PREDICT_KIND" REPLY
   [[ "$BUFFER" == "$_OMP_ZSH_PREDICT_INSERTED" ]] || _OMP_ZSH_PREDICT_INSERTED=''
@@ -216,24 +249,40 @@ _omp_zsh_predict_redraw() {
   # intent query needs cancellation when ownership changes to the composer.
   [[ "$previous" == next && "$_OMP_ZSH_PREDICT_KIND" == next ]] && return 0
   if (( _OMP_ZSH_PREDICT_FD == -1 )); then
-    # At most one start attempt per line, including stale or absent sockets.
-    _OMP_ZSH_PREDICT_FD=-2
-    local socket="$(_omp_zsh_daemon_socket_path)"
-    if [[ ! -S "$socket" || ! -O "$socket" || "${OMP_ZSH_DAEMON:-}" == 0 ]]; then
-      # Word prediction can use a sessionless local RPC. Never start the
-      # chat daemon, or a worker for next-prompt/intent-only configurations.
-      [[ "${OMP_ZSH_PREDICT_WORD:-}" == 1 && "$BUFFER" == (': '*|':>'*|':;'*) ]] || return 0
-      socket=''
-    fi
-    zmodload zsh/zpty 2>/dev/null || return 0
-    zpty -b omp-zsh-predict 'exec bun "${_OMP_ZSH_DIR}/src/next/predict-bridge.ts" "$socket" 2>/dev/null' || return 0
-    _OMP_ZSH_PREDICT_FD=$REPLY
-    _OMP_ZSH_PREDICT_CWD="$PWD" _OMP_ZSH_PREDICT_SESSION="${OMP_ZSH_SESSION_ID:-}"
-    zle -F -w "$_OMP_ZSH_PREDICT_FD" _omp_zsh_predict_ready || _omp_zsh_predict_disable
+    _omp_zsh_predict_open
   elif (( _OMP_ZSH_PREDICT_READY )); then
     _omp_zsh_predict_send "$_OMP_ZSH_PREDICT_KIND" "$_OMP_ZSH_PREDICT_TEXT"
   fi
   return 0
+}
+
+_omp_zsh_predict_init() {
+  # An interrupt can skip line-finish. Retire its bridge before a late reply
+  # can paint the next line, even if that line is still empty.
+  (( _OMP_ZSH_PREDICT_FD == -1 )) || _omp_zsh_predict_finish
+  # Only the first prompt after an eligible turn needs a proactive lookup.
+  # The daemon, not this one-shot hint, determines whether work is pending.
+  (( _OMP_ZSH_PREDICT_WATCH )) || return 0
+  _OMP_ZSH_PREDICT_WATCH=0
+  [[ "$CONTEXT" == start && "$TERM" != dumb && -n "${OMP_ZSH_SESSION_ID:-}" &&
+     "${OMP_ZSH_PREDICT_NEXT:-}" != 0 && "${OMP_ZSH_DAEMON:-}" != 0 ]] || return 0
+  _omp_zsh_predict_open
+}
+
+_omp_zsh_predict_open() {
+  emulate -L zsh
+  local REPLY socket="$(_omp_zsh_daemon_socket_path)"
+  if [[ ! -S "$socket" || ! -O "$socket" || "${OMP_ZSH_DAEMON:-}" == 0 ]]; then
+    # Only word prediction can use a sessionless local RPC.
+    [[ "${OMP_ZSH_PREDICT_WORD:-}" == 1 && "$BUFFER" == (': '*|':>'*|':;'*) ]] || return 0
+    socket=''
+  fi
+  _OMP_ZSH_PREDICT_FD=-2
+  zmodload zsh/zpty 2>/dev/null || return 0
+  zpty -b omp-zsh-predict 'exec bun "${_OMP_ZSH_DIR}/src/next/predict-bridge.ts" "$socket" 2>/dev/null' || return 0
+  _OMP_ZSH_PREDICT_FD=$REPLY
+  _OMP_ZSH_PREDICT_CWD="$PWD" _OMP_ZSH_PREDICT_SESSION="${OMP_ZSH_SESSION_ID:-}"
+  zle -F -w "$_OMP_ZSH_PREDICT_FD" _omp_zsh_predict_ready || _omp_zsh_predict_disable
 }
 
 _omp_zsh_predict_accept() {
@@ -274,6 +323,7 @@ _omp_zsh_predict_bind() {
   [[ "${OMP_ZSH_PREDICT_WORD:-}" == 1 || -n "${OMP_ZSH_INTENT_MODEL:-}" ||
      ( "${OMP_ZSH_PREDICT_NEXT:-}" != 0 && "${OMP_ZSH_DAEMON:-}" != 0 ) ]] || return 0
   autoload -Uz add-zle-hook-widget
+  add-zle-hook-widget line-init _omp_zsh_predict_init
   add-zle-hook-widget line-pre-redraw _omp_zsh_predict_redraw
   add-zle-hook-widget line-finish _omp_zsh_predict_finish
   zle -N _omp_zsh_predict_ready

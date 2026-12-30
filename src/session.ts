@@ -26,6 +26,7 @@ export interface SessionState {
   sessionId?: string;
   sessionFile?: string;
   model?: string;
+  predictionPending?: boolean;
 }
 
 export function getAgentDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -395,6 +396,7 @@ export function writeStateFile(stateFile: string, state: SessionState): void {
   if (state.model) {
     lines.push(`OMP_ZSH_MODEL=${shQuote(state.model)}`);
   }
+  if (state.predictionPending) lines.push("_OMP_ZSH_PREDICT_WATCH=1");
   writeFileSync(stateFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
 }
 
